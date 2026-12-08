@@ -366,7 +366,11 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
 
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
-    static const UNICODE_STRING ctlRef = RTL_CONSTANT_STRING(L"Control");
+    static const WCHAR kCtlRefName[] = L"Control";
+    UNICODE_STRING ctlRef;
+    ctlRef.Buffer = (PWSTR)kCtlRefName;
+    ctlRef.Length = (USHORT)(sizeof(kCtlRefName) - sizeof(WCHAR));
+    ctlRef.MaximumLength = (USHORT)sizeof(kCtlRefName);
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceSurpriseRemoval = EvtDeviceSurpriseRemoval;

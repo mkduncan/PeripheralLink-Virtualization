@@ -61,9 +61,16 @@ jobs:
           $umdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\umdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $udeDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\ude") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $netcxDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\netcx\kmdf\adapter") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-          $netExtHdr = Get-ChildItem -Path $wdkPkg.FullName -Recurse -Filter "extension.h" | Where-Object { $_.FullName -like "*\net\extension.h" } | Sort-Object FullName -Descending | Select-Object -First 1
+          $netExtHdr = Get-ChildItem -Path $wdkRoot -Recurse -Filter "extension.h" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\net\extension.h" } | Sort-Object FullName -Descending | Select-Object -First 1
           $netcxSharedDir = if ($netExtHdr) { Split-Path -Parent (Split-Path -Parent $netExtHdr.FullName) } else { "" }
-          Write-Host "WDK: $($wdkPkg.Name) ($verDir) | KMDF: $kmdfDir | UMDF: $umdfDir | UDE: $udeDir | NetCx: $netcxDir | NetShared: $netcxSharedDir"
+          $netRingHdr = Get-ChildItem -Path $wdkRoot -Recurse -Filter "ringcollection.h" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\net\ringcollection.h" } | Sort-Object FullName -Descending | Select-Object -First 1
+          $netRingDir = if ($netRingHdr) { Split-Path -Parent (Split-Path -Parent $netRingHdr.FullName) } else { "" }
+          Write-Host "WDK: $($wdkPkg.Name) ($verDir) | KMDF: $kmdfDir | UMDF: $umdfDir | UDE: $udeDir | NetCx: $netcxDir | NetShared: $netcxSharedDir | NetRing: $netRingDir"
+          if (-not $netcxSharedDir) {
+            Write-Host "Listing netcx directories under wdkRoot:"
+            Get-ChildItem -Path $wdkRoot -Recurse -Directory -Filter "*netcx*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
+            Get-ChildItem -Path $wdkRoot -Recurse -Filter "*extension*.h" -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.FullName)" }
+          }
 
           $kmInc = @(
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\km"),
@@ -73,8 +80,9 @@ jobs:
             $kmdfDir,
             $udeDir,
             $netcxDir,
-            $netcxSharedDir
-          ) | Where-Object { $_ -and (Test-Path $_) }
+            $netcxSharedDir,
+            $netRingDir
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
           $kmIncFlags = ($kmInc | ForEach-Object { "/external:I$_" }) + @("/IPeripheralLink-Contract\include")
 
           $umInc = @(
