@@ -199,41 +199,62 @@ PlContractStatus pl_vserial_core_handle_frame(PlVSerialCoreState* st,
 
 #if defined(PL_BUILD_WDK_UMDF)
 /*
- * Windows UMDF 2.0 Driver Entry Points (compiled when WDK 10.0.26100+ is installed).
- * Implements WDF PnP/Power, GUID_DEVINTERFACE_COMPORT registration, restrictive SDDL
- * control device isolation (`SDDL_DEVOBJ_SYS_ALL_ADM_ALL`), serial IOCTLs (`ntddser.h`),
- * UMDF-compatible `WDFWAITLOCK` synchronization, and WDF request cancellation.
+ * Windows UMDF 2.x Driver Entry Points (compiled with WDK UMDF 2 headers via `PL_BUILD_WDK_UMDF`).
+ * Implements WDF PnP/Power, GUID_DEVINTERFACE_COMPORT registration, a separate
+ * GUID_DEVINTERFACE_PL_VSERIAL_CTL reference-string (`\Control`) interface for `IOCTL_PL_TRANSACT`
+ * (protected by INF device SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`), serial IOCTLs (`ntddser.h`),
+ * UMDF-compatible `WDFWAITLOCK` synchronization, and WDF request completion.
  */
+#define WIN32_NO_STATUS
 #include <windows.h>
-#include <wdf.h>
-#include <wdmsec.h>
-#include <ntddser.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
+#include <winioctl.h>
 #include <initguid.h>
+#include <ntddser.h>
+#include <wdf.h>
+
+/* {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E02} — Virtual Serial Control Plane Interface */
+DEFINE_GUID(GUID_DEVINTERFACE_PL_VSERIAL_CTL,
+            0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
+            0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x02u);
 
 typedef struct _PL_VSERIAL_WDF_CTX {
     WDFWAITLOCK        Lock;
-    WDFDEVICE          ControlDevice;
     PlVSerialCoreState Core;
 } PL_VSERIAL_WDF_CTX, *PPL_VSERIAL_WDF_CTX;
 
-typedef struct _PL_VSERIAL_CTL_CTX {
-    WDFDEVICE PortDevice;
-} PL_VSERIAL_CTL_CTX, *PPL_VSERIAL_CTL_CTX;
-
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VSERIAL_WDF_CTX, PlVSerialGetContext)
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VSERIAL_CTL_CTX, PlVSerialGetCtlContext)
 
-/* Dedicated privileged control-device IOCTL handler (SYSTEM + Administrators only) */
-static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
-                                  size_t OutputBufferLength, size_t InputBufferLength,
-                                  ULONG IoControlCode) {
-    WDFDEVICE ctlDevice = WdfIoQueueGetDevice(Queue);
-    PPL_VSERIAL_CTL_CTX ctlCtx = PlVSerialGetCtlContext(ctlDevice);
-    PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(ctlCtx->PortDevice);
-    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+static BOOLEAN PlVSerialIsControlFile(WDFREQUEST Request) {
+    WDFFILEOBJECT fileObj = WdfRequestGetFileObject(Request);
+    PCUNICODE_STRING name;
+    static const WCHAR kCtlRef[] = L"\\Control";
+    const USHORT kCtlBytes = (USHORT)(sizeof(kCtlRef) - sizeof(WCHAR));
+    if (fileObj == NULL) {
+        return FALSE;
+    }
+    name = WdfFileObjectGetFileName(fileObj);
+    if (name == NULL || name->Buffer == NULL || name->Length != kCtlBytes) {
+        return FALSE;
+    }
+    return (memcmp(name->Buffer, kCtlRef, kCtlBytes) == 0) ? TRUE : FALSE;
+}
+
+/* IOCTL dispatcher: IOCTL_PL_TRANSACT is strictly restricted to the \Control reference interface */
+static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
+                               size_t OutputBufferLength, size_t InputBufferLength,
+                               ULONG IoControlCode) {
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
+    NTSTATUS status = STATUS_SUCCESS;
     size_t bytesReturned = 0;
 
     if (IoControlCode == IOCTL_PL_TRANSACT) {
+        if (!PlVSerialIsControlFile(Request)) {
+            WdfRequestCompleteWithInformation(Request, STATUS_INVALID_DEVICE_REQUEST, 0);
+            return;
+        }
         PVOID inBuf = NULL, outBuf = NULL;
         status = WdfRequestRetrieveInputBuffer(Request, PL_CONTRACT_HEADER_SIZE, &inBuf, NULL);
         if (NT_SUCCESS(status)) {
@@ -248,21 +269,9 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             WdfWaitLockRelease(ctx->Lock);
             status = (cst == PL_CSTATUS_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
         }
+        WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+        return;
     }
-
-    WdfRequestCompleteWithInformation(Request, status, bytesReturned);
-}
-
-/* Standard COM port queue: ONLY serial IOCTLs are permitted; IOCTL_PL_TRANSACT is never exposed here */
-static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
-                               size_t OutputBufferLength, size_t InputBufferLength,
-                               ULONG IoControlCode) {
-    UNREFERENCED_PARAMETER(OutputBufferLength);
-    UNREFERENCED_PARAMETER(InputBufferLength);
-    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
-    PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
-    NTSTATUS status = STATUS_SUCCESS;
-    size_t bytesReturned = 0;
 
     switch (IoControlCode) {
         case IOCTL_SERIAL_SET_BAUD_RATE: {
@@ -355,69 +364,9 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     WdfWaitLockRelease(ctx->Lock);
 }
 
-static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
-    WDFDEVICE device = (WDFDEVICE)DeviceObject;
-    PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
-    if (ctx->ControlDevice != NULL) {
-        WDFDEVICE ctlDevice = ctx->ControlDevice;
-        ctx->ControlDevice = NULL;
-        WdfObjectDelete(ctlDevice);
-    }
-}
-
-static NTSTATUS PlVSerialCreateControlDevice(WDFDRIVER Driver, WDFDEVICE PortDevice, WDFDEVICE* OutCtlDevice) {
-    DECLARE_CONST_UNICODE_STRING(ctlDeviceName, L"\\Device\\PeripheralLinkSerialCtl");
-    DECLARE_CONST_UNICODE_STRING(ctlSymLink, L"\\DosDevices\\PeripheralLinkSerialCtl");
-    PWDFDEVICE_INIT ctlInit = NULL;
-    WDF_OBJECT_ATTRIBUTES ctlAttrs;
-    WDF_IO_QUEUE_CONFIG ctlQueueCfg;
-    WDFDEVICE ctlDevice = NULL;
-    PPL_VSERIAL_CTL_CTX ctlCtx;
-    NTSTATUS status;
-
-    ctlInit = WdfControlDeviceInitAllocate(Driver, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
-    if (!ctlInit) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    status = WdfDeviceInitAssignSDDLString(ctlInit, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
-    if (NT_SUCCESS(status)) {
-        status = WdfDeviceInitAssignName(ctlInit, &ctlDeviceName);
-    }
-    if (NT_SUCCESS(status)) {
-        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&ctlAttrs, PL_VSERIAL_CTL_CTX);
-        status = WdfDeviceCreate(&ctlInit, &ctlAttrs, &ctlDevice);
-    }
-    if (!NT_SUCCESS(status)) {
-        if (ctlInit) {
-            WdfDeviceInitFree(ctlInit);
-        }
-        return status;
-    }
-
-    ctlCtx = PlVSerialGetCtlContext(ctlDevice);
-    ctlCtx->PortDevice = PortDevice;
-
-    status = WdfDeviceCreateSymbolicLink(ctlDevice, &ctlSymLink);
-    if (!NT_SUCCESS(status)) {
-        WdfObjectDelete(ctlDevice);
-        return status;
-    }
-
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&ctlQueueCfg, WdfIoQueueDispatchParallel);
-    ctlQueueCfg.EvtIoDeviceControl = EvtCtlIoDeviceControl;
-    status = WdfIoQueueCreate(ctlDevice, &ctlQueueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
-    if (!NT_SUCCESS(status)) {
-        WdfObjectDelete(ctlDevice);
-        return status;
-    }
-
-    WdfControlFinishInitializing(ctlDevice);
-    *OutCtlDevice = ctlDevice;
-    return STATUS_SUCCESS;
-}
-
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
+    UNREFERENCED_PARAMETER(Driver);
+    DECLARE_CONST_UNICODE_STRING(ctlRef, L"Control");
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceSurpriseRemoval = EvtDeviceSurpriseRemoval;
@@ -425,13 +374,11 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, PL_VSERIAL_WDF_CTX);
-    attrs.EvtCleanupCallback = EvtDeviceCleanup;
     WDFDEVICE device = NULL;
     NTSTATUS status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status)) return status;
 
     PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
-    ctx->ControlDevice = NULL;
     pl_vserial_core_init(&ctx->Core, 1u);
     WDF_OBJECT_ATTRIBUTES lockAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
@@ -442,7 +389,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_COMPORT, NULL);
     if (!NT_SUCCESS(status)) return status;
 
-    status = PlVSerialCreateControlDevice(Driver, device, &ctx->ControlDevice);
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_PL_VSERIAL_CTL, &ctlRef);
     if (!NT_SUCCESS(status)) return status;
 
     WDF_IO_QUEUE_CONFIG qcfg;
@@ -450,13 +397,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     qcfg.EvtIoDeviceControl = EvtIoDeviceControl;
     qcfg.EvtIoRead = EvtIoRead;
     qcfg.EvtIoWrite = EvtIoWrite;
-    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
-    if (!NT_SUCCESS(status) && ctx->ControlDevice != NULL) {
-        WDFDEVICE ctlDevice = ctx->ControlDevice;
-        ctx->ControlDevice = NULL;
-        WdfObjectDelete(ctlDevice);
-    }
-    return status;
+    return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {

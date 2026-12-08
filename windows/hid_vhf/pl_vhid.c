@@ -429,6 +429,7 @@ PlContractStatus pl_vhid_core_handle_frame(PlVHidCoreState* st,
  */
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <vhf.h>
 #include <initguid.h>
 

@@ -1566,8 +1566,10 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
  */
 #include <ntddk.h>
 #include <wdf.h>
+#include <wdmsec.h>
 #include <usb.h>
 #include <usbdlib.h>
+#include <wdfusb.h>
 #include <udecx.h>
 #include <initguid.h>
 
