@@ -53,10 +53,11 @@ src/providers/bluetooth/bluetooth_provider.cpp
 src/providers/wifi/wifi_provider.cpp
 src/cli/main.cpp
 "
+PL_DEFS="-DPL_ENABLE_SERIAL=1 -DPL_ENABLE_ETHERNET=1 -DPL_ENABLE_USB=1 -DPL_ENABLE_PARALLEL=1 -DPL_ENABLE_BLUETOOTH=1 -DPL_ENABLE_WIFI=1"
 OBJS="$TMP/pl_contract_wire.o"
 for s in $SDK_SRCS; do
     base="$(echo "$s" | tr '/.' '__')"
-    g++ -std=c++23 -O2 -Wall -Wextra \
+    g++ -std=c++23 -O2 -Wall -Wextra $PL_DEFS \
         -I"$ROOT/PeripheralLink/include" -I"$ROOT/PeripheralLink-Contract/include" \
         -c "$ROOT/PeripheralLink/$s" -o "$TMP/$base.o"
     OBJS="$OBJS $TMP/$base.o"
