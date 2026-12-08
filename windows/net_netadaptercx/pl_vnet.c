@@ -66,7 +66,7 @@ PlContractStatus pl_vnet_core_handle_frame(PlVNetCoreState* st,
                     server_h.reserved = 0u;
                     server_h.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
                     server_h.fidelity_level = 3u; /* V3: NetAdapterCx Virtual Ethernet */
-                    server_h.capability_mask = PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS;
+                    server_h.capability_mask = PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT;
                     st2 = pl_contract_negotiate(&client_h, &server_h, &neg);
                     if (st2 == PL_CSTATUS_OK) {
                         st2 = pl_hello_encode(&neg, reply_buf, sizeof(reply_buf));
@@ -180,8 +180,20 @@ typedef struct _PL_VNET_CTL_CTX {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_WDF_CTX, PlVNetGetContext)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_CTL_CTX, PlVNetGetCtlContext)
 
+static VOID PlVNetDrainPacketQueue(NETPACKETQUEUE PacketQueue) {
+    const NET_RING_COLLECTION* rings = NetPacketQueueGetRingCollection(PacketQueue);
+    NET_RING* pr = NetRingCollectionGetPacketRing(rings);
+    NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
+    while (pr->BeginIndex != pr->EndIndex) {
+        NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
+        pkt->Ignore = 1;
+        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+    }
+    fr->BeginIndex = fr->EndIndex;
+}
+
 static VOID EvtPacketQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    UNREFERENCED_PARAMETER(PacketQueue);
+    PlVNetDrainPacketQueue(PacketQueue);
 }
 
 static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOOLEAN NotificationEnabled) {
@@ -190,7 +202,7 @@ static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOO
 }
 
 static VOID EvtPacketQueueCancel(NETPACKETQUEUE PacketQueue) {
-    UNREFERENCED_PARAMETER(PacketQueue);
+    PlVNetDrainPacketQueue(PacketQueue);
 }
 
 static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQueueInit) {
@@ -429,7 +441,12 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->Adapter = NULL;
     ctx->ControlDevice = NULL;
     pl_vnet_core_init(&ctx->Core, 1u, 0x01u);
-    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
+        status = WdfSpinLockCreate(&lockAttrs, &ctx->Lock);
+    }
     if (!NT_SUCCESS(status)) {
         return status;
     }

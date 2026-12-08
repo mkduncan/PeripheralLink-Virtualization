@@ -1289,7 +1289,7 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                     server_h.reserved = 0u;
                     server_h.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
                     server_h.fidelity_level = 4u; /* V4: UdeCx Virtual USB Host Controller */
-                    server_h.capability_mask = PL_CCAP_USB | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS;
+                    server_h.capability_mask = PL_CCAP_USB | PL_CCAP_FAULT_INJECT;
                     st2 = pl_contract_negotiate(&client_h, &server_h, &neg);
                     if (st2 == PL_CSTATUS_OK) {
                         st2 = pl_hello_encode(&neg, reply_buf, PL_VUSB_MAX_REPLY_BYTES);
@@ -1445,6 +1445,25 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                     resp.status = st2;
                     break;
                 }
+                bool returns_data =
+                    (req_urb.transfer_type == (uint8_t)PL_USB_XFER_CONTROL &&
+                     (req_urb.setup_packet[0] & 0x80u) != 0u) ||
+                    (req_urb.transfer_type != (uint8_t)PL_USB_XFER_CONTROL &&
+                     (req_urb.endpoint_address & 0x80u) != 0u);
+                size_t expected_in_bytes = 0u;
+                if (returns_data) {
+                    if (req_urb.transfer_type == (uint8_t)PL_USB_XFER_BULK) {
+                        size_t want = usb_min_size((size_t)req_urb.transfer_length, PL_VUSB_MAX_URB_DATA);
+                        expected_in_bytes = usb_min_size(want, port->bulk_in_count);
+                    } else if (req_urb.transfer_type == (uint8_t)PL_USB_XFER_INTERRUPT && port->intr_in_ready) {
+                        size_t want = usb_min_size((size_t)req_urb.transfer_length, PL_VUSB_MAX_URB_DATA);
+                        expected_in_bytes = usb_min_size(want, port->intr_in_len);
+                    }
+                }
+                /* Check caller output capacity BEFORE popping bulk/interrupt IN rings so undersized buffers lose zero bytes */
+                if (out_cap < PL_CONTRACT_HEADER_SIZE + PL_USB_URB_HEADER_SIZE + expected_in_bytes) {
+                    return PL_CSTATUS_BUFFER_TOO_SMALL;
+                }
                 const uint8_t* urb_data = (payload_len > PL_USB_URB_HEADER_SIZE)
                                         ? (payload + PL_USB_URB_HEADER_SIZE)
                                         : NULL;
@@ -1456,11 +1475,6 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                 resp.device_generation = port->generation;
                 resp.status = st2;
                 if (pl_usb_urb_header_encode(&out_urb, reply_buf, PL_VUSB_MAX_REPLY_BYTES) == PL_CSTATUS_OK) {
-                    bool returns_data =
-                        (req_urb.transfer_type == (uint8_t)PL_USB_XFER_CONTROL &&
-                         (req_urb.setup_packet[0] & 0x80u) != 0u) ||
-                        (req_urb.transfer_type != (uint8_t)PL_USB_XFER_CONTROL &&
-                         (req_urb.endpoint_address & 0x80u) != 0u);
                     reply_len = PL_USB_URB_HEADER_SIZE + (returns_data ? (size_t)out_urb.actual_length : 0u);
                 }
                 break;
@@ -2021,7 +2035,12 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     ctx = PlVUsbGetControllerCtx(device);
     pl_vusb_controller_init(&ctx->Core, 1u);
-    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
+        status = WdfSpinLockCreate(&lockAttrs, &ctx->Lock);
+    }
     if (!NT_SUCCESS(status)) {
         return status;
     }

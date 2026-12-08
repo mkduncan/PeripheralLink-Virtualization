@@ -169,8 +169,13 @@ PlContractStatus pl_vserial_core_handle_frame(PlVSerialCoreState* st,
                 break;
             }
             case PL_SERIAL_OP_TX_DATA: {
+                /* Check caller output capacity BEFORE popping TX ring so undersized buffers never lose data */
+                size_t to_pop = (st->tx_count < PL_VSERIAL_MAX_REPLY_BYTES) ? st->tx_count : PL_VSERIAL_MAX_REPLY_BYTES;
+                if (out_cap < PL_CONTRACT_HEADER_SIZE + to_pop) {
+                    return PL_CSTATUS_BUFFER_TOO_SMALL;
+                }
                 /* Virtual device simulator drains bytes written by OS application WriteFile() */
-                reply_len = ring_pop(st->tx_ring, &st->tx_tail, &st->tx_count, reply_buf, PL_VSERIAL_MAX_REPLY_BYTES);
+                reply_len = ring_pop(st->tx_ring, &st->tx_tail, &st->tx_count, reply_buf, to_pop);
                 resp.status = PL_CSTATUS_OK;
                 break;
             }
@@ -428,7 +433,10 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
     ctx->ControlDevice = NULL;
     pl_vserial_core_init(&ctx->Core, 1u);
-    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
+    WDF_OBJECT_ATTRIBUTES lockAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+    lockAttrs.ParentObject = device;
+    status = WdfWaitLockCreate(&lockAttrs, &ctx->Lock);
     if (!NT_SUCCESS(status)) return status;
 
     status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_COMPORT, NULL);

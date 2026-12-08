@@ -298,7 +298,7 @@ PlContractStatus pl_vhid_core_handle_frame(PlVHidCoreState* st,
                 server_h.reserved = 0u;
                 server_h.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
                 server_h.fidelity_level = 3u; /* V3: VHF Virtual HID (NOT V4 USB host controller) */
-                server_h.capability_mask = PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS;
+                server_h.capability_mask = PL_CCAP_EXTENSIONS;
                 st2 = pl_contract_negotiate(&client_h, &server_h, &neg);
                 if (st2 == PL_CSTATUS_OK) {
                     st2 = pl_hello_encode(&neg, reply_buf, sizeof(reply_buf));
@@ -327,6 +327,13 @@ PlContractStatus pl_vhid_core_handle_frame(PlVHidCoreState* st,
                 break;
             }
             case PL_VHID_OP_READ_INPUT: {
+                /* Check caller output capacity BEFORE popping input queue so undersized buffers never lose reports */
+                if (st->input_count > 0u) {
+                    size_t needed = PL_CONTRACT_HEADER_SIZE + 1u + st->input_queue[st->input_tail].length;
+                    if (out_cap < needed) {
+                        return PL_CSTATUS_BUFFER_TOO_SMALL;
+                    }
+                }
                 uint8_t rid = 0u;
                 size_t n = 0u;
                 resp.status = pl_vhid_core_read_input_report(
@@ -347,6 +354,13 @@ PlContractStatus pl_vhid_core_handle_frame(PlVHidCoreState* st,
                 break;
             }
             case PL_VHID_OP_READ_OUTPUT: {
+                /* Check caller output capacity BEFORE popping output queue so undersized buffers never lose reports */
+                if (st->output_count > 0u) {
+                    size_t needed = PL_CONTRACT_HEADER_SIZE + 1u + st->output_queue[st->output_tail].length;
+                    if (out_cap < needed) {
+                        return PL_CSTATUS_BUFFER_TOO_SMALL;
+                    }
+                }
                 uint8_t rid = 0u;
                 size_t n = 0u;
                 resp.status = pl_vhid_core_read_output_report(
@@ -662,7 +676,12 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     KeInitializeEvent(&ctx->VhfDrainEvent, NotificationEvent, TRUE);
     pl_vhid_core_init(&ctx->Core, 1u);
 
-    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
+    {
+        WDF_OBJECT_ATTRIBUTES lockAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
+        lockAttrs.ParentObject = device;
+        status = WdfSpinLockCreate(&lockAttrs, &ctx->Lock);
+    }
     if (!NT_SUCCESS(status)) {
         return status;
     }

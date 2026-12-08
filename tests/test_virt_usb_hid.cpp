@@ -129,8 +129,8 @@ void test_vusb_hello_and_personalities() {
     auto ctrl = std::make_unique<PlVUsbControllerState>();
     pl_vusb_controller_init(ctrl.get(), 1u);
 
-    /* 1. HELLO negotiation confirms V4 fidelity & USB capability */
-    PlHelloPayload client_h{1u, 1u, 0u, 0u, 65536u, 4u, PL_CCAP_USB | PL_CCAP_FAULT_INJECT};
+    /* 1. HELLO negotiation confirms V4 fidelity & USB capability without unimplemented CANCEL/EVENTS */
+    PlHelloPayload client_h{1u, 1u, 0u, 0u, 65536u, 4u, PL_CCAP_USB | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
     uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
     CHECK(pl_hello_encode(&client_h, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
     auto hres = send_vusb_frame(ctrl.get(), PL_FAMILY_CONTROL, PL_OP_HELLO, 1u, 0u, 0u, hraw, sizeof(hraw));
@@ -138,6 +138,7 @@ void test_vusb_hello_and_personalities() {
     PlHelloPayload neg{};
     CHECK(pl_hello_decode(hres.payload.data(), hres.payload.size(), &neg) == PL_CSTATUS_OK);
     CHECK(neg.fidelity_level == 4u && (neg.capability_mask & PL_CCAP_USB) != 0u);
+    CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
 
     /* 2. Reject disallowed VID (including unassigned 0xFFFF) and out-of-range PID (> 0x000F) */
     auto bad_vid = attach_personality(ctrl.get(), 2u, 999u, PL_VUSB_PERSONALITY_PRINTER, 0u, 0xFFFFu, 0x0001u);
@@ -302,6 +303,25 @@ void test_vusb_printer_ops_bulk_stall_faults_and_detach() {
     CHECK(bout_urb.actual_length == 150u);
     CHECK(prn->endpoints[1].packets_transferred == 3u); /* 64 + 64 + 22 */
 
+    /* Undersized output buffer on Bulk IN SUBMIT_URB MUST return BUFFER_TOO_SMALL without popping bulk_in_ring */
+    {
+        PlUsbUrbHeader in_u{};
+        in_u.endpoint_address = 0x81u;
+        in_u.transfer_type = static_cast<uint8_t>(PL_USB_XFER_BULK);
+        in_u.transfer_length = 256u;
+        uint8_t u_raw[PL_USB_URB_HEADER_SIZE];
+        CHECK(pl_usb_urb_header_encode(&in_u, u_raw, sizeof(u_raw)) == PL_CSTATUS_OK);
+        PlContractHeader req_hdr{};
+        pl_contract_header_init(&req_hdr, PL_FAMILY_USB, PL_USB_OP_SUBMIT_URB, req++, 1u, 501u);
+        req_hdr.device_generation = gen;
+        uint8_t in_f[256];
+        size_t in_l = 0u, tiny_l = 0u;
+        CHECK(pl_contract_encode_frame(&req_hdr, u_raw, sizeof(u_raw), in_f, sizeof(in_f), &in_l) == PL_CSTATUS_OK);
+        uint8_t tiny_f[PL_CONTRACT_HEADER_SIZE + PL_USB_URB_HEADER_SIZE + 8u] = {};
+        CHECK(pl_vusb_controller_handle_frame(ctrl.get(), in_f, in_l, tiny_f, sizeof(tiny_f), &tiny_l) == PL_CSTATUS_BUFFER_TOO_SMALL);
+        CHECK(prn->bulk_in_count == 150u);
+    }
+
     auto bin = submit_data_urb(ctrl.get(), req++, 501u, gen, 0x81u, PL_USB_XFER_BULK, 256u);
     CHECK(bin.resp.status == PL_CSTATUS_OK);
     PlUsbUrbHeader bin_urb{};
@@ -454,7 +474,7 @@ void test_vhid_core_and_contract() {
     size_t rlen = 0u;
 
     /* 1. HELLO reports fidelity_level == 3 (V3 VHF, distinct from V4 UdeCx) */
-    PlHelloPayload ch{1u, 1u, 0u, 0u, 4096u, 4u, PL_CCAP_EXTENSIONS | PL_CCAP_EVENTS};
+    PlHelloPayload ch{1u, 1u, 0u, 0u, 4096u, 4u, PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
     uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
     CHECK(pl_hello_encode(&ch, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
     pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u, 1u, 301u);
@@ -463,8 +483,9 @@ void test_vhid_core_and_contract() {
     CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
     PlHelloPayload neg{};
     CHECK(pl_hello_decode(rpay, rlen, &neg) == PL_CSTATUS_OK && neg.fidelity_level == 3u);
+    CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
 
-    /* 2. Input report submission via PLK1 frame & readback */
+    /* 2. Input report submission via PLK1 frame: undersized output buffer preserves queued report */
     const uint8_t input_msg[9] = {0x01u, 0xDEu, 0xADu, 0xBEu, 0xEFu, 0x01u, 0x02u, 0x03u, 0x04u};
     pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_SUBMIT_INPUT, 2u, 1u, 301u);
     CHECK(pl_contract_encode_frame(&req, input_msg, sizeof(input_msg), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
@@ -473,16 +494,24 @@ void test_vhid_core_and_contract() {
 
     pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_READ_INPUT, 3u, 1u, 301u);
     CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    uint8_t tiny_hid[PL_CONTRACT_HEADER_SIZE + 2u] = {};
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, tiny_hid, sizeof(tiny_hid), &out_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+    CHECK(st.input_count == 1u);
     CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
     CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
     CHECK(resp.status == PL_CSTATUS_OK && rlen == sizeof(input_msg) && std::memcmp(rpay, input_msg, sizeof(input_msg)) == 0);
 
-    /* 3. Output report write & device-side readback */
+    /* 3. Output report write & undersized READ_OUTPUT preserves queued report */
     const uint8_t output_msg[9] = {0x01u, 0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u};
     pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_WRITE_OUTPUT, 4u, 1u, 301u);
     CHECK(pl_contract_encode_frame(&req, output_msg, sizeof(output_msg), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
     CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
     CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_OK);
+
+    pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_READ_OUTPUT, 40u, 1u, 301u);
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, tiny_hid, sizeof(tiny_hid), &out_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+    CHECK(st.output_count == 1u);
 
     uint8_t out_rid = 0u;
     uint8_t out_read[16] = {};

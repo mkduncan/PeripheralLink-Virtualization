@@ -32,13 +32,18 @@ void test_windows_vserial_driver_core() {
     CHECK(resp.status == PL_CSTATUS_OK);
     CHECK(st.line_coding.baud_rate == 19200u && st.line_coding.flow_control == 1u);
 
-    /* 2. App writes bytes -> driver drains via PL_SERIAL_OP_TX_DATA */
+    /* 2. App writes bytes -> undersized output buffer MUST return BUFFER_TOO_SMALL without losing bytes */
     const uint8_t msg[] = "@ID?\r\n";
     PlContractStatus wst = PL_CSTATUS_OK;
     CHECK(pl_vserial_core_app_write(&st, msg, 6u, &wst) == 6u && wst == PL_CSTATUS_OK);
 
     pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, 2u, 1u, 101u);
     CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    uint8_t tiny_out[PL_CONTRACT_HEADER_SIZE + 2u] = {};
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, tiny_out, sizeof(tiny_out), &out_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+    CHECK(st.tx_count == 6u);
+
+    /* Retry with sufficient output buffer drains all 6 bytes intact */
     CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
     const uint8_t* tx_payload = nullptr;
     size_t tx_len = 0;
@@ -135,8 +140,8 @@ void test_windows_vnet_driver_core() {
     CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
     CHECK(resp.status == PL_CSTATUS_DISCONNECTED && st.dropped_frames == 1u);
 
-    /* Control ops: HELLO negotiation & CANCEL */
-    PlHelloPayload ch{1u, 1u, 0u, 0u, 65536u, 3u, PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL};
+    /* Control ops: HELLO negotiation must NOT advertise unimplemented CANCEL or EVENTS caps */
+    PlHelloPayload ch{1u, 1u, 0u, 0u, 65536u, 3u, PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
     uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
     CHECK(pl_hello_encode(&ch, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
     pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_HELLO, 14u, 1u, 201u);
@@ -148,6 +153,7 @@ void test_windows_vnet_driver_core() {
     PlHelloPayload neg{};
     CHECK(resp.status == PL_CSTATUS_OK && pl_hello_decode(hpay, hpay_len, &neg) == PL_CSTATUS_OK);
     CHECK(neg.fidelity_level == 3u && (neg.capability_mask & PL_CCAP_NETWORK) != 0u);
+    CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
 
     PlCancelPayload cp{11u};
     uint8_t craw[PL_CANCEL_PAYLOAD_SIZE];
