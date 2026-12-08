@@ -113,7 +113,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           Write-Host "=== [4/5] Compiling pl_vnet.c (PL_BUILD_WDK_KMDF + NetAdapterCx 2.x) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DNET_ADAPTER_CX_VERSION_MAJOR=2 /DNET_ADAPTER_CX_VERSION_MINOR=6 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\net_netadaptercx PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.c /Fo"$objDir\pl_vnet.obj"
+          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DNET_VERSION_MAJOR=2 /DNET_VERSION_MINOR=6 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\net_netadaptercx PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.c /Fo"$objDir\pl_vnet.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           Write-Host "=== [5/5] Compiling pl_vusb.c (PL_BUILD_WDK_KMDF + UdeCx 1.1) ==="
