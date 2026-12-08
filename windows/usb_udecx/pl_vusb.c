@@ -1843,7 +1843,7 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     UdecxUsbDeviceInitSetSpeed(devInit, UdecxUsbFullSpeed);
     UdecxUsbDeviceInitSetEndpointsType(devInit, UdecxEndpointTypeDynamic);
 
-    UDECX_USB_DEVICE_STATE_CHANGE_CALLBACKS_INIT(&stateCbs);
+    UDECX_USB_DEVICE_CALLBACKS_INIT(&stateCbs);
     stateCbs.EvtUsbDeviceDefaultEndpointAdd = EvtUsbDeviceDefaultEndpointAdd;
     stateCbs.EvtUsbDeviceEndpointAdd = EvtUsbDeviceEndpointAdd;
     stateCbs.EvtUsbDeviceEndpointsConfigure = EvtUsbDeviceEndpointsConfigure;
@@ -2010,7 +2010,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
-    DECLARE_CONST_UNICODE_STRING(sddlControl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    static const UNICODE_STRING sddlControl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device = NULL;
     UDECX_WDF_DEVICE_CONFIG udeCfg;

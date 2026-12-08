@@ -210,9 +210,9 @@ PlContractStatus pl_vserial_core_handle_frame(PlVSerialCoreState* st,
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
 #include <winioctl.h>
-#include <initguid.h>
 #include <ntddser.h>
 #include <wdf.h>
+#include <initguid.h>
 
 /* {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E02} — Virtual Serial Control Plane Interface */
 DEFINE_GUID(GUID_DEVINTERFACE_PL_VSERIAL_CTL,
@@ -366,7 +366,7 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
 
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
-    DECLARE_CONST_UNICODE_STRING(ctlRef, L"Control");
+    static const UNICODE_STRING ctlRef = RTL_CONSTANT_STRING(L"Control");
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceSurpriseRemoval = EvtDeviceSurpriseRemoval;

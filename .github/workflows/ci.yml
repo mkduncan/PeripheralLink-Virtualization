@@ -61,8 +61,9 @@ jobs:
           $umdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\umdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $udeDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\ude") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $netcxDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\netcx\kmdf\adapter") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-          $netcxSharedDir = Join-Path $wdkPkg.FullName "c\Include\$verDir\shared\netcx\shared\1.0"
-          Write-Host "WDK: $($wdkPkg.Name) ($verDir) | KMDF: $kmdfDir | UMDF: $umdfDir | UDE: $udeDir | NetCx: $netcxDir"
+          $netExtHdr = Get-ChildItem -Path $wdkPkg.FullName -Recurse -Filter "extension.h" | Where-Object { $_.FullName -like "*\net\extension.h" } | Sort-Object FullName -Descending | Select-Object -First 1
+          $netcxSharedDir = if ($netExtHdr) { Split-Path -Parent (Split-Path -Parent $netExtHdr.FullName) } else { "" }
+          Write-Host "WDK: $($wdkPkg.Name) ($verDir) | KMDF: $kmdfDir | UMDF: $umdfDir | UDE: $udeDir | NetCx: $netcxDir | NetShared: $netcxSharedDir"
 
           $kmInc = @(
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\km"),
@@ -72,10 +73,9 @@ jobs:
             $kmdfDir,
             $udeDir,
             $netcxDir,
-            $netcxSharedDir,
-            "PeripheralLink-Contract\include"
-          ) | Where-Object { Test-Path $_ }
-          $kmIncFlags = $kmInc | ForEach-Object { "/I$_" }
+            $netcxSharedDir
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $kmIncFlags = ($kmInc | ForEach-Object { "/external:I$_" }) + @("/IPeripheralLink-Contract\include")
 
           $umInc = @(
             (Join-Path $sdkPkg.FullName "c\Include\$verDir\um"),
@@ -83,10 +83,9 @@ jobs:
             (Join-Path $sdkPkg.FullName "c\Include\$verDir\ucrt"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\um"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\shared"),
-            $umdfDir,
-            "PeripheralLink-Contract\include"
-          ) | Where-Object { Test-Path $_ }
-          $umIncFlags = $umInc | ForEach-Object { "/I$_" }
+            $umdfDir
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $umIncFlags = ($umInc | ForEach-Object { "/external:I$_" }) + @("/IPeripheralLink-Contract\include")
 
           $objDir = Join-Path $env:RUNNER_TEMP "wdk-objs"
           New-Item -ItemType Directory -Force -Path $objDir | Out-Null
@@ -94,23 +93,23 @@ jobs:
           $wdkFailures = 0
 
           Write-Host "=== [1/5] Compiling pl_contract_wire.c (KMDF /kernel) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /WX /D_AMD64_ /DAMD64 /D_WIN64 /DPOOL_NX_OPTIN=1 @kmIncFlags PeripheralLink-Contract\src\pl_contract_wire.c /Fo"$objDir\pl_contract_wire.obj"
+          cl /nologo /c /TC /std:c11 /kernel /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DPOOL_NX_OPTIN=1 @kmIncFlags PeripheralLink-Contract\src\pl_contract_wire.c /Fo"$objDir\pl_contract_wire.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           Write-Host "=== [2/5] Compiling pl_vserial.c (PL_BUILD_WDK_UMDF) ==="
-          cl /nologo /c /TC /std:c11 /W4 /D_AMD64_ /DAMD64 /D_WIN64 /DUMDF_VERSION_MAJOR=2 /DUMDF_VERSION_MINOR=33 /DPL_BUILD_WDK_UMDF=1 @umIncFlags /IPeripheralLink-Virtualization\windows\serial_umdf PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.c /Fo"$objDir\pl_vserial.obj"
+          cl /nologo /c /TC /std:c11 /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DUMDF_VERSION_MAJOR=2 /DUMDF_VERSION_MINOR=35 /DPL_BUILD_WDK_UMDF=1 @umIncFlags /IPeripheralLink-Virtualization\windows\serial_umdf PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.c /Fo"$objDir\pl_vserial.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           Write-Host "=== [3/5] Compiling pl_vhid.c (PL_BUILD_WDK_KMDF + VHF) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\hid_vhf PeripheralLink-Virtualization\windows\hid_vhf\pl_vhid.c /Fo"$objDir\pl_vhid.obj"
+          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\hid_vhf PeripheralLink-Virtualization\windows\hid_vhf\pl_vhid.c /Fo"$objDir\pl_vhid.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           Write-Host "=== [4/5] Compiling pl_vnet.c (PL_BUILD_WDK_KMDF + NetAdapterCx 2.x) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33 /DNET_ADAPTER_CX_VERSION_MAJOR=2 /DNET_ADAPTER_CX_VERSION_MINOR=2 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\net_netadaptercx PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.c /Fo"$objDir\pl_vnet.obj"
+          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DNET_ADAPTER_CX_VERSION_MAJOR=2 /DNET_ADAPTER_CX_VERSION_MINOR=6 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\net_netadaptercx PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.c /Fo"$objDir\pl_vnet.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           Write-Host "=== [5/5] Compiling pl_vusb.c (PL_BUILD_WDK_KMDF + UdeCx 1.1) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33 /DUDECX_VERSION_MAJOR=1 /DUDECX_VERSION_MINOR=1 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\usb_udecx PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c /Fo"$objDir\pl_vusb.obj"
+          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DUDECX_VERSION_MAJOR=1 /DUDECX_VERSION_MINOR=1 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\usb_udecx PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c /Fo"$objDir\pl_vusb.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           if ($wdkFailures -ne 0) {

@@ -644,7 +644,7 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
 
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
-    DECLARE_CONST_UNICODE_STRING(sddlControl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    static const UNICODE_STRING sddlControl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device = NULL;

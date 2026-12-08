@@ -360,8 +360,8 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
 }
 
 static NTSTATUS PlVNetCreateControlDevice(WDFDRIVER Driver, WDFDEVICE AdapterDevice, WDFDEVICE* OutCtlDevice) {
-    DECLARE_CONST_UNICODE_STRING(ctlDeviceName, L"\\Device\\PeripheralLinkNetCtl");
-    DECLARE_CONST_UNICODE_STRING(ctlSymLink, L"\\DosDevices\\PeripheralLinkNetCtl");
+    static const UNICODE_STRING ctlDeviceName = RTL_CONSTANT_STRING(L"\\Device\\PeripheralLinkNetCtl");
+    static const UNICODE_STRING ctlSymLink = RTL_CONSTANT_STRING(L"\\DosDevices\\PeripheralLinkNetCtl");
     PWDFDEVICE_INIT ctlInit = NULL;
     WDF_OBJECT_ATTRIBUTES ctlAttrs;
     WDF_IO_QUEUE_CONFIG ctlQueueCfg;
