@@ -1,10 +1,15 @@
 name: PeripheralLink-Virtualization CI (Driver Cores, QMP, Linux Scripts)
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'ci/**' ]
   pull_request:
     branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -13,6 +18,7 @@ jobs:
   windows-driver-cores-and-qmp:
     name: Windows MSVC Driver Cores & Mock QMP
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,6 +47,7 @@ jobs:
   linux-cores-scripts-and-qmp:
     name: Linux GCC Driver Cores, QMP & Shell Validation
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
