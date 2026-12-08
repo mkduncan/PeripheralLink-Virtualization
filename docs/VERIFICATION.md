@@ -1,12 +1,20 @@
 # Verification Ledger — `PeripheralLink-Virtualization` (`v0.1.0`)
 
-Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight check cited for `PeripheralLink-Virtualization` is recorded below from clean, committed trees. Local runs replace cloud CI workflows.
+Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight check cited for `PeripheralLink-Virtualization` is recorded below from clean, committed trees. On `2026-12-08`, GitHub Actions was re-enabled on `mkduncan/PeripheralLink-Virtualization` (`gh api repos/mkduncan/PeripheralLink-Virtualization/actions/permissions` -> `"enabled": true`) on standard free GitHub-hosted runners only.
 
 **Host Machine:** Windows 10 Pro x64 (`Intel Core i5-1135G7`, 4C/8T) + WSL2 Ubuntu 26.04 LTS (`Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`). All timings are host-specific and provisional.
 
 ---
 
-## 1. Recorded Clean-Tree Verification Runs (`2026-12-07`, Commit `2a90ece`)
+## 1. Recorded GitHub Actions CI Runs (`2026-12-08`, Standard Free Hosted Runners)
+
+| Run | Branch / Commit | Workflow / Jobs | Toolchain & Runners | Date | Counts (Pass / Fail / Skip) | Fidelity Established | CI Run URL |
+|---|---|---|---|---|---|---|---|
+| **Baseline CI (`ci.yml`)** | `ci/baseline` (`a85c8e8`; code identical to published `main` `031f689`, workflow-only trigger/timeout diff) | 2 jobs: Linux GCC Driver Cores, QMP & Shell Validation (`24 s`); Windows MSVC Driver Cores & Mock QMP + 4 read-only dry-run lab scripts (`52 s`) | `ubuntu-24.04` (GCC `13.3.0`), `windows-latest` (MSVC `19.52.37029` x64) | 2026-12-08 | **2 / 0 / 0 jobs** (`3/3` CTest on both Linux & Windows; all `.sh` `sh -n`/LF checks PASS; 4/4 lab scripts `DRY_RUN_COMPLETE`) | **Unit (driver cores)** + **V2 Mock-QMP** + **shell syntax** (WDF drivers NOT compiled) | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/48174958104 |
+
+---
+
+## 2. Recorded Local Clean-Tree Verification Runs (`2026-12-07`, Commit `2a90ece`)
 
 | Run | Commit | Command | Toolchain & Version | Machine / Env | Date | Duration | Counts (Pass / Fail / Skip) | Fidelity Established | Log Path (local, gitignored) |
 |---|---|---|---|---|---|---|---|---|---|
@@ -19,7 +27,7 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 
 ---
 
-## 2. Conformance Defect Reproduction & Revert Proofs (Scratch Worktrees)
+## 3. Conformance Defect Reproduction & Revert Proofs (Scratch Worktrees)
 
 | Commit | Change Verified | Guarding Test | Revert Failure Proof |
 |---|---|---|---|
@@ -27,7 +35,7 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 
 ---
 
-## 3. Blocked & Unverified Runs (Explicit)
+## 4. Blocked & Unverified Runs (Explicit)
 
 | Target / Run | Status | Reason Blocked / Missing Prerequisite |
 |---|---|---|
