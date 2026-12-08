@@ -33,19 +33,48 @@ jobs:
       - name: Configure, Build & Test
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/msvc-x64
           ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
+      - name: Probe Pre-Installed & NuGet WDK Availability (Read-Only Inventory)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $kitsInc = "C:\Program Files (x86)\Windows Kits\10\Include"
+          $preKm = @()
+          if (Test-Path $kitsInc) {
+            $preKm = Get-ChildItem -Path $kitsInc -Recurse -Filter "ntddk.h" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          }
+          Write-Host "Pre-installed WDK ntddk.h hits: $($preKm.Count)"
+          if ($preKm.Count -gt 0) { $preKm | ForEach-Object { Write-Host "  $_" } }
+          $nuget = Get-Command nuget -ErrorAction SilentlyContinue
+          Write-Host "nuget CLI available: $([bool]$nuget)"
+          if ($nuget) {
+            $wdkDir = Join-Path $env:RUNNER_TEMP "wdk-probe"
+            New-Item -ItemType Directory -Force -Path $wdkDir | Out-Null
+            nuget install Microsoft.Windows.WDK.x64 -OutputDirectory $wdkDir -NonInteractive
+            nuget install Microsoft.Windows.SDK.CPP.x64 -OutputDirectory $wdkDir -NonInteractive
+            foreach ($hdr in @("ntddk.h", "wdf.h", "udecx.h", "vhf.h", "netadaptercx.h")) {
+              $found = Get-ChildItem -Path $wdkDir -Recurse -Filter $hdr -ErrorAction SilentlyContinue | Select-Object -First 3 -ExpandProperty FullName
+              Write-Host "NuGet WDK header ${hdr}: $($found.Count) match(es)"
+              $found | ForEach-Object { Write-Host "  $_" }
+            }
+          }
       - name: Dry-Run Lab Provisioning Scripts (Read-Only)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/install-prerequisites.ps1
           powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/provision-windows-wdk-vm.ps1
           powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/provision-linux-v4-vm.ps1
           powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/provision-legacy-vms.ps1
 
   linux-cores-scripts-and-qmp:
-    name: Linux GCC Driver Cores, QMP & Shell Validation
+    name: Linux GCC Driver Cores, QMP, V3 PTY/veth & Shell Validation
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -56,13 +85,44 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           path: PeripheralLink-Contract
-      - name: Install Ninja & Clang-Tidy
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-tidy
+      - name: Install Ninja & iproute2
+        run: sudo apt-get update && sudo apt-get install -y ninja-build iproute2
       - name: Build & Test Driver Cores + QMP
         run: |
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/linux
           ctest --test-dir PeripheralLink-Virtualization/build/linux --output-on-failure
+      - name: Verify Live Linux V3 PTY Serial Bridge (stty + Python termios)
+        run: |
+          ./PeripheralLink-Virtualization/build/linux/pl_pty_bridge 5000 > /tmp/pl_pty.out &
+          BRIDGE_PID=$!
+          sleep 0.3
+          SLAVE=$(grep '^PTY_SLAVE=' /tmp/pl_pty.out | head -n1 | cut -d= -f2)
+          test -c "$SLAVE"
+          stty -F "$SLAVE" -a | head -n 2
+          python3 - "$SLAVE" <<'PY'
+          import os, sys, termios, select
+          dev = sys.argv[1]
+          fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+          try:
+              attrs = termios.tcgetattr(fd)
+              attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+              termios.tcsetattr(fd, termios.TCSANOW, attrs)
+              os.write(fd, b"@ID?\r\n")
+              r, _, _ = select.select([fd], [], [], 1.0)
+              assert r, "Timeout reading from PTY"
+              reply = os.read(fd, 256).decode("utf-8", errors="replace")
+              assert "PL-REF-LP1" in reply, f"Bad PTY reply: {reply!r}"
+              print("CI_V3_PTY_TERMIOS_OK:", reply.strip())
+          finally:
+              os.close(fd)
+          PY
+          kill "$BRIDGE_PID" 2>/dev/null || true
+          wait "$BRIDGE_PID" 2>/dev/null || true
+      - name: Verify Two-Namespace veth Helper (pl_net_virt.sh demo & netem)
+        run: |
+          sudo sh PeripheralLink-Virtualization/linux/network/pl_net_virt.sh demo
+          sudo sh PeripheralLink-Virtualization/linux/network/pl_net_virt.sh netem 10 0
       - name: Validate All Linux Shell Scripts (sh -n & Pure LF)
         run: |
           for s in PeripheralLink-Virtualization/linux/*/*.sh PeripheralLink-Virtualization/qemu/scripts/*.sh PeripheralLink-Virtualization/scripts/*.sh PeripheralLink-Virtualization/lab-provisioning/*.sh; do
