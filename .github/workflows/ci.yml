@@ -1,0 +1,64 @@
+name: PeripheralLink-Virtualization CI (Driver Cores, QMP, Linux Scripts)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-driver-cores-and-qmp:
+    name: Windows MSVC Driver Cores & Mock QMP
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure, Build & Test
+        shell: pwsh
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build/msvc-x64
+          ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
+      - name: Dry-Run Lab Provisioning Scripts (Read-Only)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/install-prerequisites.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/provision-windows-wdk-vm.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/provision-linux-v4-vm.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization/lab-provisioning/provision-legacy-vms.ps1
+
+  linux-cores-scripts-and-qmp:
+    name: Linux GCC Driver Cores, QMP & Shell Validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja & Clang-Tidy
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-tidy
+      - name: Build & Test Driver Cores + QMP
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build/linux
+          ctest --test-dir PeripheralLink-Virtualization/build/linux --output-on-failure
+      - name: Validate All Linux Shell Scripts (sh -n & Pure LF)
+        run: |
+          for s in PeripheralLink-Virtualization/linux/*/*.sh PeripheralLink-Virtualization/qemu/scripts/*.sh PeripheralLink-Virtualization/scripts/*.sh PeripheralLink-Virtualization/lab-provisioning/*.sh; do
+            sh -n "$s"
+            ! grep -q $'\r' "$s"
+          done

@@ -1,0 +1,72 @@
+;
+; PeripheralLink Virtual Network Adapter (NetAdapterCx)
+; Isolated test network adapter; NEVER bridges onto physical networks automatically.
+; Install ONLY inside disposable Windows VMs with test-signing enabled.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = pl_vnet.cat
+DriverVer   = 12/07/2026,0.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = PlVNet_Install, ROOT\PeripheralLink_VNet
+
+[PlVNet_Install.NT]
+Characteristics    = 0x1 ; NCF_VIRTUAL
+*IfType            = 6   ; IF_TYPE_ETHERNET_CSMACD
+*MediaType         = 0   ; NdisMedium802_3
+*PhysicalMediaType = 14  ; NdisPhysicalMedium802_3
+*IfConnectorPresent = 0
+*ConnectionType    = 1   ; NET_IF_CONNECTION_DEDICATED
+*DirectionType     = 0   ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType        = 2   ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback  = 0
+CopyFiles          = DriverCopy
+
+[PlVNet_Install.NT.HW]
+AddReg = PlVNet_Security_AddReg
+
+[PlVNet_Security_AddReg]
+; Restrictive SDDL: SYSTEM and Built-in Administrators only
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[PlVNet_Install.NT.Services]
+AddService = pl_vnet, 2, PlVNet_Service
+
+[PlVNet_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pl_vnet.sys
+
+[PlVNet_Install.NT.Wdf]
+KmdfService = pl_vnet, PlVNet_WdfSection
+
+[PlVNet_WdfSection]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+pl_vnet.sys = 1,,
+
+[DriverCopy]
+pl_vnet.sys
+
+[DestinationDirs]
+DriverCopy = 13
+
+[Strings]
+ManufacturerName = "PeripheralLink Virtualization Lab"
+DeviceDesc       = "PeripheralLink Virtual Ethernet Adapter (NetAdapterCx)"
+DiskName         = "PeripheralLink Virtual Network Installation Disk"

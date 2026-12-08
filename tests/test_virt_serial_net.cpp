@@ -1,0 +1,216 @@
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+#include "pl_contract/pl_contract_wire.h"
+#include "pl_vserial.h"
+#include "pl_vnet.h"
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c) do { if (!(c)) { std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #c "\n"; ++g_fail; } } while (0)
+
+void test_windows_vserial_driver_core() {
+    PlVSerialCoreState st;
+    pl_vserial_core_init(&st, 101u);
+
+    /* 1. Configure 19200 8N1 RTS/CTS via canonical PLK1 frame */
+    PlSerialLineCoding lc{19200u, 8u, 0u, 0u, 1u, 0u, 0u};
+    uint8_t lc_raw[PL_SERIAL_LINE_CODING_SIZE];
+    CHECK(pl_serial_line_coding_encode(&lc, lc_raw, sizeof(lc_raw)) == PL_CSTATUS_OK);
+
+    PlContractHeader req;
+    pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_SET_LINE_CODING, 1u, 1u, 101u);
+    uint8_t in_frame[256], out_frame[256];
+    size_t in_len = 0, out_len = 0;
+    CHECK(pl_contract_encode_frame(&req, lc_raw, sizeof(lc_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+
+    PlContractHeader resp;
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK);
+    CHECK(st.line_coding.baud_rate == 19200u && st.line_coding.flow_control == 1u);
+
+    /* 2. App writes bytes -> driver drains via PL_SERIAL_OP_TX_DATA */
+    const uint8_t msg[] = "@ID?\r\n";
+    PlContractStatus wst = PL_CSTATUS_OK;
+    CHECK(pl_vserial_core_app_write(&st, msg, 6u, &wst) == 6u && wst == PL_CSTATUS_OK);
+
+    pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, 2u, 1u, 101u);
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    const uint8_t* tx_payload = nullptr;
+    size_t tx_len = 0;
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &tx_payload, &tx_len) == PL_CSTATUS_OK);
+    CHECK(tx_len == 6u && std::memcmp(tx_payload, msg, 6u) == 0);
+
+    /* 3. Simulator injects RX reply -> app reads cleanly */
+    const uint8_t reply[] = "PL-REF-LP1\r\n";
+    pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_RX_DATA, 3u, 1u, 101u);
+    CHECK(pl_contract_encode_frame(&req, reply, 12u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+
+    uint8_t app_rx[32] = {};
+    PlContractStatus rst = PL_CSTATUS_OK;
+    CHECK(pl_vserial_core_app_read(&st, app_rx, sizeof(app_rx), &rst) == 12u && rst == PL_CSTATUS_OK);
+    CHECK(std::memcmp(app_rx, reply, 12u) == 0);
+
+    /* 4. Floating CTS with RTS/CTS enabled blocks writes cleanly (PL_CSTATUS_BUSY) */
+    PlSerialModemLines ml{PL_MODEM_DTR | PL_MODEM_RTS, 0u}; /* CTS cleared! */
+    uint8_t ml_raw[PL_SERIAL_MODEM_SIZE];
+    CHECK(pl_serial_modem_encode(&ml, ml_raw, sizeof(ml_raw)) == PL_CSTATUS_OK);
+    pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_SET_MODEM_LINES, 4u, 1u, 101u);
+    CHECK(pl_contract_encode_frame(&req, ml_raw, sizeof(ml_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_app_write(&st, msg, 6u, &wst) == 0u && wst == PL_CSTATUS_BUSY);
+
+    /* 5. Corrupted frame rejected with PL_CSTATUS_BAD_CHECKSUM */
+    in_frame[20] ^= 0x55u;
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_BAD_CHECKSUM);
+
+    /* 6. METHOD_BUFFERED aliasing (in_frame == out_frame) & PL_OP_DEVICE_REMOVE updates resp.device_generation */
+    uint8_t shared_buf[256];
+    pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_GET_LINE_CODING, 5u, 1u, 101u);
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, shared_buf, sizeof(shared_buf), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, shared_buf, in_len, shared_buf, sizeof(shared_buf), &out_len) == PL_CSTATUS_OK);
+    const uint8_t* lc_pay = nullptr;
+    size_t lc_pay_len = 0u;
+    CHECK(pl_contract_validate_frame(shared_buf, out_len, &resp, &lc_pay, &lc_pay_len) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK && lc_pay_len == PL_SERIAL_LINE_CODING_SIZE);
+    PlSerialLineCoding lc_out{};
+    CHECK(pl_serial_line_coding_decode(lc_pay, lc_pay_len, &lc_out) == PL_CSTATUS_OK && lc_out.baud_rate == 19200u);
+
+    st.has_pending_read = true;
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, 6u, 1u, 101u);
+    req.device_generation = 1u;
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, shared_buf, sizeof(shared_buf), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, shared_buf, in_len, shared_buf, sizeof(shared_buf), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(shared_buf, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK && st.generation == 2u && resp.device_generation == 2u && st.cancelled_count == 1u);
+    CHECK(pl_vserial_core_app_read(&st, app_rx, sizeof(app_rx), &rst) == 0u && rst == PL_CSTATUS_DEVICE_REMOVED);
+
+    pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_GET_LINE_CODING, 7u, 1u, 101u);
+    req.device_generation = 1u; /* Stale generation! */
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_DEVICE_REMOVED);
+}
+
+void test_windows_vnet_driver_core() {
+    PlVNetCoreState st;
+    pl_vnet_core_init(&st, 201u, 0x01u);
+    /* Verify Locally Administered Unicast MAC (U/L=1, I/G=0) */
+    CHECK((st.mac_addr[0] & 0x03u) == 0x02u);
+
+    uint8_t in_frame[256], out_frame[256];
+    size_t in_len = 0, out_len = 0;
+
+    /* Set impairment via canonical contract */
+    PlNetImpairmentPayload imp{25000u, 1000u, 500u, 10000u, 2000u, 100000u};
+    uint8_t imp_raw[PL_NET_IMPAIRMENT_SIZE];
+    CHECK(pl_net_impairment_encode(&imp, imp_raw, sizeof(imp_raw)) == PL_CSTATUS_OK);
+    PlContractHeader req;
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_SET_IMPAIRMENT, 10u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, imp_raw, sizeof(imp_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(st.impairment.delay_us == 10000u && st.impairment.loss_ppm == 25000u);
+
+    /* Link up accepts TX frame; link down drops frame cleanly */
+    uint8_t eth_pkt[64] = {};
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, 11u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, eth_pkt, sizeof(eth_pkt), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(st.tx_frames == 1u);
+
+    uint8_t link_down[8] = {0, 0, 0, 0, 0xDC, 0x05, 0, 0}; /* link=0, mtu=1500 */
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, 12u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, link_down, sizeof(link_down), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(!st.link_up);
+
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, 13u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, eth_pkt, sizeof(eth_pkt), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    PlContractHeader resp;
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_DISCONNECTED && st.dropped_frames == 1u);
+
+    /* Control ops: HELLO negotiation & CANCEL */
+    PlHelloPayload ch{1u, 1u, 0u, 0u, 65536u, 3u, PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL};
+    uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
+    CHECK(pl_hello_encode(&ch, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_HELLO, 14u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, hraw, sizeof(hraw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    const uint8_t* hpay = nullptr;
+    size_t hpay_len = 0u;
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &hpay, &hpay_len) == PL_CSTATUS_OK);
+    PlHelloPayload neg{};
+    CHECK(resp.status == PL_CSTATUS_OK && pl_hello_decode(hpay, hpay_len, &neg) == PL_CSTATUS_OK);
+    CHECK(neg.fidelity_level == 3u && (neg.capability_mask & PL_CCAP_NETWORK) != 0u);
+
+    PlCancelPayload cp{11u};
+    uint8_t craw[PL_CANCEL_PAYLOAD_SIZE];
+    CHECK(pl_cancel_encode(&cp, craw, sizeof(craw)) == PL_CSTATUS_OK);
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_CANCEL, 15u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, craw, sizeof(craw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK && st.cancelled_requests == 1u);
+
+    /* SET_LINK_STATE stores speed_mbps (12-byte payload) and rejects out-of-range MTU (< 68 or > 9000) */
+    uint8_t link_up_speed[12] = {};
+    link_up_speed[0] = 1u;
+    pl_le32_write(link_up_speed + 4u, 9000u);
+    pl_le32_write(link_up_speed + 8u, 2500u);
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, 16u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, link_up_speed, sizeof(link_up_speed), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK && st.link_up && st.mtu == 9000u && st.speed_mbps == 2500u);
+
+    uint8_t bad_mtu_low[12] = {};
+    bad_mtu_low[0] = 0u;
+    pl_le32_write(bad_mtu_low + 4u, 67u);
+    pl_le32_write(bad_mtu_low + 8u, 100u);
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, 17u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, bad_mtu_low, sizeof(bad_mtu_low), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_INVALID_ARG && st.link_up && st.mtu == 9000u && st.speed_mbps == 2500u);
+
+    uint8_t bad_mtu_high[12] = {};
+    bad_mtu_high[0] = 0u;
+    pl_le32_write(bad_mtu_high + 4u, 9001u);
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, 18u, 1u, 201u);
+    CHECK(pl_contract_encode_frame(&req, bad_mtu_high, sizeof(bad_mtu_high), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_INVALID_ARG && st.link_up && st.mtu == 9000u && st.speed_mbps == 2500u);
+
+    /* DEVICE_REMOVE increments generation & stale-generation requests fail cleanly */
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, 19u, 1u, 201u);
+    req.device_generation = 1u;
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK && st.generation == 2u && resp.device_generation == 2u && !st.link_up);
+
+    pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, 20u, 1u, 201u);
+    req.device_generation = 1u; /* Stale */
+    CHECK(pl_contract_encode_frame(&req, eth_pkt, sizeof(eth_pkt), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_DEVICE_REMOVED);
+}
+
+} // namespace
+
+int main() {
+    test_windows_vserial_driver_core();
+    test_windows_vnet_driver_core();
+    if (g_fail > 0) {
+        std::cerr << "Virtualization serial/net driver-core tests FAILED (" << g_fail << ")\n";
+        return 1;
+    }
+    std::cout << "Virtualization serial/net driver-core unit tests PASSED (in-process UMDF2 Serial + NetAdapterCx NIC cores).\n";
+    return 0;
+}

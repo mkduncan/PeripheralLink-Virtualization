@@ -1,0 +1,67 @@
+;
+; PeripheralLink Virtual HID Device Driver (KMDF + VHF)
+; Fidelity V3: Virtual HID device directly under hidclass.sys via vhf.sys.
+; NOT USB host controller emulation (use pl_vusb UdeCx for Fidelity V4 USB HID).
+; pid.codes private test ID VID 0x1209 / PID 0x0006 (for private testing only; not unique; never for physical hardware).
+; Install ONLY inside disposable Windows VMs with test-signing enabled.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ManufacturerName%
+CatalogFile = pl_vhid.cat
+DriverVer   = 12/07/2026,0.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = PlVHid_Install, ROOT\PeripheralLink_VHid
+
+[PlVHid_Install.NT]
+CopyFiles = DriverCopy
+
+[PlVHid_Install.NT.HW]
+AddReg = PlVHid_HW_AddReg
+
+[PlVHid_HW_AddReg]
+; Attach in-box Virtual HID Framework lower filter (VHF, V3)
+HKR,,"LowerFilters",0x00010000,"vhf"
+; Restrictive SDDL: SYSTEM and Built-in Administrators only
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[PlVHid_Install.NT.Services]
+AddService = pl_vhid, 0x00000002, PlVHid_Service
+
+[PlVHid_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pl_vhid.sys
+
+[PlVHid_Install.NT.Wdf]
+KmdfService = pl_vhid, PlVHid_WdfSection
+
+[PlVHid_WdfSection]
+KmdfLibraryVersion = 1.33
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+pl_vhid.sys = 1,,
+
+[DriverCopy]
+pl_vhid.sys
+
+[DestinationDirs]
+DriverCopy = 13
+
+[Strings]
+ManufacturerName = "PeripheralLink Virtualization Lab"
+DeviceDesc       = "PeripheralLink Virtual HID Device (KMDF VHF - V3)"
+DiskName         = "PeripheralLink Virtual HID Installation Disk"

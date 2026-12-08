@@ -1,0 +1,77 @@
+;
+; PeripheralLink Virtual Serial Port Driver (UMDF 2.0)
+; Synthetic test-only virtual COM port (never presents as real vendor hardware).
+; Install ONLY inside disposable Windows VMs with test-signing enabled.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Ports
+ClassGuid   = {4D36E978-E325-11CE-BFC1-08002BE10318}
+Provider    = %ManufacturerName%
+CatalogFile = pl_vserial.cat
+DriverVer   = 12/07/2026,0.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64,NTx86
+
+[Standard.NTamd64]
+%DeviceDesc% = PlVSerial_Install, ROOT\PeripheralLink_VSerial
+
+[Standard.NTx86]
+%DeviceDesc% = PlVSerial_Install, ROOT\PeripheralLink_VSerial
+
+[PlVSerial_Install.NT]
+CopyFiles = UMDriverCopy
+AddProperty = PlVSerial_DeviceProperties
+
+[PlVSerial_DeviceProperties]
+; DEVPKEY_Device_BusReportedDeviceDesc (DEVPROP_TYPE_STRING = 18)
+{540b947e-8b40-45bc-a8a2-6a0b894cbda2},4,18,,%DeviceDesc%
+
+[PlVSerial_Install.NT.HW]
+AddReg = PlVSerial_Security_AddReg
+
+[PlVSerial_Security_AddReg]
+; Restrictive SDDL: SYSTEM and Administrators only
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,,"UpperFilters",0x00010000,"serenum"
+
+[PlVSerial_Install.NT.Services]
+AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[PlVSerial_Install.NT.Wdf]
+UmdfService = pl_vserial, PlVSerial_WdfSection
+UmdfServiceOrder = pl_vserial
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
+
+[PlVSerial_WdfSection]
+UmdfLibraryVersion = 2.33.0
+ServiceBinary = %13%\pl_vserial.dll
+
+[WUDFRD_ServiceInstall]
+DisplayName = %WudfRdDisplayName%
+ServiceType = 1
+StartType   = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+pl_vserial.dll = 1,,
+
+[UMDriverCopy]
+pl_vserial.dll
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+[Strings]
+ManufacturerName  = "PeripheralLink Virtualization Lab"
+DeviceDesc        = "PeripheralLink Virtual Serial Port (UMDF 2)"
+DiskName          = "PeripheralLink Virtual Serial Installation Disk"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"

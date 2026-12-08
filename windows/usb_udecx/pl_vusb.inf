@@ -1,0 +1,68 @@
+;
+; PeripheralLink Virtual USB Host Controller Driver (KMDF + UdeCx)
+; Fidelity V4: Emulates a virtual USB 2.0 host controller (pid.codes private test IDs VID 0x1209, PID 0x0001..0x000F;
+; for private testing only, not unique, must not be redistributed on physical hardware)
+; so unmodified Windows in-box class drivers (usbprint.sys, usbser.sys, hidusb.sys,
+; winusb.sys, usbccgp.sys) bind natively to virtual devices.
+; NEVER presents as real vendor hardware.
+; Install ONLY inside disposable Windows VMs with test-signing enabled.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USB
+ClassGuid   = {36FC9E60-C465-11CF-8056-444553540000}
+Provider    = %ManufacturerName%
+CatalogFile = pl_vusb.cat
+DriverVer   = 12/07/2026,0.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = PlVUsb_Install, ROOT\PeripheralLink_VUsbController
+
+[PlVUsb_Install.NT]
+CopyFiles = DriverCopy
+
+[PlVUsb_Install.NT.HW]
+AddReg = PlVUsb_Security_AddReg
+
+[PlVUsb_Security_AddReg]
+; Restrictive SDDL: SYSTEM and Built-in Administrators only
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[PlVUsb_Install.NT.Services]
+AddService = pl_vusb, 0x00000002, PlVUsb_Service
+
+[PlVUsb_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\pl_vusb.sys
+
+[PlVUsb_Install.NT.Wdf]
+KmdfService = pl_vusb, PlVUsb_WdfSection
+
+[PlVUsb_WdfSection]
+KmdfLibraryVersion = 1.33
+UdecxVersion       = 1.1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+pl_vusb.sys = 1,,
+
+[DriverCopy]
+pl_vusb.sys
+
+[DestinationDirs]
+DriverCopy = 13
+
+[Strings]
+ManufacturerName = "PeripheralLink Virtualization Lab"
+DeviceDesc       = "PeripheralLink Virtual USB Host Controller (KMDF UdeCx)"
+DiskName         = "PeripheralLink Virtual USB Installation Disk"

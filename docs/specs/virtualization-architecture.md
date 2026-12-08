@@ -1,0 +1,237 @@
+# PeripheralLink-Virtualization (Project B) — Virtualization Architecture Specification
+
+**Repository:** `PeripheralLink-Virtualization`  
+**Contract Dependency:** `PeripheralLink-Contract` `v1.0.0` (`PLK1` binary framing, freestanding C11)  
+**Scope:** Virtual peripheral drivers, Linux subsystem orchestrators, and QEMU full-system QMP orchestration.
+
+---
+
+## 1. Architectural Principles & Kernel Minimization
+
+Kernel code is expensive to get right and catastrophic when wrong. `PeripheralLink-Virtualization` enforces four non-negotiable architectural invariants:
+
+1. **Minimal Kernel Surface:** Kernel drivers and kernel modules handle *only* device/bus registration, Plug-and-Play (PnP) and power transitions, request queuing/cancellation/completion, OS class-extension callbacks, and the user/kernel security boundary. All peripheral behavior, PLDL command engines, protocol servers, fault schedules, timing models, and sandboxed scripts reside strictly in user mode (`PeripheralLink` simulation engine or the Project B user-mode virtual-device broker).
+2. **Existing OS Subsystems First:** Never write a custom kernel driver when a documented, supported OS subsystem suffices. Every custom module introduced in this specification explicitly documents **why no in-box OS mechanism suffices** (Section 3.1).
+3. **Independent Third-Party Usability (Trustworthy Test Target):** Every OS-visible virtual device (V3/V4) MUST be usable by unmodified third-party applications, OS class drivers (`usbprint.sys`, `usbser.sys`, `hidclass.sys`, `usblp`, `cdc_acm`, `bluetoothd`, `wpa_supplicant`), and standard OS utilities (`Print Spooler`, `stty`, `ip`, `curl`, `python3`) that have zero knowledge of `PeripheralLink`.
+4. **Canonical Shared Contract (`PeripheralLink-Contract` v1.0.0):** All user-mode/kernel-mode and broker/driver control and data traffic uses the single canonical `PeripheralLink-Contract` CMake package (`pl_contract_*.h`), consumed by semantic version. No hand-synchronized struct copies exist in either repository.
+
+### 1.1 End-to-End Architecture
+
+```mermaid
+flowchart TB
+    subgraph Callers["Independent & SDK Clients"]
+        PL["PeripheralLink SDK (Project A)"]
+        ThirdParty["Unmodified Third-Party Apps / OS Utilities / Spooler"]
+    end
+
+    subgraph OSStack["Native OS Driver & Protocol Stacks"]
+        WinStack["Windows: Comm / usbprint.sys / usbser.sys / hidclass.sys / TCPIP"]
+        LinStack["Linux: TTY / usblp / cdc_acm / usbhid / BlueZ / cfg80211 / TCP-IP"]
+        GuestStack["QEMU Guest OS: 8250 / parport_pc / xhci-hcd / e1000e"]
+    end
+
+    subgraph ProjectB["PeripheralLink-Virtualization (Project B)"]
+        subgraph WinDrv["Windows Drivers (MIT)"]
+            VSer["pl_vserial_umdf (UMDF2, V3)"]
+            VUsb["pl_vusb_udecx (KMDF UdeCx, V4)"]
+            VHid["pl_vhid_vhf (KMDF VHF, V3)"]
+            VNet["pl_vnet_netadaptercx (KMDF NetAdapterCx, V3)"]
+            WExp["Experimental BT / Wi-Fi Research"]
+        end
+
+        subgraph LinInt["Linux Integrations & Adapters"]
+            LPty["PTY /dev/ptmx (V3)"]
+            LUsb["dummy_hcd + ConfigFS / FunctionFS / Raw Gadget / USB-IP / UHID (V4/V3)"]
+            LBt["hci_vhci /dev/vhci + BlueZ (V4)"]
+            LNet["netns + veth + Bridge + TUN/TAP + tc netem (V3)"]
+            LWifi["mac80211_hwsim + hostapd / wpa_supplicant (V4)"]
+            LKmod["Optional Out-of-Tree kmod (GPL-2.0-only)"]
+        end
+
+        subgraph QemuOrch["QEMU QMP Orchestrator"]
+            QMP["QMP Controller (isa-serial / isa-parallel / qemu-xhci+usb-redir / e1000e, V4)"]
+        end
+
+        Broker["Project B Virtual-Device Broker & OS Backend Adapter Interface"]
+    end
+
+    Contract["PeripheralLink-Contract v1.0.0 (Freestanding C11 PLK1 Wire Format)"]
+    SimEngine["Project A Simulation Engine & Reference Device (PL-REF-LP1)"]
+
+    PL & ThirdParty --> WinStack & LinStack & GuestStack
+    WinStack --> VSer & VUsb & VHid & VNet & WExp
+    LinStack --> LPty & LUsb & LBt & LNet & LWifi & LKmod
+    GuestStack --> QMP
+    VSer & VUsb & VHid & VNet & LPty & LUsb & LBt & LNet & LWifi & QMP --> Broker
+    Broker <--> Contract
+    Contract <--> SimEngine
+```
+
+---
+
+## 2. Shared Contract Consumption & Extensible Backend Adapter Model
+
+### 2.1 `PeripheralLink-Contract` v1.0.0 Integration
+
+Both `PeripheralLink` and `PeripheralLink-Virtualization` consume `PeripheralLink-Contract` via CMake (`find_package(PeripheralLinkContract 1.0 CONFIG REQUIRED)` or pinned superbuild target `PeripheralLink::Contract`). Kernel targets compile the freestanding C11 sources directly with kernel warning/IRQL flags (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only; zero libc calls; zero heap allocation).
+
+Every control-plane and data-plane exchange obeys `PeripheralLink-Contract/spec/contract-spec.md`:
+- **Fixed 64-byte `PLK1` header:** magic `0x504C4B31`, major/minor version, `header_size == 64`, validated `flags`, namespaced `(family_id, op_code)`, monotonic `request_id`, `session_id`, `device_id`, `device_generation`, `event_seq`, bounded `deadline_ms <= 300000`, `status`, `payload_length <= 1048576` (1 MiB), and mandatory IEEE 802.3 `header_crc32`.
+- **Zero Wire Pointers & Zero Struct-Casting:** Explicit shift/mask little-endian serializers (`pl_le16/32/64`) prevent host endianness or compiler padding assumptions.
+- **TOCTOU Immunity:**
+  - On Windows: All IOCTLs use `METHOD_BUFFERED` (`CTL_CODE(PL_WIN_DEVICE_TYPE /* 0x00008022u */, 0x800..0x80F, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)`), guaranteeing the I/O Manager copies the full input buffer into a kernel-owned system buffer before the driver validates header fields, CRC-32, lengths, and offsets.
+  - On Linux: Character device `ioctl`/`read`/`write` copies the frame via `copy_from_user()` into kernel scratch memory before validation; Generic Netlink family `"peripherallink"` parses bounded `nlattr` payloads using explicit `nla_policy`.
+  - Direct I/O or shared ring buffers are explicitly deferred until benchmark evidence proves buffered I/O is a bottleneck and formal lock-free ring ownership rules are documented.
+- **Version & Capability Negotiation:** Sessions open with `PL_OP_HELLO` negotiating major/minor version, capability bitmasks, and `effective_max_payload`. Incompatible major versions fail cleanly with `PL_CSTATUS_VERSION_MISMATCH` (`-8`).
+- **Crash, Cancellation & Generation Semantics:**
+  - `PL_OP_CANCEL` deterministically cancels a matching `request_id` (`PL_CSTATUS_CANCELLED`, `-10`).
+  - `device_generation` increments on reset, detach, or surprise removal; stale requests fail immediately with `PL_CSTATUS_DEVICE_REMOVED` (`-11`).
+  - Closing the control handle or crashing the user-mode broker immediately cancels all pending driver requests for `session_id` and detaches ephemeral virtual devices cleanly (preventing orphaned OS devices or hung user I/O).
+
+### 2.2 Per-OS Backend-Adapter Extensibility
+
+Project B defines an open `PlVirtBackendAdapter` interface per operating system keyed by `family_id` (`0x0001..0x0006`, plus `0x8000..0xFFFE` for out-of-tree extensions). The broker dispatches `PLK1` frames by `(family_id, capability_mask)` without switching on a closed enum of interface families, allowing new virtual device families to register cleanly without breaking contract `v1.0.0`.
+
+---
+
+## 3. Windows Virtualization Architecture
+
+### 3.1 Justification: Why No In-Box Windows Driver Suffices
+
+| Custom Module | Driver Model | Target Fidelity | Why No In-Box Windows Driver / Mechanism Suffices |
+|---|---|---|---|
+| `pl_vserial_umdf` | UMDF 2.x | **V3** | Windows ships `serial.sys` (physical 16550A hardware) and `usbser.sys` (physical USB CDC-ACM). Windows provides **no in-box virtual paired COM port driver** capable of exposing `GUID_DEVINTERFACE_COMPORT` with programmable modem-status lines (`CTS`/`DSR`/`DCD`/`RI`), floating-CTS deadlock injection, line-error injection (framing/parity/overrun), or `PLK1` simulation bridging. |
+| `pl_vusb_udecx` | KMDF + UdeCx | **V4** | UMDF cannot implement a USB host controller or attach devices into `ucx01000.sys` / `usbhub3.sys`. Windows provides **no in-box user-programmable virtual USB host controller**. UdeCx (`udecx.h`) is Microsoft's documented class extension specifically designed for software USB controller/device emulation so stock class drivers (`usbprint.sys`, `usbser.sys`, `hidusb.sys`, `winusb.sys`, `usbccgp.sys`) bind natively. |
+| `pl_vhid_vhf` | KMDF + VHF | **V3** | Microsoft ships `vhf.sys` as a kernel class-extension library, not a standalone configurable virtual HID device. WDK requires a minimal KMDF source driver to call `VhfCreate` / `VhfStart` / `VhfReadReportSubmit` and bridge `PLK1` HID descriptors and reports. |
+| `pl_vnet_netadaptercx` | KMDF + NetAdapterCx 2.x | **V3** | Windows' in-box KM-TEST Loopback Adapter cannot toggle link state programmatically, cannot tap/inject isolated L2 Ethernet frames to a user-mode virtual topology without host routing leaks, and provides no native packet-loss/delay/jitter/reordering impairment hooks. |
+| Parallel (Windows Host) | *None (QEMU V4)* | **V2 host / V4 QEMU** | Windows 10/11 has no supported modern WDF virtual LPT class extension. Rather than shipping a fragile legacy port-driver hack or raw port I/O, Windows host parallel uses V2 simulation while OS-visible parallel controller emulation uses V4 QEMU `isa-parallel`/`pci-parallel`. |
+| Bluetooth / Wi-Fi (Windows Native) | *Experimental Research* | **Experimental** | Windows provides no public lightweight virtual HCI (`hci_vhci`) or virtual 802.11 PHY (`mac80211_hwsim`) subsystem. Native controller virtualization requires full KMDF Bluetooth H4 transport miniport (`bthport.sys`) or WiFiCx miniport drivers and is explicitly marked **experimental** with V2 and Linux/QEMU V4 fallbacks. |
+
+### 3.2 Module Specifications
+
+#### 3.2.1 UMDF 2 Virtual Serial Driver (`windows/serial_umdf`)
+- **Architecture:** Based on Microsoft's official WDK `VirtualSerial2` UMDF 2 sample pattern. Runs strictly in user-mode `WUDFHost.exe` (crash-isolated from the kernel; zero ring-0 attack surface).
+- **Device Interface & Naming:** Registers `GUID_DEVINTERFACE_COMPORT` and creates symbolic link `COMx` via `SERIALCOMM` registry integration (plus explicit paired-port or broker-bridged mode).
+- **Supported Serial IOCTLs:**
+  - Line coding: `IOCTL_SERIAL_SET_BAUD_RATE`, `GET_BAUD_RATE`, `SET_LINE_CONTROL`, `GET_LINE_CONTROL`, `SET_CHARS`, `GET_CHARS`.
+  - Flow control & modem signals: `IOCTL_SERIAL_SET_HANDFLOW`, `GET_HANDFLOW`, `SET_DTR`, `CLR_DTR`, `SET_RTS`, `CLR_RTS`, `GET_DTRRTS`, `GET_MODEMSTATUS`, `SET_BREAK_ON`, `SET_BREAK_OFF`.
+  - Events & errors: `IOCTL_SERIAL_SET_WAIT_MASK`, `GET_WAIT_MASK`, `WAIT_ON_MASK` (signals `EV_RXCHAR`, `EV_CTS`, `EV_DSR`, `EV_RLSD`, `EV_RING`, `EV_BREAK`, `EV_ERR`), `IOCTL_SERIAL_GET_COMMSTATUS` (surfaces injected `CE_FRAME`, `CE_RXPARITY`, `CE_OVERRUN`, `CE_BREAK`).
+  - Timeouts, buffers & purge: `IOCTL_SERIAL_SET_TIMEOUTS`, `GET_TIMEOUTS`, `SET_QUEUE_SIZE`, `PURGE`, `RESET_DEVICE`, `IMMEDIATE_CHAR`, `XOFF_COUNTER`.
+- **Fault Fidelity:** Reproduces floating-CTS deadlock (blocking writes until `WriteTotalTimeoutConstant` or `CancelIoEx` when `RTS_CTS` is enabled and broker clears virtual `CTS`), mismatched line-settings corruption, send-only silence, and surprise removal (`STATUS_DEVICE_REMOVED`).
+- **UART Parity Limitation:** Software timing precision is bounded by Windows user-mode scheduler ticks (~0.5–15.6 ms); exact microsecond UART inter-bit electrical waveforms are not reproduced.
+
+#### 3.2.2 KMDF UdeCx Virtual USB Host Controller & Devices (`windows/usb_udecx`)
+- **Architecture:** Software root-enumerated KMDF driver binding `UdeCx` (`UdecxInitializeWdfDeviceInit`, `UdecxWdfDeviceAddUsbDeviceEmulation`). Exposes a virtual USB 2.0/3.0 xHCI-compatible root hub to `ucx01000.sys` and `usbhub3.sys`.
+- **Control Plane (Planned Architecture — Not Yet Implemented End-to-End):** Dedicated sideband control device (`\\.\PeripheralLinkUsbCtl`) accepting `PLK1` `PL_FAMILY_USB` frames to attach/detach devices dynamically (`UdecxUsbDeviceInitAllocate`, `UdecxUsbDeviceCreate`, `UdecxUsbDevicePlugIn`, `UdecxUsbDevicePlugOutAndDelete`). *Note:* The user-mode broker and inverted-call URB forwarding queue are planned architecture; the current pre-1.0 WDF driver skeleton is not yet WDK-compiled and handles test descriptors inside the driver core.
+- **First Target — Virtual USB Printer Class (pid.codes private test `VID 0x1209`, `PID 0x0001` — for private testing only; not unique; never redistribute on physical hardware):**
+  - Full-speed device (`bMaxPacketSize0 = 8`), Interface Class `0x07` / SubClass `0x01` / Protocol `0x02` (Bidirectional), Bulk OUT `0x01` (64 B), Bulk IN `0x81` (64 B).
+  - Handles standard descriptors + printer-class EP0 control transfers (`GET_DEVICE_ID` `0xA1/0x00`, `GET_PORT_STATUS` `0xA1/0x01`, `SOFT_RESET` `0x21/0x02` with toggleable `USBD_STATUS_STALL_PID`).
+  - **Verification Goal:** Unmodified Windows in-box `usbprint.sys` automatically binds to the virtual device, exposes `GUID_DEVINTERFACE_USBPRINT`, and allows both `PeripheralLink` and Windows Print Spooler (`spoolsv.exe`) to communicate with the Reference Label Printer (`PL-REF-LP1`) identically to physical USB hardware.
+- **Additional Core USB Classes Supported on Same UdeCx Controller:**
+  - CDC-ACM (`0x1209:0x0002`, binds `usbser.sys`).
+  - HID (`0x1209:0x0003`, binds `hidusb.sys` -> `hidclass.sys`).
+  - Vendor-Defined Bulk (`0x1209:0x0004`, binds `winusb.sys` via MS OS 2.0 BOS descriptor).
+  - Composite Printer + CDC-ACM (`0x1209:0x0005`, IADs, binds `usbccgp.sys`).
+- **On-Demand Fault Injection:** Malformed/truncated descriptors, EP0/Bulk endpoint STALL (`USBD_STATUS_STALL_PID`) + `CLEAR_FEATURE(ENDPOINT_HALT)`, short packets, delayed URB completion, bus reset (`UdecxUsbDeviceSignalFunctionWake` / reset notification), and surprise detach.
+
+#### 3.2.3 KMDF Virtual HID Framework Driver (`windows/hid_vhf`)
+- **Explicit Architectural Distinction:**
+  - `pl_vhid_vhf` instantiates an OS-visible virtual HID device directly under `hidclass.sys` using `VhfCreate` / `VhfStart` / `VhfReadReportSubmit` (**Fidelity V3**).
+  - **VHF is NOT USB host-controller emulation (Fidelity V4).** It does not exercise `ucx01000.sys`, `usbhub3.sys`, `hidusb.sys`, USB descriptors, USB endpoints, or URB stalls.
+  - Use `pl_vhid_vhf` (V3) for lightweight HID report-descriptor and HID application testing; use `pl_vusb_udecx` with PID `0x0003` (V4) whenever USB-bus-level HID verification is required.
+- **Operations:** Accepts bounded HID report descriptor and report payloads over `PLK1`, submits Input reports (`VhfReadReportSubmit`), handles `EvtVhfAsyncOperationGetFeature` / `SetFeature` / `WriteReport` with bounded deadlines, and completes all async operations (`VhfAsyncOperationComplete`) cleanly on teardown.
+
+#### 3.2.4 KMDF NetAdapterCx Virtual Network Adapter (`windows/net_netadaptercx`)
+- **Architecture:** KMDF + NetAdapterCx 2.x (`NetAdapterInitAllocate`, `NetAdapterCreate`, `NetAdapterStart`) implementing `EVT_PACKET_QUEUE_ADVANCE` for TX and RX rings.
+- **Synthetic MAC & Isolation:** Assigns Locally Administered Unicast MACs strictly in `02:50:4C:xx:xx:xx` (RFC 9542 / IEEE 802 LAA). Operates strictly inside an isolated virtual network domain (RFC 5737 `192.0.2.0/24` / RFC 3849 `2001:db8::/32`); **never** bridges onto physical NICs and **never** installs default routes.
+- **Capabilities:** Programmatic link up/down/speed changes (`NetAdapterSetLinkState`), MTU configuration, L2 frame forwarding to/from the broker over `PLK1` (`PL_NET_OP_FRAME_TX/RX`), and user-mode broker impairment injection (loss, duplication, delay, jitter, reordering, rate limiting).
+
+### 3.3 Windows Kernel Safety, IRQL, Cancellation, ACLs, Tracing & Signing
+
+1. **IRQL & Pool Rules:**
+   - Control-plane IOCTL handlers (`EvtIoDeviceControl`), `DriverEntry`, `EvtDeviceAdd`, and `EvtFileCreate` execute at `PASSIVE_LEVEL` (`PAGED_CODE()`).
+   - UdeCx URB dispatch callbacks, VHF async callbacks, and NetAdapterCx TX/RX ring callbacks may execute at `DISPATCH_LEVEL`; all memory touched at `DISPATCH_LEVEL` is allocated strictly from `NonPagedPoolNx` (NEVER executable `NonPagedPool`) with explicit pool tags (`'rLPu'`, `'hLPu'`, `'nLPu'`).
+   - Spinlocks (`WdfSpinLockAcquire`/`Release`) protect queue/state transitions only; `WdfRequestComplete*` and `UdecxUrbComplete*` are NEVER invoked while holding a spinlock.
+   - All integer size calculations use `<ntintsafe.h>` (`RtlULongAdd`, `RtlSizeTAdd`) in addition to `PeripheralLink-Contract` checked bounds.
+2. **Cancellation, Double-Completion Prevention & Surprise Removal:**
+   - Pending broker-pull requests and in-flight URBs/reads reside in manual WDF queues (`WdfIoQueueDispatchManual`) so WDF handles cancellation atomically without race-prone manual `WdfRequestMarkCancelableEx` transitions wherever possible.
+   - Where custom cancellation is required, a single lock-protected state bit (`OWNED_BY_DRIVER` vs `CANCELLED` vs `COMPLETED`) guarantees every `WDFREQUEST` is completed **exactly once**.
+   - `EvtFileCleanup` immediately purges all queues associated with the closing broker `session_id` (`WdfIoQueuePurgeSynchronously`), increments `device_generation`, and unplugs ephemeral virtual devices so no third-party app ever hangs waiting on a dead broker.
+3. **Security & ACLs:**
+   - Every control device (`\\.\PeripheralLinkSerialCtl`, `\\.\PeripheralLinkUsbCtl`, `\\.\PeripheralLinkHidCtl`, `\\.\PeripheralLinkNetCtl`) enforces an explicit SDDL via `WdfDeviceInitAssignSDDLString`:
+     `D:P(A;;GA;;;SY)(A;;GA;;;BA)` (LocalSystem + Built-in Administrators only; extensible with a dedicated virtual-device service SID — **never** `WD`/Everyone or `AU`/Authenticated Users).
+   - Arbitrary physical memory access, raw port I/O, and unsigned driver self-loading are strictly forbidden.
+4. **WPP & ETW Tracing:**
+   - Every Windows driver integrates WPP Software Tracing (`WPP_CONTROL_GUIDS` with unique RFC 9562 v4 GUIDs per driver) and an ETW manifest provider (`PeripheralLink-Virtualization-Drivers`) logging `session_id`, `request_id`, `device_id`, `device_generation`, IOCTL/op code, and `PL_CSTATUS_*` / `NTSTATUS` for end-to-end correlation with Project A's diagnostics bus.
+5. **Verification & Static Analysis (VM Only):**
+   - SAL 2.0 annotations + MSVC `/analyze` + Code Analysis for Drivers + Static Driver Verifier (SDV).
+   - Runtime Driver Verifier (Standard Settings, Special Pool, Pool Tracking, Force IRQL Checking, I/O Verification, Deadlock Detection) + WDF Verifier enabled **strictly inside disposable snapshot-capable Windows VMs**.
+6. **Signing & Test-Signing Prerequisites:**
+   - Development/test loading requires an isolated disposable VM with Secure Boot disabled and test-signing enabled (`bcdedit /set testsigning on`), signed with an ephemeral VM-local test certificate (`makecert`/`New-SelfSignedCertificate` -> `inf2cat` -> `signtool`). **Never disable Driver Signature Enforcement or Secure Boot on the developer host.**
+   - **No Production Signing Claimed:** Production deployment on Windows 10/11 requires an EV Code Signing certificate and Microsoft Hardware Dev Center Attestation / WHQL submission. PeripheralLink has **not** obtained WHQL/EV signing and makes zero claim to have done so.
+7. **Host Build Status:** Because the current build host lacks the Windows Driver Kit (WDK) and a disposable test-signing Windows VM, Windows driver sources, INF files, WPP/ETW headers, and contract-level unit/fuzz tests are authored in-tree, while `.sys`/`.dll` WDK binary compilation and Driver Verifier execution are recorded as **`blocked`** in the interface inventory and `docs/VERIFICATION.md`.
+
+---
+
+## 4. Linux Virtualization Architecture
+
+Linux is the reference platform for native virtualization because mainline Linux provides rich, audited virtual hardware subsystems. Project B integrates these existing subsystems first via user-mode adapters and orchestration scripts.
+
+### 4.1 Subsystem Integrations
+
+| Interface Family | Linux Mechanism | Fidelity | Privileges | Capabilities & Documented Limitations |
+|---|---|---|---|---|
+| **Serial** | `openpty` / `/dev/ptmx` -> `/dev/pts/N` + `termios` + `TIOCPKT` | **V3** | Standard user | **Available on current WSL2 host.** Reproduces OS TTY device node, `termios` settings storage, non-blocking I/O, `poll`/`epoll`, `HUP` on close, independent `stty`/Python/POSIX clients. **Does NOT reproduce** electrical signaling, true hardware baud-rate timing (unless broker throttles bytes), hardware CTS/DSR/DCD/RI modem lines, or real UART framing/parity error interrupts. |
+| **USB (Bus)** | `dummy_hcd` + USB Gadget ConfigFS (`/sys/kernel/config/usb_gadget`) + `f_printer` / `f_acm` / `f_hid` + FunctionFS (`f_fs`) + Raw Gadget | **V4** | Root / Linux VM | Exercises mainline `usbcore`, `usblp`, `cdc_acm`, `usbhid`, and `usbfs`. FunctionFS and Raw Gadget allow full descriptor customization, printer-class EP0 `GET_DEVICE_ID`/`GET_PORT_STATUS`/`SOFT_RESET` stall injection, composite functions, and surprise detach. |
+| **USB (Remote/Bus)** | `usbip_vhci_hcd` + User-mode `PLK1`-to-USB/IP Server | **V4** | Root / Linux VM | Attaches virtual USB devices from user space over loopback USB/IP protocol (`OP_REQ_DEVLIST`, `OP_REQ_IMPORT`, `USBIP_CMD_SUBMIT`) without writing any custom kernel module. |
+| **USB HID (V3)** | `UHID` (`/dev/uhid`) | **V3** | `input`/root | Lightweight user-space virtual HID device directly under `hid-generic`/`hidraw`. Explicitly **V3** (not V4 USB controller emulation), mirroring the Windows VHF distinction. |
+| **Parallel** | `parport_pc` + `ppdev` (`/dev/parport*`) inside QEMU guest | **V4** | `lp` group / VM | Exercises `PPCLAIM`, `PPNEGOT` (Nibble, Byte, ECP, EPP), `PPGETSTATUS`, `PPWCONTROL`, `PPSETMODE`, and `PPRELEASE` against QEMU `isa-parallel`/`pci-parallel` backed by Project A's parallel device model. |
+| **Bluetooth** | `hci_vhci` (`/dev/vhci`) + BlueZ (`bluetoothd` / D-Bus / `AF_BLUETOOTH`) | **V4** | Root / Linux VM | Current orchestrator (`pl_bt_virt.sh`) wraps BlueZ `btvirt` and `btmon` (`btsnoop` v1 capture) for virtual `hciN` controllers; direct H4 HCI packet bridging to a user-mode device model is planned work. |
+| **Ethernet / IP** | Isolated `netns` (`CLONE_NEWNET`) + `veth` pairs + Linux bridges + `/dev/net/tun` (TUN/TAP) + `tc netem` | **V3** | Root or rootless `unshare -Urn` | **Supported on WSL2 Ubuntu 26.04** (`CONFIG_NET_NS=y`, `CONFIG_VETH=y`, `/dev/net/tun`, `ip`, `tc` verified present). Assigns RFC 5737 (`192.0.2.0/24`) and RFC 3849 (`2001:db8::/32`) strictly inside isolated namespaces; never modifies host routes or bridges physical NICs. `tc netem` injects deterministic loss, duplication, delay, jitter, reordering, and rate caps. |
+| **Wi-Fi** | `mac80211_hwsim` + `nl80211`/`cfg80211` + `hostapd` + `wpa_supplicant` | **V4** | Root / Linux VM | Creates paired virtual 802.11 radios (`HWSIM_CMD_NEW_RADIO`), runs isolated AP (`hostapd`) and station (`wpa_supplicant` / SDK `nl80211` client) in separate namespaces to verify real 802.11 scanning, WPA2/WPA3 auth success/rejection, roaming, RSSI attenuation, and BLE-to-Wi-Fi provisioning end-to-end. |
+
+### 4.2 Linux Control Plane, Tracepoints & GPLv2 Kernel Module Policy
+
+- **Control Plane:** User-mode orchestrators configure kernel subsystems through standard interfaces (`ConfigFS`, `sysfs`, `rtnetlink`, `nl80211`, `/dev/vhci`, `/dev/net/tun`, `/dev/ptmx`). No custom out-of-tree Linux kernel module (`linux/kmod/*.c`) is currently shipped in this repository; if one is added in the future to bridge `PLK1` frames over Generic Netlink or `/dev/peripherallink_ctl`, it will be isolated under a separate GPL-2.0-only directory.
+- **Truthful License Separation:**
+  - User-mode Linux adapters, broker, and CLI tools are licensed under the **MIT License**.
+  - Any out-of-tree Linux kernel module (`linux/kmod/*.c`) is strictly licensed **GPL-2.0-only** (`MODULE_LICENSE("GPL")`), explicitly declaring supported LTS kernel version ranges (e.g. `6.6.x`–`6.18.x`) with zero assumption of in-kernel ABI stability across kernel releases. A permissive user-mode license is NEVER used to misrepresent GPL-only kernel symbols.
+- **Linux Kernel Verification (VM Only):** KUnit tests for in-kernel `PLK1` validation, plus runtime `KASAN`, `KCSAN`, and `lockdep` inside disposable Linux VMs.
+
+---
+
+## 5. Full-System Emulation — QEMU QMP Orchestration
+
+QEMU provides hardware-controller-level (**V4**) emulation across both Windows and Linux guests using stock, unmodified guest OS drivers:
+
+1. **Process & Lifecycle Control (`qemu/qmp_orchestrator`):**
+   - Spawns `qemu-system-x86_64` as an isolated child process with `-nodefaults -nographic -snapshot` (ephemeral CoW overlay protecting base images) and a private QMP JSON socket (`-qmp unix:<run_dir>/qmp.sock,server=on,wait=off` or loopback TCP on Windows).
+   - Executes strict QMP handshake (`qmp_capabilities`), correlates every command with bounded timeouts, supports snapshot save/restore (`savevm`/`loadvm`), `system_reset`, guest serial/console log harvesting, crash artifact collection, and guaranteed child-process termination on exit or cancellation.
+2. **Emulated Controller Wiring to Project A Models:**
+   - **Serial UART (V4):** `-chardev socket,id=plser0,... -device isa-serial,chardev=plser0` (or `pci-serial`) -> exercises real 16550A FIFO/LCR/MCR/MSR/LSR registers under guest `8250.ko` or `serial.sys`.
+   - **Parallel Port (V4):** `-chardev socket,id=plpar0,... -device isa-parallel,chardev=plpar0` (or `pci-parallel`) -> exercises real IEEE 1284 status/control ports under guest `parport_pc`/`ppdev` or `parport.sys`.
+   - **USB Host Controller (V4):** `-device qemu-xhci,id=xhci0` with hot-plug `device_add` / `device_del` of `usb-redir` (connected to Project A's `usbredir` server exposing `PL-REF-LP1` and composite models) plus `usb-serial`, `usb-hid`, and `usb-storage` test fixtures.
+   - **Ethernet NIC (V4):** `-device e1000e` or `virtio-net-pci` attached strictly to isolated QEMU socket/user virtual networks (never bridged to host physical LAN).
+3. **Guest Image Policy:** Repository provides reproducible image build/fetch recipes (`qemu/scripts/build_guest_image.sh` for minimal Linux initramfs/cloud images) and **never** redistributes OS binaries or proprietary disk images.
+4. **Determinism Caveat:** QEMU guest scheduling and cross-VM timing are explicitly logged as observed non-deterministic timing, never claimed deterministic.
+5. **Host Blocker:** QEMU binaries are absent on the current host. The QMP client, protocol parser, command sequencer, and lifecycle teardown are tested against a deterministic mock QMP server, while live guest execution is recorded as **`blocked`** in the interface inventory and `docs/VERIFICATION.md`.
+
+---
+
+## 6. macOS Scope
+
+- **Zero Driver Work in This Release:** `PeripheralLink-Virtualization` builds **no** macOS Kernel Extensions (KEXTs) and **no** DriverKit System Extensions.
+- macOS support is limited strictly to Project A's user-mode client SDK, portable V1/V2 simulation, and V3 POSIX PTY serial pairs. Because no macOS host is available in the current environment, macOS portability is maintained via standard POSIX abstractions and honestly tracked as unverified/blocked on this host.
+
+---
+
+## 7. Security Boundary & Threat Mitigations
+
+| Threat | Mitigation Enforced in Project B |
+|---|---|
+| Malformed / integer-overflow `PLK1` frames from user mode | Canonical `PeripheralLink-Contract` decoder checks `buf_len >= 64`, magic, version, `header_size == 64`, reserved flags, `payload_length <= 1 MiB`, overflow-safe `payload_length <= buf_len - header_size`, and IEEE 802.3 CRC-32 before touching any field. |
+| Shared-memory TOCTOU double-fetch | Buffered kernel copy (`METHOD_BUFFERED` on Windows; `copy_from_user`/Netlink on Linux) before validation; zero user pointers or OS handles on wire. |
+| Cancellation / double-completion / UAF races in drivers | Manual WDF queues + single atomic ownership transition + `WdfIoQueuePurgeSynchronously` + monotonic `device_generation` counter checks. |
+| Unauthorized local user accessing virtual driver control plane | Strict SDDL (`SY`/`BA` + service SID) on Windows; `0660 root:peripherallink` on Linux; zero world-writable device nodes. |
+| Host network, driver, or wireless disruption | Virtual NICs/namespaces isolated to RFC 5737/3849; never alter host routes, bridge physical NICs, detach real hardware drivers, disable Secure Boot/DSE on host, or modify host Wi-Fi profiles. |
+| Physical vs. virtual authorization confusion | Virtual device instances carry explicit test-designated identifiers (pid.codes `VID 0x1209` / `PID 0x0001`–`0x000F`, `PEN 32473`, `02:50:4C:*`) and separate authorization domain flags from physical hardware. |
