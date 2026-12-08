@@ -1,9 +1,9 @@
 /*
  * PeripheralLink Virtual Serial Port Driver Core + UMDF 2.0 Entry Points.
  *
- * The core state machine (`pl_vserial_core_*`) is compiled and verified both
- * inside the UMDF 2.0 WDK driver binary (when WDK headers are present under
- * PL_BUILD_WDK_UMDF) AND directly in user-mode contract/sanitizer tests on host.
+ * The core state machine (`pl_vserial_core_*`) is currently compiled and unit-tested
+ * directly in user-mode host tests; the UMDF 2.0 WDK build path (`PL_BUILD_WDK_UMDF`)
+ * has not yet been compiled with the WDK and remains blocked pending WDK build setup.
  */
 
 #include "pl_vserial.h"

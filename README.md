@@ -32,13 +32,13 @@
 
 ## Build & Local Verification (Hardware-Free, Standard User)
 
-### 1. In-Process Driver-Core & Mock-QMP Tests (Windows & Linux, No Drivers or Admin Needed)
+### 1. In-Process Driver-Core & Mock-QMP Tests (Windows `x64` & Linux `x86_64`, No Drivers or Admin Needed)
 ```powershell
 cmake -S . -B build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/msvc-x64 -j 4
 ctest --test-dir build/msvc-x64 --output-on-failure
 ```
-Runs 3 CTest suites (`virt_serial_net_cores`, `virt_usb_hid_cores`, `virt_qemu_qmp`). These test the platform-independent C11 state machines and the QMP client against a local mock QMP server; they do **not** build or load Windows WDF drivers.
+Runs 3 CTest suites (`virt_serial_net_cores`, `virt_usb_hid_cores`, `virt_qemu_qmp`). These test the platform-independent C11 state machines and the QMP client against a local mock QMP server; they do **not** build or load Windows WDF drivers. Recorded runs cover Windows `x64` (MSVC `19.51`, Clang `23` ASan+UBSan) and Linux `x86_64` (GCC `15.2`); `32-bit x86`, `macOS`, `ARM64`, and GitHub Actions CI workflows have **not** been run.
 
 ### 2. Live Linux V3 Serial PTY & Cross-Namespace `veth` Verification (Linux / WSL2)
 ```bash
