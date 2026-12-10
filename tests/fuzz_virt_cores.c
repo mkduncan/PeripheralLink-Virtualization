@@ -1,0 +1,69 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "pl_contract/pl_contract_wire.h"
+#include "pl_vserial.h"
+#include "pl_vnet.h"
+#include "pl_vusb.h"
+#include "pl_vhid.h"
+
+int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    static PlVSerialCoreState ser;
+    static PlVNetCoreState net;
+    static PlVHidCoreState hid;
+    static PlVUsbControllerState usb;
+    static uint8_t out_buf[4096];
+    static uint8_t shared_buf[4096];
+    uint8_t tiny_out[PL_CONTRACT_HEADER_SIZE + 2u];
+    size_t written = 0u;
+    size_t pos = 0u;
+
+    pl_vserial_core_init(&ser, 101u);
+    pl_vnet_core_init(&net, 201u, 0x01u);
+    pl_vhid_core_init(&hid, 301u);
+    pl_vusb_controller_init(&usb, 401u);
+
+    /* 1. Direct single-frame dispatch across all 4 C11 driver cores */
+    (void)pl_vserial_core_handle_frame(&ser, data, size, out_buf, sizeof(out_buf), &written);
+    (void)pl_vnet_core_handle_frame(&net, data, size, out_buf, sizeof(out_buf), &written);
+    (void)pl_vhid_core_handle_frame(&hid, data, size, out_buf, sizeof(out_buf), &written);
+    (void)pl_vusb_controller_handle_frame(&usb, data, size, out_buf, sizeof(out_buf), &written);
+
+    /* 2. METHOD_BUFFERED in-place aliasing & undersized output buffer paths */
+    if (size <= sizeof(shared_buf)) {
+        memcpy(shared_buf, data, size);
+        (void)pl_vserial_core_handle_frame(&ser, shared_buf, size, shared_buf, sizeof(shared_buf), &written);
+    }
+    (void)pl_vserial_core_handle_frame(&ser, data, size, tiny_out, sizeof(tiny_out), &written);
+    (void)pl_vhid_core_handle_frame(&hid, data, size, tiny_out, sizeof(tiny_out), &written);
+
+    /* 3. Multi-frame sequence exercising stateful attach/URB/HID/serial ring transitions */
+    while (pos + 2u < size && pos < 2048u) {
+        size_t chunk_len = ((size_t)data[pos] | ((size_t)data[pos + 1u] << 8)) & 0x1FFu;
+        pos += 2u;
+        if (chunk_len > size - pos) {
+            chunk_len = size - pos;
+        }
+        if (chunk_len == 0u) {
+            break;
+        }
+        (void)pl_vserial_core_handle_frame(&ser, data + pos, chunk_len, out_buf, sizeof(out_buf), &written);
+        (void)pl_vnet_core_handle_frame(&net, data + pos, chunk_len, out_buf, sizeof(out_buf), &written);
+        (void)pl_vhid_core_handle_frame(&hid, data + pos, chunk_len, out_buf, sizeof(out_buf), &written);
+        (void)pl_vusb_controller_handle_frame(&usb, data + pos, chunk_len, out_buf, sizeof(out_buf), &written);
+        pos += chunk_len;
+    }
+
+    /* 4. Direct attach payload & descriptor validators */
+    PlVUsbAttachPayload ap;
+    if (pl_vusb_attach_payload_decode(data, size, &ap) == PL_CSTATUS_OK) {
+        uint8_t enc[PL_VUSB_ATTACH_PAYLOAD_SIZE];
+        (void)pl_vusb_attach_payload_encode(&ap, enc, sizeof(enc));
+    }
+    if (size >= 18u) {
+        (void)pl_vusb_validate_descriptors(data, 18u, data + 18u, size - 18u);
+    }
+
+    return 0;
+}
