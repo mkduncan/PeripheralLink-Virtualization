@@ -1,7 +1,7 @@
 # PeripheralLink-Virtualization (Project B) — Virtualization Architecture Specification
 
 **Repository:** `PeripheralLink-Virtualization`  
-**Contract Dependency:** `PeripheralLink-Contract` `v0.1.0` (`PLK1` binary framing, wire major `1`, freestanding C11)  
+**Contract Dependency:** `PeripheralLink-Contract` `v0.1.1` (`PLK1` binary framing, wire major `1`, freestanding C11)  
 **Scope:** Virtual peripheral drivers, Linux subsystem orchestrators, and QEMU full-system QMP orchestration.
 
 ---
@@ -13,7 +13,7 @@ Kernel code is expensive to get right and catastrophic when wrong. `PeripheralLi
 1. **Minimal Kernel Surface:** Kernel drivers and kernel modules handle *only* device/bus registration, Plug-and-Play (PnP) and power transitions, request queuing/cancellation/completion, OS class-extension callbacks, and the user/kernel security boundary. All peripheral behavior, PLDL command engines, protocol servers, fault schedules, timing models, and sandboxed scripts reside strictly in user mode (`PeripheralLink` simulation engine or the Project B user-mode virtual-device broker).
 2. **Existing OS Subsystems First:** Never write a custom kernel driver when a documented, supported OS subsystem suffices. Every custom module introduced in this specification explicitly documents **why no in-box OS mechanism suffices** (Section 3.1).
 3. **Independent Third-Party Usability (Trustworthy Test Target):** Every OS-visible virtual device (V3/V4) MUST be usable by unmodified third-party applications, OS class drivers (`usbprint.sys`, `usbser.sys`, `hidclass.sys`, `usblp`, `cdc_acm`, `bluetoothd`, `wpa_supplicant`), and standard OS utilities (`Print Spooler`, `stty`, `ip`, `curl`, `python3`) that have zero knowledge of `PeripheralLink`.
-4. **Canonical Shared Contract (`PeripheralLink-Contract` v0.1.0, Wire Major `1`):** All user-mode/kernel-mode and broker/driver control and data traffic uses the single canonical `PeripheralLink-Contract` CMake package (`pl_contract_*.h`), consumed by semantic version. No hand-synchronized struct copies exist in either repository.
+4. **Canonical Shared Contract (`PeripheralLink-Contract` v0.1.1, Wire Major `1`):** All user-mode/kernel-mode and broker/driver control and data traffic uses the single canonical `PeripheralLink-Contract` CMake package (`pl_contract_*.h`), consumed by semantic version. No hand-synchronized struct copies exist in either repository.
 
 ### 1.1 End-to-End Architecture
 
@@ -55,7 +55,7 @@ flowchart TB
         Broker["Project B Virtual-Device Broker & OS Backend Adapter Interface"]
     end
 
-    Contract["PeripheralLink-Contract v0.1.0 (Freestanding C11 PLK1 Wire Major 1)"]
+    Contract["PeripheralLink-Contract v0.1.1 (Freestanding C11 PLK1 Wire Major 1)"]
     SimEngine["Project A Simulation Engine & Reference Device (PL-REF-LP1)"]
 
     PL & ThirdParty --> WinStack & LinStack & GuestStack
@@ -71,7 +71,7 @@ flowchart TB
 
 ## 2. Shared Contract Consumption & Extensible Backend Adapter Model
 
-### 2.1 `PeripheralLink-Contract` v0.1.0 Integration
+### 2.1 `PeripheralLink-Contract` v0.1.1 Integration
 
 Both `PeripheralLink` and `PeripheralLink-Virtualization` consume `PeripheralLink-Contract` via CMake (`find_package(PeripheralLinkContract 0.1 CONFIG REQUIRED)` or pinned superbuild target `PeripheralLink::Contract`). Kernel targets compile the freestanding C11 sources directly with kernel warning/IRQL flags (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only; zero libc calls; zero heap allocation).
 
@@ -162,14 +162,14 @@ Project B defines an open `PlVirtBackendAdapter` interface per operating system 
      `D:P(A;;GA;;;SY)(A;;GA;;;BA)` (LocalSystem + Built-in Administrators only; extensible with a dedicated virtual-device service SID — **never** `WD`/Everyone or `AU`/Authenticated Users).
    - Arbitrary physical memory access, raw port I/O, and unsigned driver self-loading are strictly forbidden.
 4. **WPP & ETW Tracing (Planned — Not Yet Implemented in Source):**
-   - Planned design target: integrate WPP Software Tracing (`WPP_CONTROL_GUIDS` with unique RFC 9562 v4 GUIDs per driver) and an ETW manifest provider (`PeripheralLink-Virtualization-Drivers`) logging `session_id`, `request_id`, `device_id`, `device_generation`, IOCTL/op code, and `PL_CSTATUS_*` / `NTSTATUS` for end-to-end correlation with Project A's diagnostics bus. *Current status (`v0.1.0`):* No WPP macros, trace headers, or ETW manifests exist in the repository tree yet.
+   - Planned design target: integrate WPP Software Tracing (`WPP_CONTROL_GUIDS` with unique RFC 9562 v4 GUIDs per driver) and an ETW manifest provider (`PeripheralLink-Virtualization-Drivers`) logging `session_id`, `request_id`, `device_id`, `device_generation`, IOCTL/op code, and `PL_CSTATUS_*` / `NTSTATUS` for end-to-end correlation with Project A's diagnostics bus. *Current status (`v0.1.1`, Planned):* No WPP macros, trace headers, or ETW manifests exist in the repository tree yet.
 5. **Verification & Static Analysis (VM Only):**
    - SAL 2.0 annotations + MSVC `/analyze` + Code Analysis for Drivers + Static Driver Verifier (SDV).
    - Runtime Driver Verifier (Standard Settings, Special Pool, Pool Tracking, Force IRQL Checking, I/O Verification, Deadlock Detection) + WDF Verifier enabled **strictly inside disposable snapshot-capable Windows VMs**.
 6. **Signing & Test-Signing Prerequisites:**
    - Development/test loading requires an isolated disposable VM with Secure Boot disabled and test-signing enabled (`bcdedit /set testsigning on`), signed with an ephemeral VM-local test certificate (`makecert`/`New-SelfSignedCertificate` -> `inf2cat` -> `signtool`). **Never disable Driver Signature Enforcement or Secure Boot on the developer host.**
    - **No Production Signing Claimed:** Production deployment on Windows 10/11 requires an EV Code Signing certificate and Microsoft Hardware Dev Center Attestation / WHQL submission. PeripheralLink has **not** obtained WHQL/EV signing and makes zero claim to have done so.
-7. **Host Build Status:** Because the current build host lacks the Windows Driver Kit (WDK) and a disposable test-signing Windows VM, Windows driver sources, INF files, and contract-level unit tests are authored in-tree (with WPP/ETW tracing not yet implemented), while WDF driver binary compilation, `InfVerif`, and Driver Verifier execution are tracked in `docs/VERIFICATION.md`.
+7. **CI Compile/Link & Host Status:** In GitHub Actions `windows-2025` CI, all 5 WDK C sources compile with `/W4 /WX` (0 errors) and link cleanly against NuGet WDK `10.0.28000.3231` into unsigned binaries (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` Native x64; `pl_vserial.dll` UMDF 2.35 x64, never loaded). Authoring `.vcxproj` driver projects, completing `pl_vnet.c`'s host packet datapath (currently drains/drops queued frames), WPP/ETW instrumentation, `InfVerif`, test-signing, and Driver Verifier VM execution remain open/blocked (`docs/VERIFICATION.md`).
 
 ---
 

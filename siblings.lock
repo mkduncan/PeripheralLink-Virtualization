@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "siblings": [
+    {
+      "repo": "mkduncan/PeripheralLink-Contract",
+      "tag": "v0.1.1",
+      "sha": "8bb74238532795fb55e602a442074c77f0585664"
+    }
+  ]
+}
