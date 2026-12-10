@@ -27,12 +27,12 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           path: PeripheralLink-Contract
-      - name: Install Ninja & Clang
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - name: Install Ninja, Clang 19 & GCC 14 libstdc++
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14
       - name: Configure & Build Fuzz Target
         run: |
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/clang-fuzz -G Ninja \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPL_VIRT_BUILD_TESTS=OFF -DPL_VIRT_BUILD_FUZZ=ON
           cmake --build PeripheralLink-Virtualization/build/clang-fuzz --target fuzz_virt_cores --parallel 4
       - name: Run 10-Minute Driver-Core Fuzz Campaign
