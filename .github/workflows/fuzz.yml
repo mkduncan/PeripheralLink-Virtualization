@@ -1,0 +1,49 @@
+name: PeripheralLink-Virtualization Weekly Fuzz (10m Fatal ASan + UBSan)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 4 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  weekly-fuzz-virt:
+    name: Weekly libFuzzer (10m, Fatal ASan + UBSan, Driver Cores)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja, Clang 19 & GCC 14 libstdc++
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14
+      - name: Configure & Build Fuzz Target
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/clang-fuzz -G Ninja \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPL_VIRT_BUILD_TESTS=OFF -DPL_VIRT_BUILD_FUZZ=ON
+          cmake --build PeripheralLink-Virtualization/build/clang-fuzz --target fuzz_virt_cores --parallel 4
+      - name: Run 10-Minute Driver-Core Fuzz Campaign
+        run: |
+          mkdir -p fuzz-artifacts
+          ./PeripheralLink-Virtualization/build/clang-fuzz/fuzz_virt_cores -artifact_prefix=fuzz-artifacts/ -max_total_time=600 -max_len=4096 -print_final_stats=1
+      - name: Upload Crash Artifacts on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtualization-fuzz-crashes
+          path: fuzz-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

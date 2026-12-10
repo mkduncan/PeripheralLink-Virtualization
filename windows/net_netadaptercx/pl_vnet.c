@@ -180,8 +180,12 @@ typedef struct _PL_VNET_CTL_CTX {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_WDF_CTX, PlVNetGetContext)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_CTL_CTX, PlVNetGetCtlContext)
 
-static VOID PlVNetDrainPacketQueue(NETPACKETQUEUE PacketQueue) {
-    const NET_RING_COLLECTION* rings = NetPacketQueueGetRingCollection(PacketQueue);
+/*
+ * NetAdapterCx datapath stub: currently drains and drops TX/RX packet rings
+ * (setting `pkt->Ignore = 1` and advancing `BeginIndex = EndIndex`) pending
+ * user-mode broker frame forwarding.
+ */
+static VOID PlVNetDrainRings(const NET_RING_COLLECTION* rings) {
     NET_RING* pr = NetRingCollectionGetPacketRing(rings);
     NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
     while (pr->BeginIndex != pr->EndIndex) {
@@ -192,8 +196,12 @@ static VOID PlVNetDrainPacketQueue(NETPACKETQUEUE PacketQueue) {
     fr->BeginIndex = fr->EndIndex;
 }
 
-static VOID EvtPacketQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainPacketQueue(PacketQueue);
+static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
+    PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
+}
+
+static VOID EvtRxQueueAdvance(NETPACKETQUEUE PacketQueue) {
+    PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
 }
 
 static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOOLEAN NotificationEnabled) {
@@ -201,8 +209,12 @@ static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOO
     UNREFERENCED_PARAMETER(NotificationEnabled);
 }
 
-static VOID EvtPacketQueueCancel(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainPacketQueue(PacketQueue);
+static VOID EvtTxQueueCancel(NETPACKETQUEUE PacketQueue) {
+    PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
+}
+
+static VOID EvtRxQueueCancel(NETPACKETQUEUE PacketQueue) {
+    PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
 }
 
 static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQueueInit) {
@@ -211,9 +223,9 @@ static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQ
     NETPACKETQUEUE txQueue = NULL;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&qCfg,
-                                 EvtPacketQueueAdvance,
+                                 EvtTxQueueAdvance,
                                  EvtPacketQueueSetNotificationEnabled,
-                                 EvtPacketQueueCancel);
+                                 EvtTxQueueCancel);
     return NetTxQueueCreate(TxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &txQueue);
 }
 
@@ -223,9 +235,9 @@ static NTSTATUS EvtAdapterCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT* RxQ
     NETPACKETQUEUE rxQueue = NULL;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&qCfg,
-                                 EvtPacketQueueAdvance,
+                                 EvtRxQueueAdvance,
                                  EvtPacketQueueSetNotificationEnabled,
-                                 EvtPacketQueueCancel);
+                                 EvtRxQueueCancel);
     return NetRxQueueCreate(RxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &rxQueue);
 }
 

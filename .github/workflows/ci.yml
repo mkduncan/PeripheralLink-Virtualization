@@ -1,4 +1,4 @@
-name: PeripheralLink-Virtualization CI (Driver Cores, QMP, Linux Scripts)
+name: PeripheralLink-Virtualization CI (Driver Cores, WDK Compile/Link, Sanitizers, Fuzz, QMP, Linux V3)
 
 on:
   workflow_dispatch:
@@ -16,9 +16,9 @@ permissions:
 
 jobs:
   windows-driver-cores-and-qmp:
-    name: Windows MSVC Driver Cores & Mock QMP
-    runs-on: windows-latest
-    timeout-minutes: 20
+    name: Windows 2025 MSVC Cores, NuGet WDK /WX Compile+Link & Mock QMP
+    runs-on: windows-2025
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,19 +36,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build PeripheralLink-Virtualization/build/msvc-x64
+          cmake --build PeripheralLink-Virtualization/build/msvc-x64 --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
-      - name: Compile-Check All 4 WDF Driver Sources with Microsoft NuGet WDK 10.0.28000
+      - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.28000
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $kitsInc = "C:\Program Files (x86)\Windows Kits\10\Include"
-          $preKm = @()
-          if (Test-Path $kitsInc) {
-            $preKm = Get-ChildItem -Path $kitsInc -Recurse -Filter "ntddk.h" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-          }
-          Write-Host "Pre-installed WDK ntddk.h hits on windows-latest: $($preKm.Count)"
           $wdkRoot = Join-Path $env:RUNNER_TEMP "wdk-nuget"
           New-Item -ItemType Directory -Force -Path $wdkRoot | Out-Null
           nuget install Microsoft.Windows.WDK.x64 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
@@ -56,32 +50,32 @@ jobs:
 
           $wdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.WDK.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
           $sdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*x64*" -and $_.Name -notlike "*x86*" -and $_.Name -notlike "*arm*" } | Sort-Object Name -Descending | Select-Object -First 1
-          $verDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include") -Directory -Filter "10.0.*" | Select-Object -First 1 -ExpandProperty Name
+          $sdkArchPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
+          $verDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include") -Directory -Filter "10.0.*" | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
           $kmdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $umdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\umdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $udeDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\ude") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $netcxDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\netcx\kmdf\adapter") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $kmdfVer = Split-Path -Leaf $kmdfDir
+          $umdfVer = Split-Path -Leaf $umdfDir
+          $udeVer = Split-Path -Leaf $udeDir
+          $netcxVer = Split-Path -Leaf $netcxDir
+          $kmdfParts = $kmdfVer.Split('.'); $kmdfMajor = $kmdfParts[0]; $kmdfMinor = $kmdfParts[1]
+          $umdfParts = $umdfVer.Split('.'); $umdfMajor = $umdfParts[0]; $umdfMinor = $umdfParts[1]
+          $udeParts = $udeVer.Split('.'); $udeMajor = $udeParts[0]; $udeMinor = $udeParts[1]
+          $netcxParts = $netcxVer.Split('.'); $netcxMajor = $netcxParts[0]; $netcxMinor = $netcxParts[1]
+          Write-Host "Matched WDK versions: kit=$verDir kmdf=$kmdfVer umdf=$umdfVer ude=$udeVer netcx=$netcxVer"
           $netExtHdr = Get-ChildItem -Path $wdkRoot -Recurse -Filter "extension.h" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\net\extension.h" } | Sort-Object FullName -Descending | Select-Object -First 1
           $netcxSharedDir = if ($netExtHdr) { Split-Path -Parent (Split-Path -Parent $netExtHdr.FullName) } else { "" }
           $netRingHdr = Get-ChildItem -Path $wdkRoot -Recurse -Filter "ringcollection.h" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\net\ringcollection.h" } | Sort-Object FullName -Descending | Select-Object -First 1
           $netRingDir = if ($netRingHdr) { Split-Path -Parent (Split-Path -Parent $netRingHdr.FullName) } else { "" }
-          Write-Host "WDK: $($wdkPkg.Name) ($verDir) | KMDF: $kmdfDir | UMDF: $umdfDir | UDE: $udeDir | NetCx: $netcxDir | NetShared: $netcxSharedDir | NetRing: $netRingDir"
-          if (-not $netcxSharedDir) {
-            Write-Host "Listing netcx directories under wdkRoot:"
-            Get-ChildItem -Path $wdkRoot -Recurse -Directory -Filter "*netcx*" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
-            Get-ChildItem -Path $wdkRoot -Recurse -Filter "*extension*.h" -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.FullName)" }
-          }
 
           $kmInc = @(
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\km"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\crt"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\shared"),
             (Join-Path $sdkPkg.FullName "c\Include\$verDir\shared"),
-            $kmdfDir,
-            $udeDir,
-            $netcxDir,
-            $netcxSharedDir,
-            $netRingDir
+            $kmdfDir, $udeDir, $netcxDir, $netcxSharedDir, $netRingDir
           ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
           $kmIncFlags = ($kmInc | ForEach-Object { "/external:I$_" }) + @("/IPeripheralLink-Contract\include")
 
@@ -92,7 +86,7 @@ jobs:
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\um"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\shared"),
             $umdfDir
-          ) | Where-Object { $_ -and (Test-Path $_) }
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
           $umIncFlags = ($umInc | ForEach-Object { "/external:I$_" }) + @("/IPeripheralLink-Contract\include")
 
           $objDir = Join-Path $env:RUNNER_TEMP "wdk-objs"
@@ -100,30 +94,93 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $wdkFailures = 0
 
-          Write-Host "=== [1/5] Compiling pl_contract_wire.c (KMDF /kernel) ==="
+          Write-Host "=== [1/5] Compiling pl_contract_wire.c (KMDF /kernel /W4 /WX) ==="
           cl /nologo /c /TC /std:c11 /kernel /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DPOOL_NX_OPTIN=1 @kmIncFlags PeripheralLink-Contract\src\pl_contract_wire.c /Fo"$objDir\pl_contract_wire.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
-          Write-Host "=== [2/5] Compiling pl_vserial.c (PL_BUILD_WDK_UMDF) ==="
-          cl /nologo /c /TC /std:c11 /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DUMDF_VERSION_MAJOR=2 /DUMDF_VERSION_MINOR=35 /DPL_BUILD_WDK_UMDF=1 @umIncFlags /IPeripheralLink-Virtualization\windows\serial_umdf PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.c /Fo"$objDir\pl_vserial.obj"
+          Write-Host "=== [2/5] Compiling pl_vserial.c (PL_BUILD_WDK_UMDF /W4 /WX) ==="
+          cl /nologo /c /TC /std:c11 /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DUMDF_VERSION_MAJOR=$umdfMajor /DUMDF_VERSION_MINOR=$umdfMinor /DPL_BUILD_WDK_UMDF=1 @umIncFlags /IPeripheralLink-Virtualization\windows\serial_umdf PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.c /Fo"$objDir\pl_vserial.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
-          Write-Host "=== [3/5] Compiling pl_vhid.c (PL_BUILD_WDK_KMDF + VHF) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\hid_vhf PeripheralLink-Virtualization\windows\hid_vhf\pl_vhid.c /Fo"$objDir\pl_vhid.obj"
+          Write-Host "=== [3/5] Compiling pl_vhid.c (PL_BUILD_WDK_KMDF + VHF /W4 /WX) ==="
+          cl /nologo /c /TC /std:c11 /kernel /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=$kmdfMajor /DKMDF_VERSION_MINOR=$kmdfMinor /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\hid_vhf PeripheralLink-Virtualization\windows\hid_vhf\pl_vhid.c /Fo"$objDir\pl_vhid.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
-          Write-Host "=== [4/5] Compiling pl_vnet.c (PL_BUILD_WDK_KMDF + NetAdapterCx 2.x) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DNET_VERSION_MAJOR=2 /DNET_VERSION_MINOR=6 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\net_netadaptercx PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.c /Fo"$objDir\pl_vnet.obj"
+          Write-Host "=== [4/5] Compiling pl_vnet.c (PL_BUILD_WDK_KMDF + NetAdapterCx /W4 /WX) ==="
+          cl /nologo /c /TC /std:c11 /kernel /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=$kmdfMajor /DKMDF_VERSION_MINOR=$kmdfMinor /DNET_VERSION_MAJOR=$netcxMajor /DNET_VERSION_MINOR=$netcxMinor /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\net_netadaptercx PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.c /Fo"$objDir\pl_vnet.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
-          Write-Host "=== [5/5] Compiling pl_vusb.c (PL_BUILD_WDK_KMDF + UdeCx 1.1) ==="
-          cl /nologo /c /TC /std:c11 /kernel /W4 /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=35 /DUDECX_VERSION_MAJOR=1 /DUDECX_VERSION_MINOR=1 /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\usb_udecx PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c /Fo"$objDir\pl_vusb.obj"
+          Write-Host "=== [5/5] Compiling pl_vusb.c (PL_BUILD_WDK_KMDF + UdeCx /W4 /WX) ==="
+          cl /nologo /c /TC /std:c11 /kernel /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /DKMDF_VERSION_MAJOR=$kmdfMajor /DKMDF_VERSION_MINOR=$kmdfMinor /DUDECX_VERSION_MAJOR=$udeMajor /DUDECX_VERSION_MINOR=$udeMinor /DPOOL_NX_OPTIN=1 /DPL_BUILD_WDK_KMDF=1 @kmIncFlags /IPeripheralLink-Virtualization\windows\usb_udecx PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c /Fo"$objDir\pl_vusb.obj"
           if ($LASTEXITCODE -ne 0) { $wdkFailures++ }
 
           if ($wdkFailures -ne 0) {
-            throw "WDK compile-check failed for $wdkFailures of 5 targets"
+            throw "WDK /W4 /WX compile failed for $wdkFailures of 5 targets"
           }
-          Write-Host "ALL 5 WDK OBJECTS COMPILED SUCCESSFULLY"
+          Write-Host "ALL 5 WDK OBJECTS COMPILED WITH /W4 /WX ZERO ERRORS"
+
+          # Also compile pl_contract_wire.c in user-mode C11 for UMDF2 linking check
+          cl /nologo /c /TC /std:c11 /W4 /WX /external:anglebrackets /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 @umIncFlags PeripheralLink-Contract\src\pl_contract_wire.c /Fo"$objDir\pl_contract_wire_um.obj"
+          if ($LASTEXITCODE -ne 0) { throw "UMDF contract object compile failed" }
+
+          Write-Host "=== Attempting NuGet WDK Driver Link (.sys / .dll, unsigned) ==="
+          function Find-Lib($name) {
+            $hit = Get-ChildItem -Path $wdkRoot -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($hit) { return $hit.FullName }
+            return $null
+          }
+          $wdfKmDir = Join-Path $wdkPkg.FullName "c\Lib\wdf\kmdf\x64\$kmdfVer"
+          $wdfUmDir = Join-Path $wdkPkg.FullName "c\Lib\wdf\umdf\x64\$umdfVer"
+          $kmLibDir = Join-Path $wdkPkg.FullName "c\Lib\$verDir\km\x64"
+          $udeLibDir = Join-Path $kmLibDir "ude\$udeVer"
+          $netCxLibDir = Join-Path $kmLibDir "netcx\kmdf\adapter\$netcxVer"
+          $k32Lib = Find-Lib "kernel32.lib"
+          $umLibDir = if ($k32Lib) { Split-Path -Parent $k32Lib } else { "" }
+          $ucrtLib = Find-Lib "ucrt.lib"
+          $ucrtDir = if ($ucrtLib) { Split-Path -Parent $ucrtLib } else { "" }
+          Write-Host "WDK Libs: wdfKm=$wdfKmDir | wdfUm=$wdfUmDir | km=$kmLibDir | um=$umLibDir | ucrt=$ucrtDir | ude=$udeLibDir | netcx=$netCxLibDir"
+
+          $kmLibFlags = @($kmLibDir, $wdfKmDir, $udeLibDir, $netCxLibDir) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique | ForEach-Object { "/LIBPATH:$_" }
+          $umLibFlags = @($umLibDir, $ucrtDir, $wdfUmDir) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique | ForEach-Object { "/LIBPATH:$_" }
+
+          $binDir = Join-Path $env:RUNNER_TEMP "wdk-bins"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $linkFailures = 0
+
+          foreach ($drv in @(
+            @{ name="pl_vhid.sys"; obj="pl_vhid.obj"; extra=@("vhfkm.lib") },
+            @{ name="pl_vnet.sys"; obj="pl_vnet.obj"; extra=@("NetAdapterCxStub.lib") },
+            @{ name="pl_vusb.sys"; obj="pl_vusb.obj"; extra=@("UdeCxStub.lib") }
+          )) {
+            $out = Join-Path $binDir $drv.name
+            Write-Host "--- Linking $($drv.name) ---"
+            link /NOLOGO /DRIVER /SUBSYSTEM:NATIVE /NODEFAULTLIB /ENTRY:FxDriverEntry /OUT:"$out" @kmLibFlags "$objDir\$($drv.obj)" "$objDir\pl_contract_wire.obj" WdfDriverEntry.lib WdfLdr.lib wdmsec.lib ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib @($drv.extra)
+            $ec = $LASTEXITCODE
+            $exists = Test-Path $out
+            Write-Host "LINK_EXIT($($drv.name))=$ec exists=$exists"
+            if ($ec -ne 0 -or -not $exists) {
+              $linkFailures++
+            } else {
+              (dumpbin /HEADERS "$out" | Select-String -Pattern "machine|subsystem") | ForEach-Object { Write-Host "  $_" }
+            }
+          }
+
+          $vserOut = Join-Path $binDir "pl_vserial.dll"
+          Write-Host "--- Linking pl_vserial.dll (UMDF $umdfVer) ---"
+          link /NOLOGO /DLL /SUBSYSTEM:WINDOWS /OUT:"$vserOut" @umLibFlags "$objDir\pl_vserial.obj" "$objDir\pl_contract_wire_um.obj" WdfDriverStubUm.lib ntdll.lib kernel32.lib advapi32.lib ole32.lib
+          $ecSer = $LASTEXITCODE
+          $existsSer = Test-Path $vserOut
+          Write-Host "LINK_EXIT(pl_vserial.dll)=$ecSer exists=$existsSer"
+          if ($ecSer -ne 0 -or -not $existsSer) {
+            $linkFailures++
+          } else {
+            (dumpbin /HEADERS "$vserOut" | Select-String -Pattern "machine|subsystem") | ForEach-Object { Write-Host "  $_" }
+          }
+
+          if ($linkFailures -ne 0) {
+            throw "WDK driver link failed for $linkFailures of 4 drivers"
+          }
+          Write-Host "ALL 4 WDK DRIVERS LINKED CLEANLY (UNSIGNED, NEVER LOADED)"
       - name: Dry-Run Lab Provisioning Scripts (Read-Only)
         shell: pwsh
         run: |
@@ -151,7 +208,7 @@ jobs:
       - name: Build & Test Driver Cores + QMP
         run: |
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build PeripheralLink-Virtualization/build/linux
+          cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/linux --output-on-failure
       - name: Verify Live Linux V3 PTY Serial Bridge (stty + Python termios)
         run: |
@@ -190,3 +247,34 @@ jobs:
             sh -n "$s"
             ! grep -q $'\r' "$s"
           done
+
+  linux-clang-san-fuzz:
+    name: Linux Clang (ASan + Fatal UBSan + 60s Driver-Core Fuzz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Install Ninja, Clang 19 & GCC 14 libstdc++
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14
+      - name: Build & Test Driver Cores + Mock QMP (ASan + Fatal UBSan)
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/clang-san -G Ninja \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPL_VIRT_ENABLE_ASAN=ON -DPL_VIRT_ENABLE_UBSAN=ON
+          cmake --build PeripheralLink-Virtualization/build/clang-san --parallel 4
+          ctest --test-dir PeripheralLink-Virtualization/build/clang-san --output-on-failure
+      - name: Build & Run 60s libFuzzer Driver-Core Campaign (ASan + Fatal UBSan)
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/clang-fuzz -G Ninja \
+            -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPL_VIRT_BUILD_TESTS=OFF -DPL_VIRT_BUILD_FUZZ=ON
+          cmake --build PeripheralLink-Virtualization/build/clang-fuzz --target fuzz_virt_cores --parallel 4
+          ./PeripheralLink-Virtualization/build/clang-fuzz/fuzz_virt_cores -max_total_time=60 -max_len=4096 -print_final_stats=1

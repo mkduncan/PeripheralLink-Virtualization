@@ -2,6 +2,17 @@
 
 All notable changes to `PeripheralLink-Virtualization` are documented in this file.
 
+## [0.1.1] - 2026-12-10
+
+Pre-1.0 hardening, NetAdapterCx ring API fix, unsigned WDK driver linking, fatal UBSan, sustained fuzzing, and workflow-built pre-release packaging.
+
+### Changed
+- Bumped project version to `0.1.1`.
+- Replaced undeclared `NetPacketQueueGetRingCollection` in `windows/net_netadaptercx/pl_vnet.c` with NetAdapterCx queue APIs `NetTxQueueGetRingCollection` / `NetRxQueueGetRingCollection` (`PlVNetDrainRings`); documented honestly that `pl_vnet.c`'s packet path drains/drops queued frames pending host datapath integration.
+- Updated Windows CI (`windows-2025`) to compile all 5 WDK C sources with `/W4 /WX` and link all 4 unsigned drivers (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` Native x64; `pl_vserial.dll` UMDF 2.35 x64; unsigned, never loaded) against NuGet WDK `10.0.28000.3231`.
+- Added fatal UndefinedBehaviorSanitizer (`-fno-sanitize-recover=all` and `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) and `fuzz_virt_cores` (60s push CI + 10m weekly `.github/workflows/fuzz.yml` on Clang 19).
+- Added pinned `siblings.lock`, build-derived CycloneDX 1.5 SBOM generation (`scripts/generate_sbom.py`), and automated `.github/workflows/release.yml` with `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.
+
 ## [0.1.0] - 2026-12-07
 
 Initial pre-1.0 engineering preview (MIT License, copyright Michael Duncan).

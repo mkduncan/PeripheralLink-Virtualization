@@ -1,0 +1,222 @@
+name: PeripheralLink-Virtualization Release Packaging
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  resolve-siblings:
+    name: Resolve Pinned Siblings & Verify CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      contract_tag: ${{ steps.lock.outputs.contract_tag }}
+      contract_sha: ${{ steps.lock.outputs.contract_sha }}
+      ci_url: ${{ steps.gate.outputs.ci_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read siblings.lock
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          ct = sibs["mkduncan/PeripheralLink-Contract"]
+          print(f"contract_tag={ct['tag']}")
+          print(f"contract_sha={ct['sha']}")
+          PY
+      - name: Verify Exact-Commit Green CI Gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CI_URL=$(gh run list -R "${{ github.repository }}" --workflow ci.yml --commit "${{ github.sha }}" --status completed --json conclusion,url --jq '[.[] | select(.conclusion=="success")][0].url // empty')
+          if [ -z "$CI_URL" ]; then
+            echo "::error::Release gate blocked: no green ci.yml run found for commit ${{ github.sha }}"
+            exit 1
+          fi
+          echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
+          echo "Verified green CI run: ${CI_URL}"
+
+  build:
+    name: Build & Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    needs: resolve-siblings
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: windows-x64
+            runner: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ needs.resolve-siblings.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract Checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL=$(git -C PeripheralLink-Contract rev-parse HEAD)
+          if [ "$ACTUAL" != "${{ needs.resolve-siblings.outputs.contract_sha }}" ]; then
+            echo "::error::Expected PeripheralLink-Contract SHA ${{ needs.resolve-siblings.outputs.contract_sha }}, got $ACTUAL"
+            exit 1
+          fi
+      - name: Install Ninja (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Build, Test, Capture Dependencies & Archive (Linux)
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ github.ref_name }}
+          PLAT: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build --parallel 4
+          ctest --test-dir PeripheralLink-Virtualization/build --output-on-failure
+          cmake --install PeripheralLink-Virtualization/build --prefix stage
+          mkdir -p stage/windows stage/linux stage/qemu stage/lab-provisioning out meta
+          cp -r PeripheralLink-Virtualization/windows/* stage/windows/
+          cp -r PeripheralLink-Virtualization/linux/* stage/linux/
+          cp -r PeripheralLink-Virtualization/qemu/* stage/qemu/
+          cp -r PeripheralLink-Virtualization/lab-provisioning/* stage/lab-provisioning/
+          cp PeripheralLink-Virtualization/LICENSE PeripheralLink-Virtualization/CHANGELOG.md PeripheralLink-Virtualization/siblings.lock stage/
+          python3 - <<'PY'
+          import json, os, subprocess
+          bin_path = "stage/bin/pl_pty_bridge"
+          out = subprocess.check_output(["ldd", bin_path], text=True)
+          deps = sorted({line.strip().split(" => ")[0] for line in out.splitlines() if " => " in line or ".so" in line})
+          with open(f"meta/deps-{os.environ['PLAT']}.json", "w", encoding="utf-8") as f:
+              json.dump({"platform": os.environ["PLAT"], "tool": "ldd", "dependencies": deps}, f, indent=2)
+          PY
+          tar -czf "out/peripherallink-virtualization-${TAG}-${PLAT}.tar.gz" -C stage .
+      - name: Build, Test, Capture Dependencies & Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          PLAT: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build --parallel 4
+          ctest --test-dir PeripheralLink-Virtualization/build --output-on-failure
+          cmake --install PeripheralLink-Virtualization/build --prefix stage
+          New-Item -ItemType Directory -Force -Path stage/windows, stage/linux, stage/qemu, stage/lab-provisioning, out, meta | Out-Null
+          Copy-Item -Recurse PeripheralLink-Virtualization/windows/* stage/windows/
+          Copy-Item -Recurse PeripheralLink-Virtualization/linux/* stage/linux/
+          Copy-Item -Recurse PeripheralLink-Virtualization/qemu/* stage/qemu/
+          Copy-Item -Recurse PeripheralLink-Virtualization/lab-provisioning/* stage/lab-provisioning/
+          Copy-Item PeripheralLink-Virtualization/LICENSE, PeripheralLink-Virtualization/CHANGELOG.md, PeripheralLink-Virtualization/siblings.lock stage/
+          $depOut = dumpbin /DEPENDENTS PeripheralLink-Virtualization/build/test_virt_serial_net.exe | Out-String
+          $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
+          @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
+          Compress-Archive -Path stage\* -DestinationPath "out/peripherallink-virtualization-$($env:TAG)-$($env:PLAT).zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virt-pkg-${{ matrix.platform }}
+          path: |
+            out/
+            meta/
+          retention-days: 14
+
+  publish-release:
+    name: Generate SBOM, Attest & Publish Pre-Release
+    runs-on: ubuntu-24.04
+    needs: [resolve-siblings, build]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: virt-pkg-*
+          path: staged-dl
+          merge-multiple: true
+      - name: Generate Build-Derived SBOM, NOTICE.txt & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist meta
+          find staged-dl -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec mv {} dist/ \;
+          find staged-dl -maxdepth 2 -type f -name 'deps-*.json' -exec mv {} meta/ \;
+          python3 scripts/generate_sbom.py \
+            --repo-root . \
+            --dist-dir dist \
+            --deps-dir meta \
+            --tag "${{ github.ref_name }}" \
+            --commit "${{ github.sha }}" \
+            --ci-run-url "${{ needs.resolve-siblings.outputs.ci_url }}"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtualization-release-bundle
+          path: dist/
+          retention-days: 14
+      - name: Publish GitHub Pre-Release (on Version Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_URL: ${{ needs.resolve-siblings.outputs.ci_url }}
+          CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
+          CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          tag = os.environ["GITHUB_REF_NAME"]
+          sha = os.environ["GITHUB_SHA"]
+          ci_url = os.environ["CI_URL"]
+          ct_tag = os.environ["CT_TAG"]
+          ct_sha = os.environ["CT_SHA"]
+          notes = (
+              f"## PeripheralLink-Virtualization `{tag}` (Pre-1.0 Engineering Preview)\n\n"
+              "Virtual peripheral C11 driver-core state machines, WDF driver sources/INFs, Linux V3 PTY/`netns`/`veth` tooling, preflighted Linux V4 scripts, and QEMU QMP orchestrator.\n\n"
+              "### Verified Release Gate & WDK Status\n"
+              f"- **CI Run (exact commit `{sha}`):** {ci_url}\n"
+              f"- **Pinned Sibling (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`)\n"
+              "- **Windows WDF Compile & Link:** All 5 WDK C sources compile with `/W4 /WX` (0 errors) and link cleanly via NuGet WDK `10.0.28000.3231` into unsigned binaries (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` Native x64; `pl_vserial.dll` UMDF 2.35 x64). Unsigned only — never loaded (`InfVerif`, test-signing, Driver Verifier, `pl_vnet.c` host datapath, and VM execution remain open/blocked).\n"
+              "- **Included Packages:** `linux-x64` (`pl_pty_bridge`, `pl_virt_cores`, driver sources/scripts) and `windows-x64` (`pl_virt_cores`, QMP lib, driver sources/scripts).\n"
+              "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
+              "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
+          )
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PY
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            -R "${{ github.repository }}" \
+            --prerelease \
+            --verify-tag \
+            --title "PeripheralLink-Virtualization ${GITHUB_REF_NAME} (Pre-1.0 Preview)" \
+            --notes-file /tmp/release-notes.md
