@@ -260,7 +260,7 @@ jobs:
             sh -n "$s"
             ! grep -q $'\r' "$s"
           done
-          for s in PeripheralLink-Virtualization/rigs/linux/*.sh; do
+          for s in PeripheralLink-Virtualization/rigs/linux/*.sh PeripheralLink-Virtualization/rigs/windows-guest/*.sh; do
             bash -n "$s"
             ! grep -q $'\r' "$s"
           done

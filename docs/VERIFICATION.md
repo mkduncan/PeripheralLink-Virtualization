@@ -30,6 +30,7 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 | `Microsoft.Windows.SDK.CPP.x64` & `BuildTools` | `10.0.26100.9457` | Official NuGet.org Microsoft packages |
 | `CodeQL CLI` & Driver Query Packs | `2.27.6` / `microsoft/windows-drivers@1.10.0` & `microsoft/cpp-queries@0.0.5` | `windows-2025` hosted toolcache / official GitHub CodeQL release & registry |
 | Linux `6.12.121` Debug Kernel, Cloud Image, `virtme-ng` & `qemu-system-x86` | `6.12.121` / Ubuntu `24.04` | Official `cdn.kernel.org`, `cloud-images.ubuntu.com`, `ubuntu-24.04` apt archive |
+| Windows Server 2025 Evaluation ISO (`180-day` eval) & `virtio-win.iso` | `10.0.26100` (`linkid=2293312`) / `stable-virtio` | Official Microsoft Evaluation Center ISO (`evaluate/test/demonstrate`, non-production; downloaded per-job & deleted on exit, never cached/uploaded) & Fedora VirtIO ISO |
 
 ### Verified Release Asset Digests (`v0.1.1`)
 

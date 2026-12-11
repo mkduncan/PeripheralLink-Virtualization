@@ -10,6 +10,7 @@ param(
     [string]$ReportDir,
     [string]$DriverVersion = "0.2.0.0",
     [switch]$KeepSignedPackages = $false,
+    [switch]$SkipSigning = $false,
     [string[]]$OnlyDrivers = @()
 )
 
@@ -48,20 +49,23 @@ $rngBytes = New-Object byte[] 18
 $pfxPass = [System.Convert]::ToBase64String($rngBytes)
 $secPass = ConvertTo-SecureString -String $pfxPass -Force -AsPlainText
 
+$cert = $null
 $results = @()
 $failures = @()
 try {
-    $cert = New-SelfSignedCertificate `
-        -Type CodeSigningCert `
-        -Subject "CN=PeripheralLink CI Throwaway Test Cert" `
-        -KeyExportPolicy Exportable `
-        -CertStoreLocation "Cert:\CurrentUser\My" `
-        -NotAfter (Get-Date).AddHours(4)
-    $certThumb = $cert.Thumbprint
-    Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $pfxPath -Password $secPass | Out-Null
-    Export-Certificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $cerPath | Out-Null
-    Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force
-    $certThumb = $null
+    if (-not $SkipSigning) {
+        $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=PeripheralLink CI Throwaway Test Cert" `
+            -KeyExportPolicy Exportable `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -NotAfter (Get-Date).AddHours(4)
+        $certThumb = $cert.Thumbprint
+        Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $pfxPath -Password $secPass | Out-Null
+        Export-Certificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $cerPath | Out-Null
+        Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force
+        $certThumb = $null
+    }
 
     foreach ($drv in $allDrivers) {
         $srcBin = Join-Path $BuildOutDir $drv.binary
@@ -141,21 +145,25 @@ try {
             $inf2CatStatus = "pass"
             Write-Host $inf2CatOut.Trim()
 
-            foreach ($signTarget in @($dstBin, $catPath)) {
-                $signOut = (& $tools.signtool sign /fd SHA256 /f $pfxPath /p $pfxPass $signTarget 2>&1 | Out-String)
-                $logLines.Add("--- signtool $(Split-Path -Leaf $signTarget) ---")
-                $logLines.Add($signOut.Trim())
-                if ($LASTEXITCODE -ne 0) {
-                    $signStatus = "fail (exit=$LASTEXITCODE)"
-                    throw "signtool failed on $signTarget (exit=$LASTEXITCODE):`n$signOut"
+            if ($SkipSigning) {
+                $signStatus = "skipped (unsigned staging)"
+            } else {
+                foreach ($signTarget in @($dstBin, $catPath)) {
+                    $signOut = (& $tools.signtool sign /fd SHA256 /f $pfxPath /p $pfxPass $signTarget 2>&1 | Out-String)
+                    $logLines.Add("--- signtool $(Split-Path -Leaf $signTarget) ---")
+                    $logLines.Add($signOut.Trim())
+                    if ($LASTEXITCODE -ne 0) {
+                        $signStatus = "fail (exit=$LASTEXITCODE)"
+                        throw "signtool failed on $signTarget (exit=$LASTEXITCODE):`n$signOut"
+                    }
+                    $sig = Get-AuthenticodeSignature -FilePath $signTarget
+                    if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+                        $signStatus = "fail (thumbprint mismatch)"
+                        throw "Signature thumbprint verification failed on $signTarget"
+                    }
                 }
-                $sig = Get-AuthenticodeSignature -FilePath $signTarget
-                if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-                    $signStatus = "fail (thumbprint mismatch)"
-                    throw "Signature thumbprint verification failed on $signTarget"
-                }
+                $signStatus = "pass (throwaway ephemeral cert)"
             }
-            $signStatus = "pass (throwaway ephemeral cert)"
         }
         catch {
             $drvStatus = "fail"
@@ -178,7 +186,7 @@ try {
             infverif_u     = $infVerifStatus
             inf2cat        = $inf2CatStatus
             test_signed    = $signStatus
-            cert_thumb     = $cert.Thumbprint
+            cert_thumb     = if ($cert) { $cert.Thumbprint } else { "" }
             error          = $errMsg
         }
     }
@@ -201,8 +209,10 @@ finally {
         Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path $pfxPath) { Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue }
-    if (-not $KeepSignedPackages) {
+    if (-not $KeepSignedPackages -and -not $SkipSigning) {
         if (Test-Path $PackageOutDir) { Remove-Item -Recurse -Force $PackageOutDir -ErrorAction SilentlyContinue }
         if (Test-Path $certDir) { Remove-Item -Recurse -Force $certDir -ErrorAction SilentlyContinue }
+    } elseif (Test-Path $certDir) {
+        Remove-Item -Recurse -Force $certDir -ErrorAction SilentlyContinue
     }
 }
