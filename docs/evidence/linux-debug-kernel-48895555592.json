@@ -1,0 +1,24 @@
+{
+  "status": "pass",
+  "kernel": "6.12.121",
+  "kvm_verified": true,
+  "pgp_verified": true,
+  "project_tests_passed": true,
+  "features": [
+    "KASAN",
+    "UBSAN",
+    "PROVE_LOCKING",
+    "KUNIT",
+    "MODULES"
+  ],
+  "modules_verified": [
+    "dummy_hcd",
+    "libcomposite",
+    "usb_f_printer",
+    "usb_f_ss_lb",
+    "uhid",
+    "hci_vhci",
+    "mac80211_hwsim"
+  ],
+  "dmesg_clean": true
+}

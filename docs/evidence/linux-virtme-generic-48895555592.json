@@ -1,0 +1,16 @@
+{
+  "status": "pass",
+  "kernel": "6.8.0-155-generic",
+  "kvm_verified": true,
+  "project_tests_passed": true,
+  "dummy_hcd_present": false,
+  "modules_verified": [
+    "libcomposite",
+    "uhid",
+    "hci_vhci",
+    "mac80211_hwsim",
+    "usbip-core",
+    "vhci-hcd"
+  ],
+  "dmesg_clean": true
+}

@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   msbuild-package-and-static-analysis:
-    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat + CodeQL
+    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat/signtool + CodeQL
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
@@ -224,7 +224,7 @@ jobs:
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib
-      - name: Load pl_vhid Under KMDF Verifier & Volatile Driver Verifier on Hosted windows-2025
+      - name: Load pl_vhid Under KMDF Verifier & Live Driver Verifier on Hosted windows-2025
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
