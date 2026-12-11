@@ -33,13 +33,15 @@ $allDrivers = @(
 )
 
 if ($OnlyDrivers.Count -gt 0) {
-    $allDrivers = @($allDrivers | Where-Object { $OnlyDrivers -contains $_.name })
+    $expandedDrivers = @($OnlyDrivers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $allDrivers = @($allDrivers | Where-Object { $expandedDrivers -contains $_.name })
 }
 
 $certDir = Join-Path $env:RUNNER_TEMP "pl-ephemeral-cert"
 if (Test-Path $certDir) { Remove-Item -Recurse -Force $certDir }
 New-Item -ItemType Directory -Force -Path $certDir | Out-Null
 
+$cert = $null
 $certThumb = $null
 $pfxPath = Join-Path $certDir "throwaway.pfx"
 $cerPath = Join-Path $certDir "throwaway.cer"
@@ -62,6 +64,7 @@ try {
     Export-Certificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $cerPath | Out-Null
     Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force
     $certThumb = $null
+    Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
 
     foreach ($drv in $allDrivers) {
         $srcBin = Join-Path $BuildOutDir $drv.binary
@@ -74,6 +77,7 @@ try {
         $infVerifStatus = "pending"
         $inf2CatStatus = "pending"
         $signStatus = "pending"
+        $verifyStatus = "pending"
         $errMsg = ""
 
         try {
@@ -156,6 +160,21 @@ try {
                 }
             }
             $signStatus = "pass (throwaway ephemeral cert)"
+
+            foreach ($vCheck in @(
+                @{ label = "cat"; args = @("verify", "/v", "/pa", $catPath) },
+                @{ label = "bin"; args = @("verify", "/v", "/pa", $dstBin) },
+                @{ label = "cat+bin"; args = @("verify", "/v", "/pa", "/c", $catPath, $dstBin) }
+            )) {
+                $vOut = (& $tools.signtool @($vCheck.args) 2>&1 | Out-String)
+                $logLines.Add("--- signtool verify ($($vCheck.label)) ---")
+                $logLines.Add($vOut.Trim())
+                if ($LASTEXITCODE -ne 0) {
+                    $verifyStatus = "fail ($($vCheck.label) exit=$LASTEXITCODE)"
+                    throw "signtool verify ($($vCheck.label)) failed (exit=$LASTEXITCODE):`n$vOut"
+                }
+            }
+            $verifyStatus = "pass (cat, bin, cat+bin /v /pa)"
         }
         catch {
             $drvStatus = "fail"
@@ -177,9 +196,10 @@ try {
             wdf_ver_match  = $verMatchStatus
             infverif_u     = $infVerifStatus
             inf2cat        = $inf2CatStatus
-            test_signed    = $signStatus
-            cert_thumb     = $cert.Thumbprint
-            error          = $errMsg
+            test_signed     = $signStatus
+            signtool_verify = $verifyStatus
+            cert_thumb      = $cert.Thumbprint
+            error           = $errMsg
         }
     }
 
@@ -199,6 +219,9 @@ try {
 finally {
     if ($certThumb -and (Test-Path "Cert:\CurrentUser\My\$certThumb")) {
         Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force -ErrorAction SilentlyContinue
+    }
+    if ($cert -and $cert.Thumbprint -and (Test-Path "Cert:\LocalMachine\Root\$($cert.Thumbprint)")) {
+        Remove-Item "Cert:\LocalMachine\Root\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path $pfxPath) { Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue }
     if (-not $KeepSignedPackages) {

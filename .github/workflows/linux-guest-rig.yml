@@ -16,11 +16,17 @@ permissions:
 
 jobs:
   runner-probe-and-virtme:
-    name: Runner Probe & virtme-ng Generic Kernel (KVM)
+    name: Runner Probe & virtme-ng Generic Kernel (KVM & Project Checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
       - name: Probe Bare Runner Kernel Modules (Factual Record)
         run: |
           mkdir -p /tmp/pl-virtme-out
@@ -42,17 +48,24 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
-      - name: Install QEMU, virtme-ng & Ubuntu Generic Kernel
+      - name: Install Build, QEMU, virtme-ng & Ubuntu Generic Kernel
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 virtiofsd busybox-static kmod linux-image-generic python3-pip
+          sudo apt-get install -y ninja-build qemu-system-x86 virtiofsd busybox-static kmod linux-image-generic python3-pip
           KVER=$(ls -1 /lib/modules | grep -- '-generic$' | sort -V | tail -n1)
           sudo apt-get install -y "linux-modules-extra-${KVER}"
           if ! sudo apt-get install -y virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi
-      - name: Boot Generic Kernel with virtme-ng & Verify Virtual Driver Modules
-        run: bash rigs/linux/run_virtme_generic.sh
+      - name: Build Virtualization Test & Bridge Binaries
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
+      - name: Boot Generic Kernel with virtme-ng & Verify Virtual Driver Modules + Project Tests
+        run: |
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
+          bash PeripheralLink-Virtualization/rigs/linux/run_virtme_generic.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -99,24 +112,34 @@ jobs:
           retention-days: 14
 
   kasan-ubsan-lockdep-kernel:
-    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep + KUnit)
+    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep, Modules & Project Checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
       - name: Enable KVM Device Node Access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
-      - name: Install Kernel Build & virtme-ng Dependencies
+      - name: Install Kernel Build, PGP & virtme-ng Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl qemu-system-x86 virtiofsd busybox-static python3-pip
+          sudo apt-get install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl qemu-system-x86 virtiofsd busybox-static python3-pip
           if ! sudo apt-get install -y virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi
+      - name: Build Virtualization Test & Bridge Binaries
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
       - name: Resolve Latest Linux 6.12 LTS Version
         id: kver
         run: |
@@ -137,12 +160,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: /tmp/pl-debug-kernel-cache
-          key: linux-debug-kernel-6.12-${{ steps.kver.outputs.version }}-${{ hashFiles('rigs/linux/kasan-lockdep.config') }}
+          key: linux-debug-kernel-6.12-pgp-v2-${{ steps.kver.outputs.version }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
       - name: Build (or Restore Cached) & Boot KASAN+UBSAN+lockdep Kernel Under KVM
         run: |
-          VIRT_ROOT="$PWD" \
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
           KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
-          bash rigs/linux/build_and_boot_debug_kernel.sh
+          bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -159,6 +159,8 @@ ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
 set -euo pipefail
 mkdir -p /tmp/pl-guest-results
 
+sudo dmesg | grep -q 'Hypervisor detected: KVM' || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
+
 /tmp/pl-guest-bundle/bin/test_virt_serial_net
 /tmp/pl-guest-bundle/bin/test_virt_usb_hid
 /tmp/pl-guest-bundle/bin/test_virt_qemu_qmp
@@ -238,6 +240,7 @@ with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "status": "pass",
         "kernel": krel,
+        "kvm_verified": True,
         "dummy_hcd_present": dummy_present,
         "modules_verified": mods,
         "checks": [

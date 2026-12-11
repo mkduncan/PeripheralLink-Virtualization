@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VIRT_ROOT="${VIRT_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+BUILD_DIR="${BUILD_DIR:-$VIRT_ROOT/build/linux}"
 OUT_DIR="${OUT_DIR:-/tmp/pl-virtme-out}"
 IO_DIR="${IO_DIR:-${RUNNER_TEMP:-$PWD/.pl-virtme-io}/pl-virtme-generic}"
-mkdir -p "$OUT_DIR" "$IO_DIR/out"
+mkdir -p "$OUT_DIR" "$IO_DIR/out" "$IO_DIR/project/bin"
+
+for bin in pl_pty_bridge test_virt_serial_net test_virt_usb_hid test_virt_qemu_qmp; do
+    test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
+    cp "$BUILD_DIR/$bin" "$IO_DIR/project/bin/"
+done
 
 if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     echo "ERROR: /dev/kvm is missing or inaccessible" >&2
@@ -44,7 +52,44 @@ mkdir -p "$GUEST_OUT"
 
 echo "=== Guest uname ==="
 uname -a
-grep -q 'hypervisor' /proc/cpuinfo || { echo "Missing hypervisor CPU flag" >&2; exit 1; }
+dmesg | grep -q 'Hypervisor detected: KVM' || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
+
+echo "=== Running project binaries inside generic KVM guest ==="
+{
+    /bin/true
+    "$IO_ROOT/project/bin/test_virt_serial_net"
+    "$IO_ROOT/project/bin/test_virt_usb_hid"
+    "$IO_ROOT/project/bin/test_virt_qemu_qmp"
+
+    "$IO_ROOT/project/bin/pl_pty_bridge" 5000 > /tmp/pl_pty.out &
+    BPID=$!
+    SLAVE=""
+    for _ in $(seq 1 50); do
+        SLAVE="$(grep '^PTY_SLAVE=' /tmp/pl_pty.out 2>/dev/null | head -n1 | cut -d= -f2 || true)"
+        if [ -n "$SLAVE" ] && [ -c "$SLAVE" ]; then break; fi
+        sleep 0.1
+    done
+    test -c "$SLAVE"
+    python3 - "$SLAVE" <<'PY'
+import os, sys, termios, select
+dev = sys.argv[1]
+fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+try:
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    os.write(fd, b"@ID?\r\n")
+    r, _, _ = select.select([fd], [], [], 1.5)
+    assert r, "Timeout reading from PTY in guest"
+    reply = os.read(fd, 256).decode("utf-8", errors="replace")
+    assert "PL-REF-LP1" in reply, f"Bad PTY reply: {reply!r}"
+    print("GUEST_PTY_OK:", reply.strip())
+finally:
+    os.close(fd)
+PY
+    kill "$BPID" 2>/dev/null || true
+    wait "$BPID" 2>/dev/null || true
+} | tee "$GUEST_OUT/project-tests.log"
 
 MODULES=(libcomposite uhid hci_vhci mac80211_hwsim)
 for opt_mod in usbip-core vhci-hcd dummy_hcd; do
@@ -96,6 +141,8 @@ with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "status": "pass",
         "kernel": krel,
+        "kvm_verified": True,
+        "project_tests_passed": True,
         "dummy_hcd_present": dummy_loaded,
         "modules_verified": mods,
         "dmesg_clean": True
@@ -107,10 +154,7 @@ echo "VIRTME_GENERIC_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_check.sh"
 
-if ! timeout 180s vng --verbose --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"; then
-    echo "vng default virtiofs failed; retrying with --force-9p" >&2
-    timeout 180s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
-fi
+timeout 180s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash -c "IO_ROOT='$IO_DIR' '$IO_DIR/guest_check.sh' '$IO_DIR/out'"
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/virtme-generic-result.json"
