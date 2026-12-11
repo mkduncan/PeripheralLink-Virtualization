@@ -354,7 +354,10 @@ static bool run_driver_tests(const DriverSpec& spec,
         *outClassIfacePath = find_interface_for_instance(PL_GUID_DEVINTERFACE_COMPORT, instIdW.c_str());
     } else if (std::strcmp(spec.name, "pl_vhid") == 0) {
         for (int attempt = 0; attempt < 20 && outClassIfacePath->empty(); ++attempt) {
-            auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
+            auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"HID_DEVICE_SYSTEM_VHF");
+            if (hidIfaces.empty()) {
+                hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
+            }
             if (!hidIfaces.empty()) {
                 *outClassIfacePath = hidIfaces[0];
                 break;
@@ -416,7 +419,10 @@ static bool run_driver_tests(const DriverSpec& spec,
         // Refresh HID interface search once after submitting input report
         if (outClassIfacePath->empty()) {
             Sleep(300);
-            auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
+            auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"HID_DEVICE_SYSTEM_VHF");
+            if (hidIfaces.empty()) {
+                hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
+            }
             if (!hidIfaces.empty()) *outClassIfacePath = hidIfaces[0];
         }
         *outExtraOk = subOk;

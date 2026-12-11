@@ -25,8 +25,17 @@
 
   <Import Project="$(MSBuildThisFileDirectory)wdk-nuget.generated.props"
           Condition="Exists('$(MSBuildThisFileDirectory)wdk-nuget.generated.props')" />
+  <Import Project="$(PlSdkBuildToolsPropsPath)"
+          Condition="'$(PlSdkBuildToolsPropsPath)' != '' and Exists('$(PlSdkBuildToolsPropsPath)')" />
+  <Import Project="$(PlSdkCppPropsPath)"
+          Condition="'$(PlSdkCppPropsPath)' != '' and Exists('$(PlSdkCppPropsPath)')" />
+  <Import Project="$(PlSdkCppX64PropsPath)"
+          Condition="'$(PlSdkCppX64PropsPath)' != '' and Exists('$(PlSdkCppX64PropsPath)')" />
+  <Import Project="$(PlWdkPropsPath)"
+          Condition="'$(PlWdkPropsPath)' != '' and Exists('$(PlWdkPropsPath)')" />
 
   <PropertyGroup>
+    <SpectreMitigation Condition="'$(PlSpectreMitigation)' == ''">false</SpectreMitigation>
     <OutDir>$(MSBuildThisFileDirectory)out\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</OutDir>
     <IntDir>$(MSBuildThisFileDirectory)out\obj\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</IntDir>
   </PropertyGroup>

@@ -19,24 +19,38 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
-    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <TargetVersion>Windows10</TargetVersion>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <KMDF_VERSION_MAJOR>$(PlKmdfMajor)</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>$(PlKmdfMinor)</KMDF_VERSION_MINOR>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
-    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <TargetVersion>Windows10</TargetVersion>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <KMDF_VERSION_MAJOR>$(PlKmdfMajor)</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>$(PlKmdfMinor)</KMDF_VERSION_MINOR>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
     <WholeProgramOptimization>false</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
+    <OutDir>$(MSBuildThisFileDirectory)..\out\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)..\out\obj\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</IntDir>
     <TargetName>pl_vusb</TargetName>
     <TargetExt>.sys</TargetExt>
     <LinkIncremental>false</LinkIncremental>
     <GenerateManifest>false</GenerateManifest>
+    <SignMode>Off</SignMode>
+    <EnableInf2cat>false</EnableInf2cat>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
@@ -51,18 +65,14 @@
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);UDECX_VERSION_MAJOR=$(PlUdeMajor);UDECX_VERSION_MINOR=$(PlUdeMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
       <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
     </ClCompile>
     <Link>
-      <SubSystem>Native</SubSystem>
-      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
-      <EntryPointSymbol>FxDriverEntry</EntryPointSymbol>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalOptions>/DRIVER %(AdditionalOptions)</AdditionalOptions>
       <AdditionalLibraryDirectories>$(PlKmLibDirs);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>WdfDriverEntry.lib;WdfLdr.lib;wdmsec.lib;ntoskrnl.lib;hal.lib;BufferOverflowFastFailK.lib;UdeCxStub.lib</AdditionalDependencies>
+      <AdditionalDependencies>UdeCxStub.lib;wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -78,18 +88,14 @@
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);UDECX_VERSION_MAJOR=$(PlUdeMajor);UDECX_VERSION_MINOR=$(PlUdeMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
       <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
     </ClCompile>
     <Link>
-      <SubSystem>Native</SubSystem>
-      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
-      <EntryPointSymbol>FxDriverEntry</EntryPointSymbol>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalOptions>/DRIVER %(AdditionalOptions)</AdditionalOptions>
       <AdditionalLibraryDirectories>$(PlKmLibDirs);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>WdfDriverEntry.lib;WdfLdr.lib;wdmsec.lib;ntoskrnl.lib;hal.lib;BufferOverflowFastFailK.lib;UdeCxStub.lib</AdditionalDependencies>
+      <AdditionalDependencies>UdeCxStub.lib;wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

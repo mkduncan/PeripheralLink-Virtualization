@@ -40,8 +40,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\win-driver-reports" | Out-Null
+          $buildLogPath = "$env:RUNNER_TEMP\win-driver-reports\msbuild-build.log"
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false 2>&1 | Tee-Object -FilePath $buildLogPath
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild driver build failed with exit code $LASTEXITCODE" }
           $expOut = (dumpbin /EXPORTS PeripheralLink-Virtualization\windows\out\x64\Release\pl_vserial\pl_vserial.dll | Out-String)
           Write-Host $expOut
           if ($expOut -notmatch "FxDriverEntryUm") { throw "pl_vserial.dll does not export FxDriverEntryUm" }
@@ -170,7 +172,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vhid:
-    name: "Hosted Windows 2025: pl_vhid KMDF Load, Framework Verifier & Volatile Driver Verifier"
+    name: "Hosted Windows 2025: pl_vhid KMDF Load, Framework Verifier & Driver Verifier"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
