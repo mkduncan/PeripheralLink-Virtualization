@@ -52,7 +52,7 @@ ServiceBinary = %13%\pl_vnet.sys
 KmdfService = pl_vnet, PlVNet_WdfSection
 
 [PlVNet_WdfSection]
-KmdfLibraryVersion = 1.33
+KmdfLibraryVersion = 1.35
 
 [SourceDisksNames]
 1 = %DiskName%,,,""

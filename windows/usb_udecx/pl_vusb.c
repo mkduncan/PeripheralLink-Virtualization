@@ -1,9 +1,10 @@
 /*
  * PeripheralLink Virtual USB Host Controller Driver Core + KMDF/UdeCx Entry Points.
  *
- * The core state machine (`pl_vusb_*`) is currently compiled and unit-tested directly
- * in user-mode host tests; the KMDF + UdeCx WDK build path (`PL_BUILD_WDK_KMDF`)
- * has not yet been compiled with the WDK and remains blocked pending WDK build setup.
+ * The core state machine (`pl_vusb_*`) is unit-tested and fuzzed in user mode;
+ * the KMDF + UdeCx WDK path (`PL_BUILD_WDK_KMDF`) compiles at /W4 /WX and links
+ * unsigned (`pl_vusb.sys`) in CI against NuGet WDK (never loaded; broker URB
+ * forwarding and VM runtime verification pending).
  *
  * Test USB identity policy: pid.codes VID 0x1209, PIDs 0x0001..0x000F
  * (for private testing only; not unique; must not be redistributed on physical hardware).
