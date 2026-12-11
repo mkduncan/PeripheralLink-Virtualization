@@ -206,7 +206,7 @@ jobs:
               "### Verified Release Gate & WDK Status\n"
               f"- **CI Run (exact commit `{sha}`):** {ci_url}\n"
               f"- **Pinned Sibling (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`)\n"
-              "- **Windows WDF Compile & Link:** All 5 WDK C sources compile with `/W4 /WX` (0 errors) and link cleanly via NuGet WDK `10.0.28000.3231` into unsigned binaries (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` Native x64; `pl_vserial.dll` UMDF 2.35 x64). Unsigned only — never loaded (`InfVerif`, test-signing, Driver Verifier, `pl_vnet.c` host datapath, and VM execution remain open/blocked).\n"
+              "- **Windows WDF Build, Packaging & Analysis:** All 4 WDF drivers (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` KMDF `1.33`; `pl_vserial.dll` UMDF `2.33`) build via MSBuild `.vcxproj` (`/W4 /WX`, NuGet WDK `10.0.26100.6584`) with `0` `/analyze` warnings, `InfVerif /v /u` + `Inf2Cat` passing, and `0` CodeQL (`mustfix`/`recommended`) findings; release archives contain **unsigned** binaries only (see release notes / `docs/VERIFICATION.md` for live load status).\n"
               "- **Included Packages:** `linux-x64` (`pl_pty_bridge`, `pl_virt_cores`, driver sources/scripts) and `windows-x64` (`pl_virt_cores`, QMP lib, driver sources/scripts).\n"
               "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"

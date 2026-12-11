@@ -122,10 +122,10 @@ def main() -> int:
             f"Commit:  {args.commit}\n"
             f"CI Run:  {args.ci_run_url}\n\n"
             "Windows WDK & Certification Disclosure:\n"
-            "  - All 5 WDK sources compile cleanly with /W4 /WX and link against NuGet WDK\n"
-            "    10.0.28000.3231 into unsigned binaries (pl_vhid.sys, pl_vnet.sys, pl_vusb.sys,\n"
-            "    pl_vserial.dll); they are NEVER loaded or signed (no InfVerif, test-signing,\n"
-            "    EV/WHQL signing, or Driver Verifier VM execution claimed).\n"
+            "  - All 4 WDF driver projects build via MSBuild (/W4 /WX) against NuGet WDK\n"
+            "    10.0.26100.6584 (KMDF 1.33, UMDF 2.33, UdeCx 1.1, NetAdapterCx 2.5) with\n"
+            "    InfVerif /v /u, Inf2Cat, /analyze (0 warnings), and CodeQL (0 findings);\n"
+            "    release archives carry unsigned binaries only (zero EV/WHQL certification claimed).\n"
             "  - Virtual USB examples use pid.codes private test IDs (VID 0x1209, PID 0x0001..0x000F).\n"
         )
 
