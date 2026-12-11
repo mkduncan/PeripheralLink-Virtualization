@@ -48,6 +48,19 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 | `CodeQL CLI` & Driver Query Packs | `2.27.6` / `microsoft/windows-drivers@1.10.0` & `microsoft/cpp-queries@0.0.5` | `windows-2025` hosted toolcache / official GitHub CodeQL release & registry |
 | Linux `6.12.121` Debug Kernel, Cloud Image, `virtme-ng` & `qemu-system-x86` | `6.12.121` / Ubuntu `24.04` | Official `cdn.kernel.org`, `cloud-images.ubuntu.com`, `ubuntu-24.04` apt archive |
 
+### Operating-System Image Licence & Integrity Policy (Windows Server 2025 Evaluation)
+
+- **Official Use Terms Portal:** <https://www.microsoft.com/en-us/useterms>
+- **Direct Licence Document (`EULAID:July2024_DCST_EN-US`, Last updated July 2024):** <https://www.microsoft.com/content/dam/microsoft/usetm/documents/windows-server/2025-datacenter-and-standard/retail/UseTerms_Retail_WindowsServer2025_DatacenterAndStandard_English.pdf>
+- **Verbatim Evaluation Clause (Section 3.l.ii):**
+  > `ii. Evaluation. For evaluation (or test or demonstration) use, you may not sell the software, use it in a production environment, or use it after the evaluation period. Notwithstanding anything to the contrary in this agreement, evaluation software is provided "AS IS" and no warranty, implied or express (including the Limited Warranty), applies to these versions.`
+- **Download Source & Handling Rules:** Windows Server 2025 Evaluation ISO is downloaded exclusively from Microsoft's official link (<https://go.microsoft.com/fwlink/?linkid=2293312&clcid=0x409&culture=en-us&country=us>) inside the KVM job and deleted on exit (never cached, committed, or uploaded). Zero Microsoft binaries are uploaded as workflow artifacts, and zero external VirtIO ISO is downloaded because QEMU Q35 AHCI and Intel `e1000e` use Windows Server 2025 in-box drivers.
+- **Integrity Verification Before Boot:** `efi/boot/bootx64.efi` and `setup.exe` extracted from the downloaded ISO are verified with `osslsigncode verify` against Microsoft's official PKI Root CAs (<https://www.microsoft.com/pkiops/docs/repository.htm>) pinned by SHA-256:
+  - `MicRooCerAut_2010-06-23.crt`: `df545bf919a2439c36983b54cdfc903dfa4f37d3996d8d84b4c31eec6f3c163e`
+  - `MicRooCerAut2011_2011_03_22.crt`: `847df6a78497943f27fc72eb93f9a637320a02b561d0a91b09e87a7807ed7c61`
+  - `Microsoft RSA Root Certificate Authority 2017.crt`: `c741f70f4b2a8d88bf2e71c14122ef53ef10eba0cfa5e64cfa20f418853073e0`
+  - `Microsoft Time Stamp Root Certificate Authority 2014.crt`: `65af95f4be86847344634282f941b2e605063ef0c8542f014ca088d182109e4f`
+
 ### Verified Release Asset Digests (`v0.1.1`)
 
 | Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
