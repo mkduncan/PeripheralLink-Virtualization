@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VIRT_ROOT="${VIRT_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+BUILD_DIR="${BUILD_DIR:-$VIRT_ROOT/build/linux}"
+OUT_DIR="${OUT_DIR:-/tmp/pl-cloud-guest-out}"
+WORK_DIR="${WORK_DIR:-/tmp/pl-cloud-guest-work}"
+SSH_PORT="${SSH_PORT:-2222}"
+
+mkdir -p "$OUT_DIR" "$WORK_DIR"
+
+if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    echo "ERROR: /dev/kvm is missing or inaccessible" >&2
+    ls -l /dev/kvm 2>/dev/null || true
+    exit 1
+fi
+
+for tool in qemu-system-x86_64 qemu-img cloud-localds ssh scp ssh-keygen curl python3; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: Missing required tool: $tool" >&2; exit 1; }
+done
+
+for bin in pl_pty_bridge test_virt_serial_net test_virt_usb_hid test_virt_qemu_qmp; do
+    test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
+done
+
+IMG_NAME="noble-server-cloudimg-amd64.img"
+BASE_URL="https://cloud-images.ubuntu.com/noble/current"
+IMG_PATH="$WORK_DIR/$IMG_NAME"
+SHA_PATH="$WORK_DIR/SHA256SUMS"
+
+if [ ! -f "$IMG_PATH" ]; then
+    echo "=== Downloading Ubuntu 24.04 cloud image and SHA256SUMS ==="
+    curl -fsSL -o "$SHA_PATH" "$BASE_URL/SHA256SUMS"
+    curl -fSL -o "$IMG_PATH" "$BASE_URL/$IMG_NAME"
+    EXPECTED_SHA="$(awk -v img="$IMG_NAME" '$2 == "*"img || $2 == img { print $1; exit }' "$SHA_PATH")"
+    test -n "$EXPECTED_SHA" || { echo "ERROR: Could not find SHA-256 for $IMG_NAME in SHA256SUMS" >&2; exit 1; }
+    ACTUAL_SHA="$(sha256sum "$IMG_PATH" | awk '{print $1}')"
+    if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+        echo "ERROR: SHA-256 mismatch for $IMG_NAME: expected $EXPECTED_SHA got $ACTUAL_SHA" >&2
+        rm -f "$IMG_PATH"
+        exit 1
+    fi
+    echo "Verified $IMG_NAME SHA-256: $ACTUAL_SHA"
+fi
+
+rm -f "$WORK_DIR/guest-disk.qcow2" "$WORK_DIR/cidata.iso" "$WORK_DIR/id_ed25519" "$WORK_DIR/id_ed25519.pub"
+qemu-img create -f qcow2 -F qcow2 -b "$IMG_PATH" "$WORK_DIR/guest-disk.qcow2" 10G
+ssh-keygen -t ed25519 -N "" -f "$WORK_DIR/id_ed25519" >/dev/null
+PUB_KEY="$(cat "$WORK_DIR/id_ed25519.pub")"
+
+cat > "$WORK_DIR/user-data" <<EOF
+#cloud-config
+users:
+  - name: pltest
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${PUB_KEY}
+ssh_pwauth: false
+package_update: false
+EOF
+
+cat > "$WORK_DIR/meta-data" <<EOF
+instance-id: pl-linux-guest-01
+local-hostname: pl-linux-guest
+EOF
+
+cloud-localds "$WORK_DIR/cidata.iso" "$WORK_DIR/user-data" "$WORK_DIR/meta-data"
+
+QEMU_PID=""
+cleanup() {
+    if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+        kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+echo "=== Booting Ubuntu 24.04 cloud guest under KVM ==="
+qemu-system-x86_64 \
+    -enable-kvm \
+    -cpu host \
+    -smp 2 \
+    -m 2048 \
+    -nographic \
+    -serial "file:$OUT_DIR/cloud-guest-serial.log" \
+    -drive "file=$WORK_DIR/guest-disk.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$WORK_DIR/cidata.iso,if=virtio,media=cdrom,readonly=on" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+    -device virtio-net-pci,netdev=net0 \
+    >/dev/null 2>&1 &
+QEMU_PID=$!
+
+SSH_OPTS=(
+    -o BatchMode=yes
+    -o ConnectTimeout=5
+    -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null
+    -o LogLevel=ERROR
+    -i "$WORK_DIR/id_ed25519"
+    -p "$SSH_PORT"
+)
+
+echo "Waiting for guest SSH on 127.0.0.1:${SSH_PORT}..."
+READY=0
+for i in $(seq 1 80); do
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        echo "ERROR: QEMU exited prematurely during boot" >&2
+        tail -n 60 "$OUT_DIR/cloud-guest-serial.log" >&2 || true
+        exit 1
+    fi
+    if ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 true >/dev/null 2>&1; then
+        READY=1
+        echo "Guest SSH ready after ~$((i * 3))s"
+        break
+    fi
+    sleep 3
+done
+
+if [ "$READY" -ne 1 ]; then
+    echo "ERROR: Timed out waiting for guest SSH" >&2
+    tail -n 80 "$OUT_DIR/cloud-guest-serial.log" >&2 || true
+    exit 1
+fi
+
+ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "uname -a"
+
+echo "=== Ensuring generic kernel modules (dummy_hcd, etc.) in guest ==="
+ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
+set -euo pipefail
+if ! sudo modinfo dummy_hcd >/dev/null 2>&1; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+fi
+sudo modinfo dummy_hcd >/dev/null
+EOF
+
+echo "=== Copying test binaries and scripts into guest ==="
+STAGE="$WORK_DIR/bundle"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/bin"
+cp "$BUILD_DIR/pl_pty_bridge" "$BUILD_DIR/test_virt_serial_net" "$BUILD_DIR/test_virt_usb_hid" "$BUILD_DIR/test_virt_qemu_qmp" "$STAGE/bin/"
+cp -R "$VIRT_ROOT/linux" "$STAGE/linux"
+cp -R "$VIRT_ROOT/scripts" "$STAGE/scripts"
+
+ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "rm -rf /tmp/pl-guest-bundle /tmp/pl-guest-results && mkdir -p /tmp/pl-guest-bundle /tmp/pl-guest-results"
+tar -C "$STAGE" -czf - . | ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "tar -C /tmp/pl-guest-bundle -xzf -"
+
+echo "=== Running in-guest verification script over SSH ==="
+ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
+set -euo pipefail
+mkdir -p /tmp/pl-guest-results
+
+/tmp/pl-guest-bundle/bin/test_virt_serial_net
+/tmp/pl-guest-bundle/bin/test_virt_usb_hid
+/tmp/pl-guest-bundle/bin/test_virt_qemu_qmp
+
+/tmp/pl-guest-bundle/bin/pl_pty_bridge 5000 > /tmp/pl_pty.out &
+BPID=$!
+SLAVE=""
+for _ in $(seq 1 50); do
+    SLAVE="$(grep '^PTY_SLAVE=' /tmp/pl_pty.out 2>/dev/null | head -n1 | cut -d= -f2 || true)"
+    if [ -n "$SLAVE" ] && [ -c "$SLAVE" ]; then break; fi
+    sleep 0.1
+done
+test -c "$SLAVE"
+python3 - "$SLAVE" <<'PY'
+import os, sys, termios, select
+dev = sys.argv[1]
+fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+try:
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    os.write(fd, b"@ID?\r\n")
+    r, _, _ = select.select([fd], [], [], 1.5)
+    assert r, "Timeout reading from PTY in guest"
+    reply = os.read(fd, 256).decode("utf-8", errors="replace")
+    assert "PL-REF-LP1" in reply, f"Bad PTY reply: {reply!r}"
+    print("GUEST_PTY_OK:", reply.strip())
+finally:
+    os.close(fd)
+PY
+kill "$BPID" 2>/dev/null || true
+wait "$BPID" 2>/dev/null || true
+
+sudo sh /tmp/pl-guest-bundle/linux/network/pl_net_virt.sh demo
+
+MODULES=(dummy_hcd libcomposite uhid hci_vhci mac80211_hwsim)
+for mod in "${MODULES[@]}"; do
+    sudo modprobe "$mod"
+    lsmod | grep -q "^${mod}[[:space:]]" || { echo "Module $mod failed to load" >&2; exit 1; }
+done
+test -d /sys/class/udc
+test -c /dev/uhid
+test -c /dev/vhci
+test -d /sys/class/ieee80211
+for idx in $(seq $((${#MODULES[@]} - 1)) -1 0); do
+    sudo modprobe -r "${MODULES[$idx]}"
+done
+
+sudo dmesg > /tmp/pl-guest-results/cloud-guest-dmesg.txt
+if grep -E -q '(BUG:|Oops:|Call Trace:|WARNING:)' /tmp/pl-guest-results/cloud-guest-dmesg.txt; then
+    echo "ERROR: Kernel bug/warning in guest dmesg" >&2
+    grep -E -n '(BUG:|Oops:|Call Trace:|WARNING:)' /tmp/pl-guest-results/cloud-guest-dmesg.txt >&2
+    exit 1
+fi
+
+KREL="$(uname -r)"
+python3 - /tmp/pl-guest-results/cloud-guest-summary.json "$KREL" <<'PY'
+import json, sys
+out_path, krel = sys.argv[1], sys.argv[2]
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump({
+        "status": "pass",
+        "kernel": krel,
+        "checks": [
+            "test_virt_serial_net",
+            "test_virt_usb_hid",
+            "test_virt_qemu_qmp",
+            "pl_pty_bridge",
+            "pl_net_virt.sh demo",
+            "modprobe/rmmod dummy_hcd libcomposite uhid hci_vhci mac80211_hwsim"
+        ],
+        "dmesg_clean": True
+    }, f, indent=2)
+    f.write("\n")
+PY
+EOF
+
+echo "=== Copying guest results back out ==="
+scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -i "$WORK_DIR/id_ed25519" -P "$SSH_PORT" \
+    "pltest@127.0.0.1:/tmp/pl-guest-results/*" "$OUT_DIR/"
+
+echo "=== Powering off guest cleanly ==="
+ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "sudo poweroff" >/dev/null 2>&1 || true
+for _ in $(seq 1 30); do
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        QEMU_PID=""
+        break
+    fi
+    sleep 2
+done
+
+test -f "$OUT_DIR/cloud-guest-summary.json"
+grep -q '"status": "pass"' "$OUT_DIR/cloud-guest-summary.json"
+cat "$OUT_DIR/cloud-guest-summary.json"
