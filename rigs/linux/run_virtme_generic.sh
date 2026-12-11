@@ -32,8 +32,8 @@ if find "/lib/modules/${KVER}" -name 'dummy_hcd.ko*' | grep -q .; then
 fi
 echo "Ubuntu generic kernel ($KVER) dummy_hcd present: $DUMMY_PRESENT"
 
-sudo cp "/boot/vmlinuz-${KVER}" "$IO_DIR/vmlinuz-generic"
-sudo chmod 644 "$IO_DIR/vmlinuz-generic"
+sudo chmod a+r "/boot/vmlinuz-${KVER}"
+trap 'cp -f "$IO_DIR/out/"* "$OUT_DIR/" 2>/dev/null || true' EXIT
 
 cat > "$IO_DIR/guest_check.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -80,9 +80,10 @@ for idx in $(seq $((${#LOADED[@]} - 1)) -1 0); do
 done
 
 dmesg > "$GUEST_OUT/virtme-generic-dmesg.txt"
-if grep -E -q '(BUG:|Oops:|Call Trace:|WARNING:)' "$GUEST_OUT/virtme-generic-dmesg.txt"; then
+FAULT_RE='(^|[] ])(BUG:|Oops:|KASAN:|UBSAN:|Call Trace:|WARNING: CPU:|general protection fault|possible circular locking dependency|---\[ end trace)'
+if grep -E -q "$FAULT_RE" "$GUEST_OUT/virtme-generic-dmesg.txt"; then
     echo "ERROR: Kernel warning/bug detected in dmesg:" >&2
-    grep -E -n '(BUG:|Oops:|Call Trace:|WARNING:)' "$GUEST_OUT/virtme-generic-dmesg.txt" >&2
+    grep -E -n "$FAULT_RE" "$GUEST_OUT/virtme-generic-dmesg.txt" >&2
     exit 1
 fi
 
@@ -106,9 +107,9 @@ echo "VIRTME_GENERIC_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_check.sh"
 
-if ! vng --run "$IO_DIR/vmlinuz-generic" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"; then
+if ! timeout 180s vng --verbose --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"; then
     echo "vng default virtiofs failed; retrying with --force-9p" >&2
-    vng --force-9p --run "$IO_DIR/vmlinuz-generic" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
+    timeout 180s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
 fi
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"

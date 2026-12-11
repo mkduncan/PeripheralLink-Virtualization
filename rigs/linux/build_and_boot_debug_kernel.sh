@@ -11,6 +11,7 @@ IO_DIR="${IO_DIR:-${RUNNER_TEMP:-$PWD/.pl-debug-vng-io}/pl-debug-vng}"
 FRAG_PATH="$VIRT_ROOT/rigs/linux/kasan-lockdep.config"
 
 mkdir -p "$CACHE_DIR" "$OUT_DIR" "$WORK_DIR" "$IO_DIR/out"
+trap 'cp -f "$IO_DIR/out/"* "$OUT_DIR/" 2>/dev/null || true' EXIT
 
 if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     echo "ERROR: /dev/kvm is missing or inaccessible" >&2
@@ -151,9 +152,10 @@ dmesg > "$GUEST_OUT/debug-kernel-dmesg.txt"
 grep -E -q '(KASAN|KernelAddressSanitizer)' "$GUEST_OUT/debug-kernel-dmesg.txt" || { echo "ERROR: KASAN init not found in dmesg" >&2; exit 1; }
 grep -E -q '(Lock dependency validator|lockdep)' "$GUEST_OUT/debug-kernel-dmesg.txt" || { echo "ERROR: lockdep init not found in dmesg" >&2; exit 1; }
 
-if grep -E -q '(BUG:|Oops:|KASAN:|UBSAN:|possible circular locking dependency|WARNING:)' "$GUEST_OUT/debug-kernel-dmesg.txt"; then
+FAULT_RE='(^|[] ])(BUG:|Oops:|KASAN:|UBSAN:|Call Trace:|WARNING: CPU:|general protection fault|possible circular locking dependency|---\[ end trace)'
+if grep -E -q "$FAULT_RE" "$GUEST_OUT/debug-kernel-dmesg.txt"; then
     echo "ERROR: Sanitizer/lockdep/kernel warning detected in dmesg:" >&2
-    grep -E -n '(BUG:|Oops:|KASAN:|UBSAN:|possible circular locking dependency|WARNING:)' "$GUEST_OUT/debug-kernel-dmesg.txt" >&2
+    grep -E -n "$FAULT_RE" "$GUEST_OUT/debug-kernel-dmesg.txt" >&2
     exit 1
 fi
 
@@ -177,9 +179,9 @@ echo "DEBUG_KERNEL_BOOT_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_debug_check.sh"
 
-if ! vng --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"; then
+if ! timeout 180s vng --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"; then
     echo "vng default virtiofs failed; retrying with --force-9p" >&2
-    vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"
+    timeout 180s vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"
 fi
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"

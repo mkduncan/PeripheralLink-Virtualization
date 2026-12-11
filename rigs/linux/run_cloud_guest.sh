@@ -222,9 +222,10 @@ for idx in $(seq $((${#LOADED[@]} - 1)) -1 0); do
 done
 
 sudo dmesg > /tmp/pl-guest-results/cloud-guest-dmesg.txt
-if grep -E -q '(BUG:|Oops:|Call Trace:|WARNING:)' /tmp/pl-guest-results/cloud-guest-dmesg.txt; then
+FAULT_RE='(^|[] ])(BUG:|Oops:|KASAN:|UBSAN:|Call Trace:|WARNING: CPU:|general protection fault|possible circular locking dependency|---\[ end trace)'
+if grep -E -q "$FAULT_RE" /tmp/pl-guest-results/cloud-guest-dmesg.txt; then
     echo "ERROR: Kernel bug/warning in guest dmesg" >&2
-    grep -E -n '(BUG:|Oops:|Call Trace:|WARNING:)' /tmp/pl-guest-results/cloud-guest-dmesg.txt >&2
+    grep -E -n "$FAULT_RE" /tmp/pl-guest-results/cloud-guest-dmesg.txt >&2
     exit 1
 fi
 
