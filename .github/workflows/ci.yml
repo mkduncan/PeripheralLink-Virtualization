@@ -167,7 +167,7 @@ jobs:
 
           $vserOut = Join-Path $binDir "pl_vserial.dll"
           Write-Host "--- Linking pl_vserial.dll (UMDF $umdfVer) ---"
-          link /NOLOGO /DLL /SUBSYSTEM:WINDOWS /OUT:"$vserOut" @umLibFlags "$objDir\pl_vserial.obj" "$objDir\pl_contract_wire_um.obj" WdfDriverStubUm.lib ntdll.lib kernel32.lib advapi32.lib ole32.lib
+          link /NOLOGO /DLL /SUBSYSTEM:WINDOWS /INCLUDE:FxDriverEntryUm /EXPORT:FxDriverEntryUm,PRIVATE /OUT:"$vserOut" @umLibFlags "$objDir\pl_vserial.obj" "$objDir\pl_contract_wire_um.obj" WdfDriverStubUm.lib ntdll.lib kernel32.lib advapi32.lib ole32.lib
           $ecSer = $LASTEXITCODE
           $existsSer = Test-Path $vserOut
           Write-Host "LINK_EXIT(pl_vserial.dll)=$ecSer exists=$existsSer"
@@ -175,6 +175,12 @@ jobs:
             $linkFailures++
           } else {
             (dumpbin /HEADERS "$vserOut" | Select-String -Pattern "machine|subsystem") | ForEach-Object { Write-Host "  $_" }
+            $expOut = (dumpbin /EXPORTS "$vserOut" | Out-String)
+            Write-Host $expOut
+            if ($expOut -notmatch "FxDriverEntryUm") {
+              Write-Host "::error::pl_vserial.dll does not export FxDriverEntryUm"
+              $linkFailures++
+            }
           }
 
           if ($linkFailures -ne 0) {

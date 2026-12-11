@@ -42,6 +42,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
+          $expOut = (dumpbin /EXPORTS PeripheralLink-Virtualization\windows\out\x64\Release\pl_vserial\pl_vserial.dll | Out-String)
+          Write-Host $expOut
+          if ($expOut -notmatch "FxDriverEntryUm") { throw "pl_vserial.dll does not export FxDriverEntryUm" }
       - name: Run MSVC /analyze Build on All 4 Drivers (Zero Findings)
         shell: pwsh
         run: |
@@ -99,6 +102,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           msbuild PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild /nr:false
+          $expOut = (dumpbin /EXPORTS PeripheralLink-Virtualization\windows\out\x64\Release\pl_vserial\pl_vserial.dll | Out-String)
+          Write-Host $expOut
+          if ($expOut -notmatch "FxDriverEntryUm") { throw "pl_vserial.dll does not export FxDriverEntryUm" }
       - name: Stage & Throwaway Test-Sign pl_vserial Package
         shell: pwsh
         run: |

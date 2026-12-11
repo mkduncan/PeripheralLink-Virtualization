@@ -109,7 +109,7 @@ SystemStartOptions: $startOpts
 Test-signing enabled on runner: $testSigningOn
 pnputil /add-driver exit: $pnputilExit
 Installed to driver store: $installedToStore ($installedStoreInf)
-Device started without test-signing: $deviceStarted
+Device started: $deviceStarted
 
 --- pnputil output ---
 $($pnputilOut.Trim())
@@ -121,5 +121,30 @@ $probeJsonText
 $($cleanupOut.Trim())
 "@
 Set-Content -Path $txtPath -Value $txtBody -Encoding UTF8
+
+$eventsPath = Join-Path $ReportDir "umdf-events.txt"
+$evLines = New-Object System.Collections.Generic.List[string]
+$evLines.Add("=== Service WudfSvc (read-only status) ===")
+$wudfSvc = Get-Service -Name WudfSvc -ErrorAction SilentlyContinue
+if ($wudfSvc) {
+    $evLines.Add("Name=$($wudfSvc.Name) Status=$($wudfSvc.Status) StartType=$($wudfSvc.StartType)")
+} else {
+    $evLines.Add("WudfSvc service not found")
+}
+foreach ($logName in @("Microsoft-Windows-DriverFrameworks-UserMode/Operational", "System")) {
+    $evLines.Add("")
+    $evLines.Add("=== Recent Events: $logName ===")
+    try {
+        $evts = Get-WinEvent -LogName $logName -MaxEvents 30 -ErrorAction Stop
+        foreach ($ev in $evts) {
+            $msgOneLine = ($ev.Message -replace '\r?\n', ' ')
+            $evLines.Add(("{0:o} [{1}] Id={2} {3}: {4}" -f $ev.TimeCreated, $ev.LevelDisplayName, $ev.Id, $ev.ProviderName, $msgOneLine))
+        }
+    } catch {
+        $evLines.Add("Unavailable or empty: $($_.Exception.Message)")
+    }
+}
+Set-Content -Path $eventsPath -Value ($evLines -join "`r`n") -Encoding UTF8
+
 Write-Host "=== UMDF Probe Factual Report ==="
 Write-Host $txtBody

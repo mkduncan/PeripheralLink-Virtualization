@@ -102,32 +102,61 @@ Write-Host "=== Analyzing with microsoft/windows-drivers:windows-driver-suites/r
 & $codeql database analyze $DbDir "microsoft/windows-drivers@1.10.0:windows-driver-suites/recommended.qls" --download --format=sarifv2.1.0 --output=$recSarif --ram=6144 --threads=4
 if ($LASTEXITCODE -ne 0) { throw "codeql database analyze (recommended.qls) failed" }
 
+function Get-Prop($obj, [string]$name) {
+    if ($null -eq $obj) { return $null }
+    $prop = $obj.PSObject.Properties[$name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 function Get-SarifSummary([string]$sarifPath) {
     $data = Get-Content -Raw -Encoding UTF8 $sarifPath | ConvertFrom-Json
     $list = @()
     $ruleCount = 0
-    foreach ($run in @($data.runs)) {
-        if ($run.tool -and $run.tool.driver -and $run.tool.driver.rules) {
-            $ruleCount += @($run.tool.driver.rules).Count
+    foreach ($run in @(Get-Prop $data "runs")) {
+        if ($null -eq $run) { continue }
+        $tool = Get-Prop $run "tool"
+        $driver = Get-Prop $tool "driver"
+        $drvRules = Get-Prop $driver "rules"
+        if ($null -ne $drvRules) {
+            $ruleCount += @($drvRules).Count
         }
-        foreach ($ext in @($run.tool.extensions)) {
-            if ($ext.rules) {
-                $ruleCount += @($ext.rules).Count
+        $exts = Get-Prop $tool "extensions"
+        if ($null -ne $exts) {
+            foreach ($ext in @($exts)) {
+                $extRules = Get-Prop $ext "rules"
+                if ($null -ne $extRules) {
+                    $ruleCount += @($extRules).Count
+                }
             }
         }
-        foreach ($r in @($run.results)) {
-            $locs = @()
-            foreach ($loc in @($r.locations)) {
-                $phys = $loc.physicalLocation
-                $uri = if ($phys -and $phys.artifactLocation) { $phys.artifactLocation.uri } else { "" }
-                $line = if ($phys -and $phys.region) { $phys.region.startLine } else { 0 }
-                $locs += "${uri}:${line}"
-            }
-            $list += [PSCustomObject]@{
-                ruleId    = $r.ruleId
-                level     = $r.level
-                locations = $locs
-                message   = if ($r.message) { $r.message.text } else { "" }
+        $results = Get-Prop $run "results"
+        if ($null -ne $results) {
+            foreach ($r in @($results)) {
+                if ($null -eq $r) { continue }
+                $locs = @()
+                $rawLocs = Get-Prop $r "locations"
+                if ($null -ne $rawLocs) {
+                    foreach ($loc in @($rawLocs)) {
+                        $phys = Get-Prop $loc "physicalLocation"
+                        $art = Get-Prop $phys "artifactLocation"
+                        $reg = Get-Prop $phys "region"
+                        $uri = Get-Prop $art "uri"
+                        $line = Get-Prop $reg "startLine"
+                        if ($null -eq $uri) { $uri = "" }
+                        if ($null -eq $line) { $line = 0 }
+                        $locs += "${uri}:${line}"
+                    }
+                }
+                $msgObj = Get-Prop $r "message"
+                $msgText = Get-Prop $msgObj "text"
+                if ($null -eq $msgText) { $msgText = "" }
+                $list += [PSCustomObject]@{
+                    ruleId    = Get-Prop $r "ruleId"
+                    level     = Get-Prop $r "level"
+                    locations = $locs
+                    message   = $msgText
+                }
             }
         }
     }
