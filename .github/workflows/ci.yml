@@ -241,10 +241,14 @@ jobs:
         run: |
           sudo sh PeripheralLink-Virtualization/linux/network/pl_net_virt.sh demo
           sudo sh PeripheralLink-Virtualization/linux/network/pl_net_virt.sh netem 10 0
-      - name: Validate All Linux Shell Scripts (sh -n & Pure LF)
+      - name: Validate All Linux Shell Scripts (sh -n / bash -n & Pure LF)
         run: |
           for s in PeripheralLink-Virtualization/linux/*/*.sh PeripheralLink-Virtualization/qemu/scripts/*.sh PeripheralLink-Virtualization/scripts/*.sh PeripheralLink-Virtualization/lab-provisioning/*.sh; do
             sh -n "$s"
+            ! grep -q $'\r' "$s"
+          done
+          for s in PeripheralLink-Virtualization/rigs/linux/*.sh; do
+            bash -n "$s"
             ! grep -q $'\r' "$s"
           done
 

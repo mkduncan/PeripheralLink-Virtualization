@@ -1,0 +1,151 @@
+name: "Linux Guest Rig (KVM - virtme-ng, Ubuntu Cloud Image, KASAN+UBSAN+lockdep)"
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  runner-probe-and-virtme:
+    name: Runner Probe & virtme-ng Generic Kernel (KVM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe Bare Runner Kernel Modules (Factual Record)
+        run: |
+          mkdir -p /tmp/pl-virtme-out
+          {
+            echo "=== Runner Kernel ==="
+            uname -a
+            echo "=== Virtual Driver Module Probe ==="
+            for m in dummy_hcd libcomposite uhid hci_vhci mac80211_hwsim; do
+              if modinfo "$m" >/dev/null 2>&1; then
+                echo "$m: PRESENT ($(modinfo -n "$m"))"
+              else
+                echo "$m: ABSENT"
+              fi
+            done
+          } | tee /tmp/pl-virtme-out/runner-probe.txt
+      - name: Enable KVM Device Node Access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install QEMU, virtme-ng & Ubuntu Generic Kernel
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 virtiofsd busybox-static kmod linux-image-generic python3-pip
+          KVER=$(ls -1 /lib/modules | grep -- '-generic$' | sort -V | tail -n1)
+          sudo apt-get install -y "linux-modules-extra-${KVER}"
+          if ! sudo apt-get install -y virtme-ng; then
+            sudo pip3 install --break-system-packages virtme-ng
+          fi
+      - name: Boot Generic Kernel with virtme-ng & Verify Virtual Driver Modules
+        run: bash rigs/linux/run_virtme_generic.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-rig-virtme-generic
+          path: /tmp/pl-virtme-out
+          retention-days: 14
+
+  ubuntu-cloud-guest-kvm:
+    name: Ubuntu 24.04 Cloud Guest over QEMU/KVM + SSH
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - name: Enable KVM Device Node Access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Build, QEMU & Cloud-Image Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build qemu-system-x86 qemu-utils cloud-image-utils openssh-client curl
+      - name: Build Virtualization Test & Bridge Binaries
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
+      - name: Boot Ubuntu Cloud Guest, Copy Build In, Run Tests & Collect Results
+        run: |
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
+          bash PeripheralLink-Virtualization/rigs/linux/run_cloud_guest.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-rig-ubuntu-cloud-guest
+          path: /tmp/pl-cloud-guest-out
+          retention-days: 14
+
+  kasan-ubsan-lockdep-kernel:
+    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep + KUnit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM Device Node Access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Kernel Build & virtme-ng Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl qemu-system-x86 virtiofsd busybox-static python3-pip
+          if ! sudo apt-get install -y virtme-ng; then
+            sudo pip3 install --break-system-packages virtme-ng
+          fi
+      - name: Resolve Latest Linux 6.12 LTS Version
+        id: kver
+        run: |
+          KVER=$(python3 - <<'PY'
+          import json, sys, urllib.request
+          with urllib.request.urlopen("https://www.kernel.org/releases.json", timeout=20) as resp:
+              data = json.load(resp)
+          for rel in data.get("releases", []):
+              v = rel.get("version", "")
+              if v.startswith("6.12."):
+                  print(v)
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+          )
+          echo "version=$KVER" >> "$GITHUB_OUTPUT"
+          echo "Resolved 6.12 LTS version: $KVER"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/pl-debug-kernel-cache
+          key: linux-debug-kernel-6.12-${{ steps.kver.outputs.version }}-${{ hashFiles('rigs/linux/kasan-lockdep.config') }}
+      - name: Build (or Restore Cached) & Boot KASAN+UBSAN+lockdep Kernel Under KVM
+        run: |
+          VIRT_ROOT="$PWD" \
+          KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
+          bash rigs/linux/build_and_boot_debug_kernel.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-rig-kasan-ubsan-lockdep
+          path: /tmp/pl-debug-kernel-out
+          retention-days: 14
