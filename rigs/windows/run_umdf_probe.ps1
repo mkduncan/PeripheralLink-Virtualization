@@ -124,6 +124,19 @@ Set-Content -Path $txtPath -Value $txtBody -Encoding UTF8
 
 $eventsPath = Join-Path $ReportDir "umdf-events.txt"
 $evLines = New-Object System.Collections.Generic.List[string]
+$evLines.Add("=== In-box WDF Binary Versions (read-only) ===")
+foreach ($wdfBin in @(
+    (Join-Path $env:SystemRoot "System32\drivers\UMDF\WUDFx02000.dll"),
+    (Join-Path $env:SystemRoot "System32\drivers\Wdf01000.sys")
+)) {
+    if (Test-Path $wdfBin) {
+        $vi = (Get-Item $wdfBin).VersionInfo
+        $evLines.Add("$wdfBin : FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion)")
+    } else {
+        $evLines.Add("$wdfBin : not found")
+    }
+}
+$evLines.Add("")
 $evLines.Add("=== Service WudfSvc (read-only status) ===")
 $wudfSvc = Get-Service -Name WudfSvc -ErrorAction SilentlyContinue
 if ($wudfSvc) {

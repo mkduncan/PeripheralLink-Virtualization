@@ -4,12 +4,12 @@
     <PlRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</PlRepoRoot>
     <PlContractDir Condition="'$(PlContractDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\PeripheralLink-Contract'))</PlContractDir>
     <PlEnableAnalyze Condition="'$(PlEnableAnalyze)' == ''">false</PlEnableAnalyze>
-    <PlKmdfVer Condition="'$(PlKmdfVer)' == ''">1.35</PlKmdfVer>
+    <PlKmdfVer Condition="'$(PlKmdfVer)' == ''">1.33</PlKmdfVer>
     <PlKmdfMajor Condition="'$(PlKmdfMajor)' == ''">1</PlKmdfMajor>
-    <PlKmdfMinor Condition="'$(PlKmdfMinor)' == ''">35</PlKmdfMinor>
-    <PlUmdfVer Condition="'$(PlUmdfVer)' == ''">2.35</PlUmdfVer>
+    <PlKmdfMinor Condition="'$(PlKmdfMinor)' == ''">33</PlKmdfMinor>
+    <PlUmdfVer Condition="'$(PlUmdfVer)' == ''">2.33</PlUmdfVer>
     <PlUmdfMajor Condition="'$(PlUmdfMajor)' == ''">2</PlUmdfMajor>
-    <PlUmdfMinor Condition="'$(PlUmdfMinor)' == ''">35</PlUmdfMinor>
+    <PlUmdfMinor Condition="'$(PlUmdfMinor)' == ''">33</PlUmdfMinor>
     <PlUdeVer Condition="'$(PlUdeVer)' == ''">1.1</PlUdeVer>
     <PlUdeMajor Condition="'$(PlUdeMajor)' == ''">1</PlUdeMajor>
     <PlUdeMinor Condition="'$(PlUdeMinor)' == ''">1</PlUdeMinor>

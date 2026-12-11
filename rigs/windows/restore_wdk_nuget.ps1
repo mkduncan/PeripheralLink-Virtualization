@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$PackagesDir,
     [string]$WdkVersion = "10.0.26100.6584",
-    [string]$SdkBuildToolsVersion = "10.0.26100.9457"
+    [string]$SdkBuildToolsVersion = "10.0.26100.9457",
+    [string]$TargetKmdfVersion = "1.33",
+    [string]$TargetUmdfVersion = "2.33"
 )
 
 Set-StrictMode -Version Latest
@@ -33,10 +35,22 @@ if (-not $wdkPkg -or -not $sdkPkg -or -not $sdkArchPkg) {
 
 $verDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include") -Directory -Filter "10.0.*" |
     Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
-$kmdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf") -Directory |
-    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-$umdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\umdf") -Directory |
-    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+
+$kmdfRoot = Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf"
+$umdfRoot = Join-Path $wdkPkg.FullName "c\Include\wdf\umdf"
+$availKmdf = @(Get-ChildItem -Path $kmdfRoot -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
+$availUmdf = @(Get-ChildItem -Path $umdfRoot -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
+Write-Host ("Available WDF versions in $($wdkPkg.Name): KMDF=[$($availKmdf -join ', ')] UMDF=[$($availUmdf -join ', ')]")
+
+$kmdfDir = Join-Path $kmdfRoot $TargetKmdfVersion
+if (-not (Test-Path $kmdfDir)) {
+    throw "Requested KMDF version '$TargetKmdfVersion' not found in $($wdkPkg.Name); available KMDF versions: $($availKmdf -join ', ')"
+}
+$umdfDir = Join-Path $umdfRoot $TargetUmdfVersion
+if (-not (Test-Path $umdfDir)) {
+    throw "Requested UMDF version '$TargetUmdfVersion' not found in $($wdkPkg.Name); available UMDF versions: $($availUmdf -join ', ')"
+}
+
 $udeDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\ude") -Directory |
     Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
 $netcxDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\netcx\kmdf\adapter") -Directory |
@@ -80,10 +94,10 @@ $umInc = @(
 
 function Find-ArchFile([string]$root, [string]$fileName) {
     $hit = Get-ChildItem -Path $root -Recurse -Filter $fileName -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+        Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'enclave' } | Sort-Object FullName -Descending | Select-Object -First 1
     if ($hit) { return $hit.FullName }
     $any = Get-ChildItem -Path $root -Recurse -Filter $fileName -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending | Select-Object -First 1
+        Where-Object { $_.FullName -notmatch 'enclave' } | Sort-Object FullName -Descending | Select-Object -First 1
     if ($any) { return $any.FullName }
     return $null
 }

@@ -47,7 +47,7 @@ ServiceBinary = %13%\pl_vhid.sys
 KmdfService = pl_vhid, PlVHid_WdfSection
 
 [PlVHid_WdfSection]
-KmdfLibraryVersion = 1.35
+KmdfLibraryVersion = 1.33
 
 [SourceDisksNames]
 1 = %DiskName%,,,""

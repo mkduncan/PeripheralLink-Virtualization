@@ -52,8 +52,15 @@ jobs:
           $sdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*x64*" -and $_.Name -notlike "*x86*" -and $_.Name -notlike "*arm*" } | Sort-Object Name -Descending | Select-Object -First 1
           $sdkArchPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
           $verDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include") -Directory -Filter "10.0.*" | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
-          $kmdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-          $umdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\umdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $kmdfRoot = Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf"
+          $umdfRoot = Join-Path $wdkPkg.FullName "c\Include\wdf\umdf"
+          $availKmdf = @(Get-ChildItem -Path $kmdfRoot -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
+          $availUmdf = @(Get-ChildItem -Path $umdfRoot -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
+          Write-Host "Available WDF in $($wdkPkg.Name): KMDF=[$($availKmdf -join ', ')] UMDF=[$($availUmdf -join ', ')]"
+          $kmdfDir = Join-Path $kmdfRoot "1.33"
+          if (-not (Test-Path $kmdfDir)) { throw "KMDF 1.33 not found; available: $($availKmdf -join ', ')" }
+          $umdfDir = Join-Path $umdfRoot "2.33"
+          if (-not (Test-Path $umdfDir)) { throw "UMDF 2.33 not found; available: $($availUmdf -join ', ')" }
           $udeDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\ude") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $netcxDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\netcx\kmdf\adapter") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $kmdfVer = Split-Path -Leaf $kmdfDir
@@ -125,7 +132,7 @@ jobs:
 
           Write-Host "=== Attempting NuGet WDK Driver Link (.sys / .dll, unsigned) ==="
           function Find-Lib($name) {
-            $hit = Get-ChildItem -Path $wdkRoot -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+            $hit = Get-ChildItem -Path $wdkRoot -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'enclave' } | Sort-Object FullName -Descending | Select-Object -First 1
             if ($hit) { return $hit.FullName }
             return $null
           }
