@@ -44,15 +44,36 @@ $codeql = Resolve-CodeQlExe
 Write-Host "Using CodeQL CLI: $codeql"
 & $codeql version
 
-Write-Host "=== Downloading microsoft/windows-drivers CodeQL pack ==="
+Write-Host "=== Downloading microsoft/windows-drivers and microsoft/cpp-queries CodeQL packs ==="
 & $codeql pack download microsoft/windows-drivers
 if ($LASTEXITCODE -ne 0) { throw "codeql pack download microsoft/windows-drivers failed" }
+& $codeql pack download microsoft/cpp-queries
+if ($LASTEXITCODE -ne 0) { throw "codeql pack download microsoft/cpp-queries failed" }
 
 if (Test-Path $DbDir) { Remove-Item -Recurse -Force $DbDir }
-$buildCmd = "msbuild `"$slnPath`" /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:1"
+$buildCmd = "msbuild `"$slnPath`" /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:1 /nr:false"
 Write-Host "=== Creating CodeQL database via: $buildCmd ==="
 & $codeql database create $DbDir --language=cpp --source-root=$virtRoot --command=$buildCmd
 if ($LASTEXITCODE -ne 0) { throw "codeql database create failed" }
+
+$srcZip = Join-Path $DbDir "src.zip"
+if (-not (Test-Path $srcZip)) { throw "CodeQL database missing src.zip at $srcZip" }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($srcZip)
+try {
+    $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
+}
+finally {
+    $zip.Dispose()
+}
+$expectedSources = @("pl_vserial.c", "pl_vhid.c", "pl_vnet.c", "pl_vusb.c")
+foreach ($srcName in $expectedSources) {
+    $matched = $entryNames | Where-Object { $_ -like "*$srcName" } | Select-Object -First 1
+    if (-not $matched) {
+        throw "CodeQL database src.zip did not extract $srcName (MSBuild tracer missed C compilation)"
+    }
+    Write-Host "Verified CodeQL extracted source: $matched"
+}
 
 $mustfixSarif = Join-Path $ReportDir "codeql-mustfix.sarif"
 $recSarif = Join-Path $ReportDir "codeql-recommended.sarif"
@@ -65,10 +86,19 @@ Write-Host "=== Analyzing with microsoft/windows-drivers:windows-driver-suites/r
 & $codeql database analyze $DbDir "microsoft/windows-drivers:windows-driver-suites/recommended.qls" --format=sarifv2.1.0 --output=$recSarif --ram=6144 --threads=4
 if ($LASTEXITCODE -ne 0) { throw "codeql database analyze (recommended.qls) failed" }
 
-function Get-SarifFindings([string]$sarifPath) {
+function Get-SarifSummary([string]$sarifPath) {
     $data = Get-Content -Raw -Encoding UTF8 $sarifPath | ConvertFrom-Json
     $list = @()
+    $ruleCount = 0
     foreach ($run in @($data.runs)) {
+        if ($run.tool -and $run.tool.driver -and $run.tool.driver.rules) {
+            $ruleCount += @($run.tool.driver.rules).Count
+        }
+        foreach ($ext in @($run.tool.extensions)) {
+            if ($ext.rules) {
+                $ruleCount += @($ext.rules).Count
+            }
+        }
         foreach ($r in @($run.results)) {
             $locs = @()
             foreach ($loc in @($r.locations)) {
@@ -85,14 +115,24 @@ function Get-SarifFindings([string]$sarifPath) {
             }
         }
     }
-    return ,$list
+    if ($ruleCount -eq 0) {
+        throw "CodeQL SARIF $sarifPath has 0 evaluated rules"
+    }
+    return [PSCustomObject]@{
+        rule_count = $ruleCount
+        findings   = $list
+    }
 }
 
-$mf = Get-SarifFindings $mustfixSarif
-$rc = Get-SarifFindings $recSarif
+$mfInfo = Get-SarifSummary $mustfixSarif
+$rcInfo = Get-SarifSummary $recSarif
+$mf = $mfInfo.findings
+$rc = $rcInfo.findings
 
 $summaryPath = Join-Path $ReportDir "codeql-summary.json"
 $summary = [PSCustomObject]@{
+    mustfix_rules        = $mfInfo.rule_count
+    recommended_rules    = $rcInfo.rule_count
     mustfix_count        = $mf.Count
     recommended_count    = $rc.Count
     mustfix_findings     = $mf

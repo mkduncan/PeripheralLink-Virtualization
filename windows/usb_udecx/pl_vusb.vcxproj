@@ -36,6 +36,7 @@
     <TargetName>pl_vusb</TargetName>
     <TargetExt>.sys</TargetExt>
     <LinkIncremental>false</LinkIncremental>
+    <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>

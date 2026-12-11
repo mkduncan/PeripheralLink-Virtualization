@@ -41,13 +41,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
       - name: Run MSVC /analyze Build on All 4 Drivers (Zero Findings)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /p:PlEnableAnalyze=true /t:Rebuild /m:4
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\win-driver-reports" | Out-Null
+          $logPath = "$env:RUNNER_TEMP\win-driver-reports\msbuild-analyze.log"
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /p:PlEnableAnalyze=true /t:Rebuild /m:4 /nr:false 2>&1 | Tee-Object -FilePath $logPath
+          if ($LASTEXITCODE -ne 0) { throw "MSVC /analyze failed with exit code $LASTEXITCODE" }
       - name: Package Drivers (stampinf, InfVerif, Inf2Cat, Throwaway Test-Sign)
         shell: pwsh
         run: |
@@ -96,7 +98,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          msbuild PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild
+          msbuild PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild /nr:false
       - name: Stage & Throwaway Test-Sign pl_vserial Package
         shell: pwsh
         run: |
@@ -113,9 +115,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /c /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_probe.obj"
           cl /nologo /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Virtualization\rigs\windows\umdf_probe.cpp `
-            PeripheralLink-Contract\src\pl_contract_wire.c `
+            "$env:RUNNER_TEMP\pl_contract_wire_probe.obj" `
             /Fe:"$env:RUNNER_TEMP\umdf_probe.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib
       - name: Probe pnputil & UMDF 2 Instantiation Without Test-Signing

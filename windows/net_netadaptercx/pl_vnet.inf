@@ -14,9 +14,9 @@ DriverVer   = 12/07/2026,0.1.0.0
 PnpLockdown = 1
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTamd64
+%ManufacturerName% = Standard,NTamd64.10.0...17763
 
-[Standard.NTamd64]
+[Standard.NTamd64.10.0...17763]
 %DeviceDesc% = PlVNet_Install, ROOT\PeripheralLink_VNet
 
 [PlVNet_Install.NT]
@@ -52,7 +52,7 @@ ServiceBinary = %13%\pl_vnet.sys
 KmdfService = pl_vnet, PlVNet_WdfSection
 
 [PlVNet_WdfSection]
-KmdfLibraryVersion = 1.33
+KmdfLibraryVersion = 1.35
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -64,6 +64,7 @@ pl_vnet.sys = 1,,
 pl_vnet.sys
 
 [DestinationDirs]
+DefaultDestDir = 13
 DriverCopy = 13
 
 [Strings]

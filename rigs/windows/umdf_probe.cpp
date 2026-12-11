@@ -36,6 +36,21 @@ static std::string utf8_from_wide(const wchar_t* w) {
     return out;
 }
 
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) out += ' ';
+        else out += static_cast<char>(c);
+    }
+    return out;
+}
+
 static std::string find_device_interface(const GUID& ifaceGuid) {
     HDEVINFO hInfo = SetupDiGetClassDevsW(&ifaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (hInfo == INVALID_HANDLE_VALUE) return {};
@@ -200,7 +215,7 @@ int wmain(int argc, wchar_t** argv) {
         "{\"created\":true,\"instance_id\":\"%s\",\"update_driver_ok\":%s,\"update_driver_err\":%lu,"
         "\"reboot_required\":%s,\"cm_ret\":%lu,\"devnode_status\":%lu,\"problem_number\":%lu,"
         "\"ctl_interface_found\":%s,\"comport_interface_found\":%s,\"hello_ok\":%s,\"hello_err\":%lu}\n",
-        instId.c_str(),
+        json_escape(instId).c_str(),
         updated ? "true" : "false",
         updateErr,
         rebootRequired ? "true" : "false",

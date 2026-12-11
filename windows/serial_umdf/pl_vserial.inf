@@ -14,20 +14,24 @@ DriverVer   = 12/07/2026,0.1.0.0
 PnpLockdown = 1
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTamd64
+%ManufacturerName% = Standard,NTamd64.10.0...17763
 
-[Standard.NTamd64]
+[Standard.NTamd64.10.0...17763]
 %DeviceDesc% = PlVSerial_Install, ROOT\PeripheralLink_VSerial
 
 [PlVSerial_Install.NT]
 CopyFiles = UMDriverCopy
 AddProperty = PlVSerial_DeviceProperties
+Include = wudfrd.inf
+Needs = WUDFRD.NT
 
 [PlVSerial_DeviceProperties]
 ; DEVPKEY_Device_BusReportedDeviceDesc (DEVPROP_TYPE_STRING = 18)
 {540b947e-8b40-45bc-a8a2-6a0b894cbda2},4,18,,%DeviceDesc%
 
 [PlVSerial_Install.NT.HW]
+Include = wudfrd.inf
+Needs = WUDFRD.NT.HW
 AddReg = PlVSerial_Security_AddReg
 
 [PlVSerial_Security_AddReg]
@@ -36,7 +40,8 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 HKR,,"UpperFilters",0x00010000,"serenum"
 
 [PlVSerial_Install.NT.Services]
-AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+Include = wudfrd.inf
+Needs = WUDFRD.NT.Services
 
 [PlVSerial_Install.NT.Wdf]
 UmdfService = pl_vserial, PlVSerial_WdfSection
@@ -45,15 +50,8 @@ UmdfKernelModeClientPolicy = AllowKernelModeClients
 UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
 
 [PlVSerial_WdfSection]
-UmdfLibraryVersion = 2.33.0
+UmdfLibraryVersion = 2.35.0
 ServiceBinary = %13%\pl_vserial.dll
-
-[WUDFRD_ServiceInstall]
-DisplayName = %WudfRdDisplayName%
-ServiceType = 1
-StartType   = 3
-ErrorControl = 1
-ServiceBinary = %12%\WUDFRd.sys
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -65,10 +63,10 @@ pl_vserial.dll = 1,,
 pl_vserial.dll
 
 [DestinationDirs]
+DefaultDestDir = 13
 UMDriverCopy = 13
 
 [Strings]
-ManufacturerName  = "PeripheralLink Virtualization Lab"
-DeviceDesc        = "PeripheralLink Virtual Serial Port (UMDF 2)"
-DiskName          = "PeripheralLink Virtual Serial Installation Disk"
-WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+ManufacturerName = "PeripheralLink Virtualization Lab"
+DeviceDesc       = "PeripheralLink Virtual Serial Port (UMDF 2)"
+DiskName         = "PeripheralLink Virtual Serial Installation Disk"

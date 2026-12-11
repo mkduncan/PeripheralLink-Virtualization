@@ -49,6 +49,7 @@ $pfxPass = [System.Convert]::ToBase64String($rngBytes)
 $secPass = ConvertTo-SecureString -String $pfxPass -Force -AsPlainText
 
 $results = @()
+$failures = @()
 try {
     $cert = New-SelfSignedCertificate `
         -Type CodeSigningCert `
@@ -65,70 +66,125 @@ try {
     foreach ($drv in $allDrivers) {
         $srcBin = Join-Path $BuildOutDir $drv.binary
         $srcInf = Join-Path $virtRoot $drv.inf
-        if (-not (Test-Path $srcBin)) { throw "Missing built binary: $srcBin" }
-        if (-not (Test-Path $srcInf)) { throw "Missing INF: $srcInf" }
+        $logPath = Join-Path $ReportDir "$($drv.name)-packaging.log"
+        $logLines = New-Object System.Collections.Generic.List[string]
+        $drvStatus = "pass"
+        $stampStatus = "pending"
+        $verMatchStatus = "pending"
+        $infVerifStatus = "pending"
+        $inf2CatStatus = "pending"
+        $signStatus = "pending"
+        $errMsg = ""
 
-        $pkgDir = Join-Path $PackageOutDir $drv.name
-        if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
-        New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+        try {
+            if (-not (Test-Path $srcBin)) { throw "Missing built binary: $srcBin" }
+            if (-not (Test-Path $srcInf)) { throw "Missing INF: $srcInf" }
 
-        $dstBin = Join-Path $pkgDir (Split-Path -Leaf $srcBin)
-        $dstInf = Join-Path $pkgDir (Split-Path -Leaf $srcInf)
-        Copy-Item -Path $srcBin -Destination $dstBin -Force
-        Copy-Item -Path $srcInf -Destination $dstInf -Force
+            $pkgDir = Join-Path $PackageOutDir $drv.name
+            if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
+            New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
 
-        Write-Host "=== Packaging $($drv.name) ($($drv.kind) $($drv.libver)) ==="
+            $dstBin = Join-Path $pkgDir (Split-Path -Leaf $srcBin)
+            $dstInf = Join-Path $pkgDir (Split-Path -Leaf $srcInf)
+            Copy-Item -Path $srcBin -Destination $dstBin -Force
+            Copy-Item -Path $srcInf -Destination $dstInf -Force
 
-        $stampArgs = @("-f", $dstInf, "-a", "amd64", "-d", "*", "-v", $DriverVersion)
-        if ($drv.kind -eq "umdf") {
-            $stampArgs += @("-u", $drv.libver)
-        } else {
-            $stampArgs += @("-k", $drv.libver)
-        }
-        $stampOut = & $tools.stampinf @stampArgs 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) { throw "stampinf failed for $($drv.name):`n$stampOut" }
-        Write-Host $stampOut.Trim()
+            Write-Host "=== Packaging $($drv.name) ($($drv.kind) $($drv.libver)) ==="
+            $logLines.Add("=== Packaging $($drv.name) ($($drv.kind) $($drv.libver)) ===")
 
-        $infVerifOut = & $tools.infverif /v /u $dstInf 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
-            throw "InfVerif (/v /u) failed for $($drv.name) (exit=$LASTEXITCODE):`n$infVerifOut"
-        }
-        Write-Host $infVerifOut.Trim()
-
-        $inf2CatOut = & $tools.inf2cat /driver:$pkgDir /os:10_X64 /uselocaltime 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
-            throw "Inf2Cat failed for $($drv.name) (exit=$LASTEXITCODE):`n$inf2CatOut"
-        }
-        Write-Host $inf2CatOut.Trim()
-
-        $catPath = Join-Path $pkgDir "$($drv.name).cat"
-        if (-not (Test-Path $catPath)) { throw "Expected catalog file not generated: $catPath" }
-
-        foreach ($signTarget in @($dstBin, $catPath)) {
-            $signOut = & $tools.signtool sign /fd SHA256 /f $pfxPath /p $pfxPass $signTarget 2>&1 | Out-String
+            $stampArgs = @("-f", $dstInf, "-a", "amd64", "-d", "*", "-v", $DriverVersion)
+            if ($drv.kind -eq "umdf") {
+                $stampArgs += @("-u", $drv.libver)
+            } else {
+                $stampArgs += @("-k", $drv.libver)
+            }
+            $stampOut = (& $tools.stampinf @stampArgs 2>&1 | Out-String)
+            $logLines.Add("--- stampinf ---")
+            $logLines.Add($stampOut.Trim())
             if ($LASTEXITCODE -ne 0) {
-                throw "signtool failed on $signTarget (exit=$LASTEXITCODE):`n$signOut"
+                $stampStatus = "fail (exit=$LASTEXITCODE)"
+                throw "stampinf failed for $($drv.name):`n$stampOut"
             }
-            $sig = Get-AuthenticodeSignature -FilePath $signTarget
-            if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-                throw "Signature thumbprint verification failed on $signTarget"
+            $stampStatus = "pass"
+            Write-Host $stampOut.Trim()
+
+            $stampedContent = Get-Content -Raw $dstInf
+            $verKey = if ($drv.kind -eq "umdf") { "UmdfLibraryVersion" } else { "KmdfLibraryVersion" }
+            if ($stampedContent -notmatch "(?m)^\s*$verKey\s*=\s*$([regex]::Escape($drv.libver))\b") {
+                $verMatchStatus = "fail (expected $verKey=$($drv.libver))"
+                throw "Staged INF $dstInf does not declare $verKey = $($drv.libver)"
             }
+            $verMatchStatus = "pass"
+
+            $infVerifOut = (& $tools.infverif /v /u $dstInf 2>&1 | Out-String)
+            $logLines.Add("--- infverif /v /u ---")
+            $logLines.Add($infVerifOut.Trim())
+            if ($LASTEXITCODE -ne 0) {
+                $infVerifStatus = "fail (exit=$LASTEXITCODE)"
+                throw "InfVerif (/v /u) failed for $($drv.name) (exit=$LASTEXITCODE):`n$infVerifOut"
+            }
+            $infVerifStatus = "pass"
+            Write-Host $infVerifOut.Trim()
+
+            $inf2CatOut = (& $tools.inf2cat /driver:$pkgDir /os:10_X64 /uselocaltime 2>&1 | Out-String)
+            $logLines.Add("--- inf2cat ---")
+            $logLines.Add($inf2CatOut.Trim())
+            if ($LASTEXITCODE -ne 0) {
+                $inf2CatStatus = "fail (exit=$LASTEXITCODE)"
+                throw "Inf2Cat failed for $($drv.name) (exit=$LASTEXITCODE):`n$inf2CatOut"
+            }
+            $catPath = Join-Path $pkgDir "$($drv.name).cat"
+            if (-not (Test-Path $catPath)) {
+                $inf2CatStatus = "fail (missing cat)"
+                throw "Expected catalog file not generated: $catPath"
+            }
+            $inf2CatStatus = "pass"
+            Write-Host $inf2CatOut.Trim()
+
+            foreach ($signTarget in @($dstBin, $catPath)) {
+                $signOut = (& $tools.signtool sign /fd SHA256 /f $pfxPath /p $pfxPass $signTarget 2>&1 | Out-String)
+                $logLines.Add("--- signtool $(Split-Path -Leaf $signTarget) ---")
+                $logLines.Add($signOut.Trim())
+                if ($LASTEXITCODE -ne 0) {
+                    $signStatus = "fail (exit=$LASTEXITCODE)"
+                    throw "signtool failed on $signTarget (exit=$LASTEXITCODE):`n$signOut"
+                }
+                $sig = Get-AuthenticodeSignature -FilePath $signTarget
+                if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+                    $signStatus = "fail (thumbprint mismatch)"
+                    throw "Signature thumbprint verification failed on $signTarget"
+                }
+            }
+            $signStatus = "pass (throwaway ephemeral cert)"
+        }
+        catch {
+            $drvStatus = "fail"
+            $errMsg = $_.Exception.Message
+            $logLines.Add("ERROR: $errMsg")
+            $failures += "$($drv.name): $errMsg"
+            Write-Host "::error::$($drv.name): $errMsg"
+        }
+        finally {
+            Set-Content -Path $logPath -Value ($logLines -join "`r`n") -Encoding UTF8
         }
 
         $results += [PSCustomObject]@{
             driver         = $drv.name
             kind           = $drv.kind
             wdf_version    = $drv.libver
-            stampinf       = "pass"
-            infverif_u     = "pass"
-            inf2cat        = "pass"
-            test_signed    = "pass (throwaway ephemeral cert)"
+            status         = $drvStatus
+            stampinf       = $stampStatus
+            wdf_ver_match  = $verMatchStatus
+            infverif_u     = $infVerifStatus
+            inf2cat        = $inf2CatStatus
+            test_signed    = $signStatus
             cert_thumb     = $cert.Thumbprint
+            error          = $errMsg
         }
     }
 
     $summary = [PSCustomObject]@{
-        status        = "pass"
+        status        = if ($failures.Count -eq 0) { "pass" } else { "fail" }
         driver_ver    = $DriverVersion
         wdk_package   = $tools.wdk_package
         drivers       = $results
@@ -136,6 +192,9 @@ try {
     $summaryPath = Join-Path $ReportDir "packaging-summary.json"
     $summary | ConvertTo-Json -Depth 5 | Set-Content -Path $summaryPath -Encoding UTF8
     Write-Host "Packaging & test-signing summary written to $summaryPath"
+    if ($failures.Count -gt 0) {
+        throw "Driver packaging failed for $($failures.Count) driver(s):`n$($failures -join "`n")"
+    }
 }
 finally {
     if ($certThumb -and (Test-Path "Cert:\CurrentUser\My\$certThumb")) {
