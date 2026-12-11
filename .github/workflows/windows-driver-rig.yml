@@ -89,6 +89,8 @@ jobs:
             Get-ChildItem -Path "${env:ProgramFiles}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Windows Kits" -Recurse -Directory -ErrorAction SilentlyContinue |
               Where-Object { $_.Name -like "*WindowsKernelModeDriver*" -or $_.Name -like "*WindowsUserModeDriver*" } |
               Select-Object -ExpandProperty FullName
+            echo "=== Microsoft.DriverKit.Build.Tasks DLLs ==="
+            Get-ChildItem -Path "$env:RUNNER_TEMP\wdk-nuget", "${env:ProgramFiles(x86)}\Windows Kits\10" -Recurse -Filter "Microsoft.DriverKit.Build.Tasks*.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
             echo "=== NuGet WDK .props / .targets ==="
             Get-ChildItem -Path "$env:RUNNER_TEMP\wdk-nuget" -Recurse -Include *.props,*.targets -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
           } | Out-File -FilePath $probePath -Encoding UTF8

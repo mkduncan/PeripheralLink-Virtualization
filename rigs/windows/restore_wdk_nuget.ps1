@@ -24,14 +24,13 @@ nuget install Microsoft.Windows.SDK.BuildTools -Version $SdkBuildToolsVersion -O
 if ($LASTEXITCODE -ne 0) { throw "nuget install Microsoft.Windows.SDK.BuildTools $SdkBuildToolsVersion failed" }
 
 $wdkPkg = Get-ChildItem -Path $PackagesDir -Directory -Filter "Microsoft.Windows.WDK.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
-$sdkBuildToolsPkg = Get-ChildItem -Path $PackagesDir -Directory -Filter "Microsoft.Windows.SDK.BuildTools.*" | Sort-Object Name -Descending | Select-Object -First 1
 $sdkPkg = Get-ChildItem -Path $PackagesDir -Directory -Filter "Microsoft.Windows.SDK.CPP.*" |
     Where-Object { $_.Name -notlike "*x64*" -and $_.Name -notlike "*x86*" -and $_.Name -notlike "*arm*" } |
     Sort-Object Name -Descending | Select-Object -First 1
 $sdkArchPkg = Get-ChildItem -Path $PackagesDir -Directory -Filter "Microsoft.Windows.SDK.CPP.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
 
-if (-not $wdkPkg -or -not $sdkPkg -or -not $sdkArchPkg -or -not $sdkBuildToolsPkg) {
-    throw "Missing WDK, SDK, or BuildTools NuGet package under $PackagesDir"
+if (-not $wdkPkg -or -not $sdkPkg -or -not $sdkArchPkg) {
+    throw "Missing WDK or SDK NuGet package under $PackagesDir"
 }
 
 $verDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include") -Directory -Filter "10.0.*" |
@@ -125,13 +124,6 @@ if (Test-Path $installedKitsInc) {
     if ($firstInstalled) { $msbuildKitVer = $firstInstalled }
 }
 
-$wdkPropsPath = Join-Path $wdkPkg.FullName "build\native\Microsoft.Windows.WDK.x64.props"
-$sdkCppPropsPath = Join-Path $sdkPkg.FullName "build\native\Microsoft.Windows.SDK.cpp.props"
-$sdkCppX64PropsPath = Join-Path $sdkArchPkg.FullName "build\native\Microsoft.Windows.SDK.cpp.x64.props"
-$sdkBuildToolsPropsPath = Join-Path $sdkBuildToolsPkg.FullName "build\Microsoft.Windows.SDK.BuildTools.props"
-$sdkCppTargetsPath = Join-Path $sdkPkg.FullName "build\native\Microsoft.Windows.SDK.cpp.targets"
-$sdkBuildToolsTargetsPath = Join-Path $sdkBuildToolsPkg.FullName "build\Microsoft.Windows.SDK.BuildTools.targets"
-
 $propsPath = Join-Path $winDir "wdk-nuget.generated.props"
 $propsXml = @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -139,12 +131,6 @@ $propsXml = @"
   <PropertyGroup>
     <PlContractDir>$contractDir</PlContractDir>
     <PlWdkKitVer>$msbuildKitVer</PlWdkKitVer>
-    <PlWdkPropsPath>$wdkPropsPath</PlWdkPropsPath>
-    <PlSdkCppPropsPath>$sdkCppPropsPath</PlSdkCppPropsPath>
-    <PlSdkCppX64PropsPath>$sdkCppX64PropsPath</PlSdkCppX64PropsPath>
-    <PlSdkBuildToolsPropsPath>$sdkBuildToolsPropsPath</PlSdkBuildToolsPropsPath>
-    <PlSdkCppTargetsPath>$sdkCppTargetsPath</PlSdkCppTargetsPath>
-    <PlSdkBuildToolsTargetsPath>$sdkBuildToolsTargetsPath</PlSdkBuildToolsTargetsPath>
     <PlKmdfVer>$kmdfVer</PlKmdfVer>
     <PlKmdfMajor>$kmdfMajor</PlKmdfMajor>
     <PlKmdfMinor>$kmdfMinor</PlKmdfMinor>

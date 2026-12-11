@@ -129,9 +129,21 @@ try {
                     $verifierVolatilePreFlagsExit = 0
                     $verifierVolatilePreAddExit = 0
                 } else {
-                    $vClr = (& verifier.exe /reset 2>&1 | Out-String)
-                    $verifierVolatileText.Add("=== two-step fallback verifier /reset (exit=$LASTEXITCODE) ===")
-                    $verifierVolatileText.Add($vClr.Trim())
+                    $difNowClassesOut = (& verifier.exe /dif 1 2 4 5 6 8 9 12 /now 2>&1 | Out-String)
+                    $difNowClassesExit = $LASTEXITCODE
+                    $verifierVolatileText.Add("=== two-step verifier /dif 1 2 4 5 6 8 9 12 /now (exit=$difNowClassesExit) ===")
+                    $verifierVolatileText.Add($difNowClassesOut.Trim())
+                    if ($difNowClassesExit -eq 0) {
+                        $verifierMode = "dif_now"
+                        $verifierUsedDifNow = $true
+                        $verifierActiveCommand = "verifier /dif 1 2 4 5 6 8 9 12 /driver $sysFileName && verifier /dif 1 2 4 5 6 8 9 12 /now"
+                        $verifierVolatilePreFlagsExit = 0
+                        $verifierVolatilePreAddExit = 0
+                    } else {
+                        $vClr = (& verifier.exe /reset 2>&1 | Out-String)
+                        $verifierVolatileText.Add("=== two-step fallback verifier /reset (exit=$LASTEXITCODE) ===")
+                        $verifierVolatileText.Add($vClr.Trim())
+                    }
                 }
             }
         }
@@ -296,6 +308,7 @@ if (Test-Path $setupApiLog) {
 $evLines = New-Object System.Collections.Generic.List[string]
 $evLines.Add("=== In-box WDF Versions ===")
 foreach ($wdfBin in @(
+    (Join-Path $env:SystemRoot "System32\WUDFx02000.dll"),
     (Join-Path $env:SystemRoot "System32\drivers\UMDF\WUDFx02000.dll"),
     (Join-Path $env:SystemRoot "System32\drivers\Wdf01000.sys"),
     (Join-Path $env:SystemRoot "System32\drivers\vhf.sys")
