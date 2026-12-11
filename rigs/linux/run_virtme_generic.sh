@@ -2,8 +2,8 @@
 set -euo pipefail
 
 OUT_DIR="${OUT_DIR:-/tmp/pl-virtme-out}"
-WORK_DIR="${WORK_DIR:-/tmp/pl-virtme-work}"
-mkdir -p "$OUT_DIR" "$WORK_DIR"
+IO_DIR="${IO_DIR:-${RUNNER_TEMP:-$PWD/.pl-virtme-io}/pl-virtme-generic}"
+mkdir -p "$OUT_DIR" "$IO_DIR/out"
 
 if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     echo "ERROR: /dev/kvm is missing or inaccessible" >&2
@@ -26,74 +26,92 @@ if [ ! -e "/boot/vmlinuz-${KVER}" ]; then
     exit 1
 fi
 
-if ! find "/lib/modules/${KVER}" -name 'dummy_hcd.ko*' | grep -q .; then
-    echo "ERROR: dummy_hcd module not found under /lib/modules/${KVER}" >&2
-    exit 1
+DUMMY_PRESENT="false"
+if find "/lib/modules/${KVER}" -name 'dummy_hcd.ko*' | grep -q .; then
+    DUMMY_PRESENT="true"
 fi
+echo "Ubuntu generic kernel ($KVER) dummy_hcd present: $DUMMY_PRESENT"
 
-sudo cp "/boot/vmlinuz-${KVER}" "$WORK_DIR/vmlinuz-generic"
-sudo chmod 644 "$WORK_DIR/vmlinuz-generic"
+sudo cp "/boot/vmlinuz-${KVER}" "$IO_DIR/vmlinuz-generic"
+sudo chmod 644 "$IO_DIR/vmlinuz-generic"
 
-cat > "$WORK_DIR/guest_check.sh" <<'EOF'
+cat > "$IO_DIR/guest_check.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT_DIR="$1"
-mkdir -p "$OUT_DIR"
+GUEST_OUT="$1"
+mkdir -p "$GUEST_OUT"
 
 echo "=== Guest uname ==="
 uname -a
 grep -q 'hypervisor' /proc/cpuinfo || { echo "Missing hypervisor CPU flag" >&2; exit 1; }
 
-MODULES=(dummy_hcd libcomposite uhid hci_vhci mac80211_hwsim)
-for mod in "${MODULES[@]}"; do
-    modprobe "$mod"
-    lsmod | grep -q "^${mod}[[:space:]]" || { echo "Module $mod failed to appear in lsmod" >&2; exit 1; }
-    echo "Loaded module: $mod"
+MODULES=(libcomposite uhid hci_vhci mac80211_hwsim)
+for opt_mod in usbip-core vhci-hcd dummy_hcd; do
+    if modinfo "$opt_mod" >/dev/null 2>&1; then
+        MODULES+=("$opt_mod")
+    else
+        echo "Optional module absent in Ubuntu -generic: $opt_mod"
+    fi
 done
 
-test -d /sys/class/udc
-ls -la /sys/class/udc
+DUMMY_LOADED="false"
+LOADED=()
+for mod in "${MODULES[@]}"; do
+    modprobe "$mod"
+    norm="${mod//-/_}"
+    lsmod | grep -q "^${norm}[[:space:]]" || { echo "Module $mod failed to appear in lsmod" >&2; exit 1; }
+    echo "Loaded module: $mod"
+    LOADED+=("$mod")
+    if [ "$mod" = "dummy_hcd" ]; then
+        DUMMY_LOADED="true"
+    fi
+done
+
 test -c /dev/uhid
 test -c /dev/vhci
 test -d /sys/class/ieee80211
 ls -la /sys/class/ieee80211
 
-for idx in $(seq $((${#MODULES[@]} - 1)) -1 0); do
-    mod="${MODULES[$idx]}"
+for idx in $(seq $((${#LOADED[@]} - 1)) -1 0); do
+    mod="${LOADED[$idx]}"
     modprobe -r "$mod"
     echo "Unloaded module: $mod"
 done
 
-dmesg > "$OUT_DIR/virtme-generic-dmesg.txt"
-if grep -E -q '(BUG:|Oops:|Call Trace:|WARNING:)' "$OUT_DIR/virtme-generic-dmesg.txt"; then
+dmesg > "$GUEST_OUT/virtme-generic-dmesg.txt"
+if grep -E -q '(BUG:|Oops:|Call Trace:|WARNING:)' "$GUEST_OUT/virtme-generic-dmesg.txt"; then
     echo "ERROR: Kernel warning/bug detected in dmesg:" >&2
-    grep -E -n '(BUG:|Oops:|Call Trace:|WARNING:)' "$OUT_DIR/virtme-generic-dmesg.txt" >&2
+    grep -E -n '(BUG:|Oops:|Call Trace:|WARNING:)' "$GUEST_OUT/virtme-generic-dmesg.txt" >&2
     exit 1
 fi
 
 KREL="$(uname -r)"
-python3 - "$OUT_DIR/virtme-generic-result.json" "$KREL" <<'PY'
+python3 - "$GUEST_OUT/virtme-generic-result.json" "$KREL" "$DUMMY_LOADED" "${LOADED[@]}" <<'PY'
 import json, sys
-out_path, krel = sys.argv[1], sys.argv[2]
+out_path, krel, dummy_loaded = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+mods = sys.argv[4:]
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "status": "pass",
         "kernel": krel,
-        "modules_verified": ["dummy_hcd", "libcomposite", "uhid", "hci_vhci", "mac80211_hwsim"],
+        "dummy_hcd_present": dummy_loaded,
+        "modules_verified": mods,
         "dmesg_clean": True
     }, f, indent=2)
     f.write("\n")
 PY
+chmod -R a+rX "$GUEST_OUT"
 echo "VIRTME_GENERIC_CHECK_PASS"
 EOF
-chmod +x "$WORK_DIR/guest_check.sh"
+chmod +x "$IO_DIR/guest_check.sh"
 
-if ! vng --run "$WORK_DIR/vmlinuz-generic" --memory 2G --cpus 2 --user root -- bash "$WORK_DIR/guest_check.sh" "$OUT_DIR"; then
+if ! vng --run "$IO_DIR/vmlinuz-generic" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"; then
     echo "vng default virtiofs failed; retrying with --force-9p" >&2
-    vng --force-9p --run "$WORK_DIR/vmlinuz-generic" --memory 2G --cpus 2 --user root -- bash "$WORK_DIR/guest_check.sh" "$OUT_DIR"
+    vng --force-9p --run "$IO_DIR/vmlinuz-generic" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
 fi
 
+cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/virtme-generic-result.json"
 grep -q '"status": "pass"' "$OUT_DIR/virtme-generic-result.json"
 cat "$OUT_DIR/virtme-generic-result.json"

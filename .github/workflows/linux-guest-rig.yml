@@ -46,6 +46,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 virtiofsd busybox-static kmod linux-image-generic python3-pip
+          KVER=$(ls -1 /lib/modules | grep -- '-generic$' | sort -V | tail -n1)
+          sudo apt-get install -y "linux-modules-extra-${KVER}"
           if ! sudo apt-get install -y virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi

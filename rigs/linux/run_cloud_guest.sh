@@ -126,14 +126,21 @@ fi
 
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "uname -a"
 
-echo "=== Ensuring generic kernel modules (dummy_hcd, etc.) in guest ==="
+echo "=== Ensuring Ubuntu generic kernel extra modules (hci_vhci, hwsim, etc.) in guest ==="
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
 set -euo pipefail
-if ! sudo modinfo dummy_hcd >/dev/null 2>&1; then
+if ! sudo modinfo hci_vhci >/dev/null 2>&1 || ! sudo modinfo mac80211_hwsim >/dev/null 2>&1; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)"
 fi
-sudo modinfo dummy_hcd >/dev/null
+for m in libcomposite uhid hci_vhci mac80211_hwsim; do
+    sudo modinfo "$m" >/dev/null
+done
+if sudo modinfo dummy_hcd >/dev/null 2>&1; then
+    echo "dummy_hcd: PRESENT"
+else
+    echo "dummy_hcd: ABSENT in Ubuntu $(uname -r) (covered by 6.12 LTS kernel rig)"
+fi
 EOF
 
 echo "=== Copying test binaries and scripts into guest ==="
@@ -187,17 +194,31 @@ wait "$BPID" 2>/dev/null || true
 
 sudo sh /tmp/pl-guest-bundle/linux/network/pl_net_virt.sh demo
 
-MODULES=(dummy_hcd libcomposite uhid hci_vhci mac80211_hwsim)
+MODULES=(libcomposite uhid hci_vhci mac80211_hwsim)
+for opt_mod in usbip-core vhci-hcd dummy_hcd; do
+    if sudo modinfo "$opt_mod" >/dev/null 2>&1; then
+        MODULES+=("$opt_mod")
+    fi
+done
+
+DUMMY_PRESENT="false"
+LOADED=()
 for mod in "${MODULES[@]}"; do
     sudo modprobe "$mod"
-    lsmod | grep -q "^${mod}[[:space:]]" || { echo "Module $mod failed to load" >&2; exit 1; }
+    norm="${mod//-/_}"
+    lsmod | grep -q "^${norm}[[:space:]]" || { echo "Module $mod failed to load" >&2; exit 1; }
+    LOADED+=("$mod")
+    if [ "$mod" = "dummy_hcd" ]; then
+        DUMMY_PRESENT="true"
+    fi
 done
-test -d /sys/class/udc
+
 test -c /dev/uhid
 test -c /dev/vhci
 test -d /sys/class/ieee80211
-for idx in $(seq $((${#MODULES[@]} - 1)) -1 0); do
-    sudo modprobe -r "${MODULES[$idx]}"
+
+for idx in $(seq $((${#LOADED[@]} - 1)) -1 0); do
+    sudo modprobe -r "${LOADED[$idx]}"
 done
 
 sudo dmesg > /tmp/pl-guest-results/cloud-guest-dmesg.txt
@@ -208,20 +229,22 @@ if grep -E -q '(BUG:|Oops:|Call Trace:|WARNING:)' /tmp/pl-guest-results/cloud-gu
 fi
 
 KREL="$(uname -r)"
-python3 - /tmp/pl-guest-results/cloud-guest-summary.json "$KREL" <<'PY'
+python3 - /tmp/pl-guest-results/cloud-guest-summary.json "$KREL" "$DUMMY_PRESENT" "${LOADED[@]}" <<'PY'
 import json, sys
-out_path, krel = sys.argv[1], sys.argv[2]
+out_path, krel, dummy_present = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+mods = sys.argv[4:]
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "status": "pass",
         "kernel": krel,
+        "dummy_hcd_present": dummy_present,
+        "modules_verified": mods,
         "checks": [
             "test_virt_serial_net",
             "test_virt_usb_hid",
             "test_virt_qemu_qmp",
             "pl_pty_bridge",
-            "pl_net_virt.sh demo",
-            "modprobe/rmmod dummy_hcd libcomposite uhid hci_vhci mac80211_hwsim"
+            "pl_net_virt.sh demo"
         ],
         "dmesg_clean": True
     }, f, indent=2)
