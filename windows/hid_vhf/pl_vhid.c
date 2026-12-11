@@ -449,6 +449,16 @@ typedef struct _PL_VHID_WDF_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VHID_WDF_CTX, PlVHidGetContext)
 
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
+static EVT_WDF_DEVICE_SURPRISE_REMOVAL EvtDeviceSurpriseRemoval;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtDeviceCleanup;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtCtlIoDeviceControl;
+static EVT_VHF_ASYNC_OPERATION EvtVhfAsyncOperationGetFeature;
+static EVT_VHF_ASYNC_OPERATION EvtVhfAsyncOperationSetFeature;
+static EVT_VHF_ASYNC_OPERATION EvtVhfAsyncOperationWriteReport;
+
+_Use_decl_annotations_
 static VOID EvtVhfAsyncOperationGetFeature(PVOID VhfClientContext,
                                            VHFOPERATIONHANDLE VhfOperationHandle,
                                            PVOID VhfOperationContext,
@@ -475,6 +485,7 @@ static VOID EvtVhfAsyncOperationGetFeature(PVOID VhfClientContext,
                               (cst == PL_CSTATUS_OK) ? STATUS_SUCCESS : STATUS_NOT_FOUND);
 }
 
+_Use_decl_annotations_
 static VOID EvtVhfAsyncOperationSetFeature(PVOID VhfClientContext,
                                            VHFOPERATIONHANDLE VhfOperationHandle,
                                            PVOID VhfOperationContext,
@@ -495,6 +506,7 @@ static VOID EvtVhfAsyncOperationSetFeature(PVOID VhfClientContext,
                               (cst == PL_CSTATUS_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER);
 }
 
+_Use_decl_annotations_
 static VOID EvtVhfAsyncOperationWriteReport(PVOID VhfClientContext,
                                             VHFOPERATIONHANDLE VhfOperationHandle,
                                             PVOID VhfOperationContext,
@@ -572,6 +584,7 @@ static NTSTATUS PlVHidSubmitQueuedInputToVhf(WDFDEVICE Device) {
     return status;
 }
 
+_Use_decl_annotations_
 static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                   size_t OutputBufferLength, size_t InputBufferLength,
                                   ULONG IoControlCode) {
@@ -625,6 +638,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
+_Use_decl_annotations_
 static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(Device);
     WdfSpinLockAcquire(ctx->Lock);
@@ -634,6 +648,7 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     PlVHidDeleteVhfSynchronized(ctx);
 }
 
+_Use_decl_annotations_
 static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(device);
@@ -642,6 +657,7 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
     }
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
     static const UNICODE_STRING sddlControl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
@@ -726,6 +742,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG cfg;
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDriverDeviceAdd);

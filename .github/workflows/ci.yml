@@ -38,22 +38,29 @@ jobs:
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/msvc-x64 --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
-      - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.28000
+      - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.26100
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $wdkRoot = Join-Path $env:RUNNER_TEMP "wdk-nuget"
           New-Item -ItemType Directory -Force -Path $wdkRoot | Out-Null
-          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
-          nuget install Microsoft.Windows.SDK.CPP.x64 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
+          nuget install Microsoft.Windows.WDK.x64 -Version 10.0.26100.6584 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
+          nuget install Microsoft.Windows.SDK.CPP.x64 -Version 10.0.26100.9457 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
 
           $wdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.WDK.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
           $sdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*x64*" -and $_.Name -notlike "*x86*" -and $_.Name -notlike "*arm*" } | Sort-Object Name -Descending | Select-Object -First 1
           $sdkArchPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
           $verDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include") -Directory -Filter "10.0.*" | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
-          $kmdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-          $umdfDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\wdf\umdf") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $kmdfRoot = Join-Path $wdkPkg.FullName "c\Include\wdf\kmdf"
+          $umdfRoot = Join-Path $wdkPkg.FullName "c\Include\wdf\umdf"
+          $availKmdf = @(Get-ChildItem -Path $kmdfRoot -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
+          $availUmdf = @(Get-ChildItem -Path $umdfRoot -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
+          Write-Host "Available WDF in $($wdkPkg.Name): KMDF=[$($availKmdf -join ', ')] UMDF=[$($availUmdf -join ', ')]"
+          $kmdfDir = Join-Path $kmdfRoot "1.33"
+          if (-not (Test-Path $kmdfDir)) { throw "KMDF 1.33 not found; available: $($availKmdf -join ', ')" }
+          $umdfDir = Join-Path $umdfRoot "2.33"
+          if (-not (Test-Path $umdfDir)) { throw "UMDF 2.33 not found; available: $($availUmdf -join ', ')" }
           $udeDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\ude") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $netcxDir = Get-ChildItem -Path (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\netcx\kmdf\adapter") -Directory | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
           $kmdfVer = Split-Path -Leaf $kmdfDir
@@ -125,7 +132,7 @@ jobs:
 
           Write-Host "=== Attempting NuGet WDK Driver Link (.sys / .dll, unsigned) ==="
           function Find-Lib($name) {
-            $hit = Get-ChildItem -Path $wdkRoot -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+            $hit = Get-ChildItem -Path $wdkRoot -Recurse -Filter $name -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'enclave' } | Sort-Object FullName -Descending | Select-Object -First 1
             if ($hit) { return $hit.FullName }
             return $null
           }
@@ -167,7 +174,7 @@ jobs:
 
           $vserOut = Join-Path $binDir "pl_vserial.dll"
           Write-Host "--- Linking pl_vserial.dll (UMDF $umdfVer) ---"
-          link /NOLOGO /DLL /SUBSYSTEM:WINDOWS /OUT:"$vserOut" @umLibFlags "$objDir\pl_vserial.obj" "$objDir\pl_contract_wire_um.obj" WdfDriverStubUm.lib ntdll.lib kernel32.lib advapi32.lib ole32.lib
+          link /NOLOGO /DLL /SUBSYSTEM:WINDOWS /INCLUDE:FxDriverEntryUm /EXPORT:FxDriverEntryUm,PRIVATE /OUT:"$vserOut" @umLibFlags "$objDir\pl_vserial.obj" "$objDir\pl_contract_wire_um.obj" WdfDriverStubUm.lib ntdll.lib kernel32.lib advapi32.lib ole32.lib
           $ecSer = $LASTEXITCODE
           $existsSer = Test-Path $vserOut
           Write-Host "LINK_EXIT(pl_vserial.dll)=$ecSer exists=$existsSer"
@@ -175,6 +182,12 @@ jobs:
             $linkFailures++
           } else {
             (dumpbin /HEADERS "$vserOut" | Select-String -Pattern "machine|subsystem") | ForEach-Object { Write-Host "  $_" }
+            $expOut = (dumpbin /EXPORTS "$vserOut" | Out-String)
+            Write-Host $expOut
+            if ($expOut -notmatch "FxDriverEntryUm") {
+              Write-Host "::error::pl_vserial.dll does not export FxDriverEntryUm"
+              $linkFailures++
+            }
           }
 
           if ($linkFailures -ne 0) {

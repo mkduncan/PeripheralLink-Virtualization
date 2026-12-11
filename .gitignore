@@ -20,3 +20,7 @@ CMakeUserPresets.json
 *.p12
 *.pvk
 *.spc
+windows/packages/
+windows/out/
+windows/wdk-nuget.generated.props
+windows/*/x64/

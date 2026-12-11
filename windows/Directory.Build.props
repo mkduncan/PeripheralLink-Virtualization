@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <PlRepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</PlRepoRoot>
+    <PlContractDir Condition="'$(PlContractDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\PeripheralLink-Contract'))</PlContractDir>
+    <PlEnableAnalyze Condition="'$(PlEnableAnalyze)' == ''">false</PlEnableAnalyze>
+    <PlKmdfVer Condition="'$(PlKmdfVer)' == ''">1.33</PlKmdfVer>
+    <PlKmdfMajor Condition="'$(PlKmdfMajor)' == ''">1</PlKmdfMajor>
+    <PlKmdfMinor Condition="'$(PlKmdfMinor)' == ''">33</PlKmdfMinor>
+    <PlUmdfVer Condition="'$(PlUmdfVer)' == ''">2.33</PlUmdfVer>
+    <PlUmdfMajor Condition="'$(PlUmdfMajor)' == ''">2</PlUmdfMajor>
+    <PlUmdfMinor Condition="'$(PlUmdfMinor)' == ''">33</PlUmdfMinor>
+    <PlUdeVer Condition="'$(PlUdeVer)' == ''">1.1</PlUdeVer>
+    <PlUdeMajor Condition="'$(PlUdeMajor)' == ''">1</PlUdeMajor>
+    <PlUdeMinor Condition="'$(PlUdeMinor)' == ''">1</PlUdeMinor>
+    <PlNetCxVer Condition="'$(PlNetCxVer)' == ''">2.5</PlNetCxVer>
+    <PlNetCxMajor Condition="'$(PlNetCxMajor)' == ''">2</PlNetCxMajor>
+    <PlNetCxMinor Condition="'$(PlNetCxMinor)' == ''">5</PlNetCxMinor>
+    <PlWdkKitVer Condition="'$(PlWdkKitVer)' == ''">10.0.26100.0</PlWdkKitVer>
+    <PlKmIncludeDirs Condition="'$(PlKmIncludeDirs)' == ''">$(PlContractDir)\include</PlKmIncludeDirs>
+    <PlUmIncludeDirs Condition="'$(PlUmIncludeDirs)' == ''">$(PlContractDir)\include</PlUmIncludeDirs>
+    <PlKmLibDirs Condition="'$(PlKmLibDirs)' == ''"></PlKmLibDirs>
+    <PlUmLibDirs Condition="'$(PlUmLibDirs)' == ''"></PlUmLibDirs>
+  </PropertyGroup>
+
+  <Import Project="$(MSBuildThisFileDirectory)wdk-nuget.generated.props"
+          Condition="Exists('$(MSBuildThisFileDirectory)wdk-nuget.generated.props')" />
+
+  <PropertyGroup>
+    <OutDir>$(MSBuildThisFileDirectory)out\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</OutDir>
+    <IntDir>$(MSBuildThisFileDirectory)out\obj\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</IntDir>
+  </PropertyGroup>
+</Project>

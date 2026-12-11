@@ -16,9 +16,9 @@ DriverVer   = 12/07/2026,0.1.0.0
 PnpLockdown = 1
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTamd64
+%ManufacturerName% = Standard,NTamd64.10.0...17763
 
-[Standard.NTamd64]
+[Standard.NTamd64.10.0...17763]
 %DeviceDesc% = PlVHid_Install, ROOT\PeripheralLink_VHid
 
 [PlVHid_Install.NT]
@@ -47,7 +47,7 @@ ServiceBinary = %13%\pl_vhid.sys
 KmdfService = pl_vhid, PlVHid_WdfSection
 
 [PlVHid_WdfSection]
-KmdfLibraryVersion = 1.35
+KmdfLibraryVersion = 1.33
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -59,6 +59,7 @@ pl_vhid.sys = 1,,
 pl_vhid.sys
 
 [DestinationDirs]
+DefaultDestDir = 13
 DriverCopy = 13
 
 [Strings]

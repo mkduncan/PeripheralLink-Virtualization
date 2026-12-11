@@ -1610,6 +1610,19 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VUSB_EP_WDF_CTX, PlVUsbGetEpCtx)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VUSB_EP_QUEUE_CTX, PlVUsbGetEpQueueCtx)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VUSB_UDE_DEV_CTX, PlVUsbGetUdeDevCtx)
 
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtControllerCleanup;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtCtlIoDeviceControl;
+static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL PlVUsbEvtEndpointIoInternalDeviceControl;
+static EVT_UDECX_USB_ENDPOINT_RESET EvtUdecxUsbEndpointReset;
+static EVT_UDECX_USB_DEVICE_DEFAULT_ENDPOINT_ADD EvtUsbDeviceDefaultEndpointAdd;
+static EVT_UDECX_USB_DEVICE_ENDPOINT_ADD EvtUsbDeviceEndpointAdd;
+static EVT_UDECX_USB_DEVICE_ENDPOINTS_CONFIGURE EvtUsbDeviceEndpointsConfigure;
+static EVT_UDECX_WDF_DEVICE_QUERY_USB_CAPABILITY EvtUdecxWdfDeviceQueryUsbCapability;
+static EVT_UDECX_WDF_DEVICE_RESET EvtUdecxWdfDeviceReset;
+
+_Use_decl_annotations_
 static VOID EvtUdecxUsbEndpointReset(UDECXUSBENDPOINT UdecxUsbEndpoint, WDFREQUEST Request) {
     PPL_VUSB_EP_WDF_CTX epCtx = PlVUsbGetEpCtx(UdecxUsbEndpoint);
     PPL_VUSB_CONTROLLER_WDF_CTX ctrlCtx = PlVUsbGetControllerCtx(epCtx->ControllerDevice);
@@ -1624,6 +1637,7 @@ static VOID EvtUdecxUsbEndpointReset(UDECXUSBENDPOINT UdecxUsbEndpoint, WDFREQUE
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
+_Use_decl_annotations_
 static VOID PlVUsbEvtEndpointIoInternalDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                                      size_t OutputBufferLength, size_t InputBufferLength,
                                                      ULONG IoControlCode) {
@@ -1741,6 +1755,7 @@ static NTSTATUS PlVUsbCreateAndAttachEndpoint(WDFDEVICE ControllerDevice,
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtUsbDeviceDefaultEndpointAdd(UDECXUSBDEVICE UdecxUsbDevice,
                                                PUDECXUSBENDPOINT_INIT UdecxEndpointInit) {
     PPL_VUSB_UDE_DEV_CTX devCtx = PlVUsbGetUdeDevCtx(UdecxUsbDevice);
@@ -1753,6 +1768,7 @@ static NTSTATUS EvtUsbDeviceDefaultEndpointAdd(UDECXUSBDEVICE UdecxUsbDevice,
                                          &epInit);
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtUsbDeviceEndpointAdd(UDECXUSBDEVICE UdecxUsbDevice,
                                         PUDECX_USB_ENDPOINT_INIT_AND_METADATA EndpointToCreate) {
     PPL_VUSB_UDE_DEV_CTX devCtx = PlVUsbGetUdeDevCtx(UdecxUsbDevice);
@@ -1775,6 +1791,7 @@ static NTSTATUS EvtUsbDeviceEndpointAdd(UDECXUSBDEVICE UdecxUsbDevice,
                                          &EndpointToCreate->UdecxUsbEndpointInit);
 }
 
+_Use_decl_annotations_
 static VOID EvtUsbDeviceEndpointsConfigure(UDECXUSBDEVICE UdecxUsbDevice,
                                            WDFREQUEST Request,
                                            PUDECX_ENDPOINTS_CONFIGURE_PARAMS Params) {
@@ -1900,6 +1917,7 @@ static VOID PlVUsbWdfPlugOutPort(WDFDEVICE ControllerDevice, uint8_t PortIndex) 
     }
 }
 
+_Use_decl_annotations_
 static VOID EvtControllerCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
     uint8_t portIdx;
@@ -1908,6 +1926,7 @@ static VOID EvtControllerCleanup(WDFOBJECT DeviceObject) {
     }
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtUdecxWdfDeviceQueryUsbCapability(WDFDEVICE UdecxWdfDevice,
                                                    PGUID CapabilityType,
                                                    ULONG OutputBufferLength,
@@ -1921,6 +1940,7 @@ static NTSTATUS EvtUdecxWdfDeviceQueryUsbCapability(WDFDEVICE UdecxWdfDevice,
     return STATUS_NOT_SUPPORTED;
 }
 
+_Use_decl_annotations_
 static VOID EvtUdecxWdfDeviceReset(WDFDEVICE UdecxWdfDevice) {
     PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(UdecxWdfDevice);
     size_t i;
@@ -1934,6 +1954,7 @@ static VOID EvtUdecxWdfDeviceReset(WDFDEVICE UdecxWdfDevice) {
     UdecxWdfDeviceResetComplete(UdecxWdfDevice);
 }
 
+_Use_decl_annotations_
 static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                   size_t OutputBufferLength, size_t InputBufferLength,
                                   ULONG IoControlCode) {
@@ -2009,6 +2030,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
     static const UNICODE_STRING sddlControl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
@@ -2067,6 +2089,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
 }
 
+_Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG cfg;
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDriverDeviceAdd);

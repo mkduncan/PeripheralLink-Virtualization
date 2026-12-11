@@ -226,6 +226,13 @@ typedef struct _PL_VSERIAL_WDF_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VSERIAL_WDF_CTX, PlVSerialGetContext)
 
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
+static EVT_WDF_DEVICE_SURPRISE_REMOVAL EvtDeviceSurpriseRemoval;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl;
+static EVT_WDF_IO_QUEUE_IO_READ EvtIoRead;
+static EVT_WDF_IO_QUEUE_IO_WRITE EvtIoWrite;
+
 static BOOLEAN PlVSerialIsControlFile(WDFREQUEST Request) {
     WDFFILEOBJECT fileObj = WdfRequestGetFileObject(Request);
     PCUNICODE_STRING name;
@@ -242,6 +249,7 @@ static BOOLEAN PlVSerialIsControlFile(WDFREQUEST Request) {
 }
 
 /* IOCTL dispatcher: IOCTL_PL_TRANSACT is strictly restricted to the \Control reference interface */
+_Use_decl_annotations_
 static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                size_t OutputBufferLength, size_t InputBufferLength,
                                ULONG IoControlCode) {
@@ -324,6 +332,7 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
+_Use_decl_annotations_
 static VOID EvtIoRead(WDFQUEUE Queue, WDFREQUEST Request, size_t Length) {
     WDFDEVICE device = WdfIoQueueGetDevice(Queue);
     PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
@@ -340,6 +349,7 @@ static VOID EvtIoRead(WDFQUEUE Queue, WDFREQUEST Request, size_t Length) {
     WdfRequestCompleteWithInformation(Request, status, n);
 }
 
+_Use_decl_annotations_
 static VOID EvtIoWrite(WDFQUEUE Queue, WDFREQUEST Request, size_t Length) {
     WDFDEVICE device = WdfIoQueueGetDevice(Queue);
     PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(device);
@@ -357,6 +367,7 @@ static VOID EvtIoWrite(WDFQUEUE Queue, WDFREQUEST Request, size_t Length) {
     WdfRequestCompleteWithInformation(Request, status, n);
 }
 
+_Use_decl_annotations_
 static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(Device);
     WdfWaitLockAcquire(ctx->Lock, NULL);
@@ -364,6 +375,7 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     WdfWaitLockRelease(ctx->Lock);
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
     static const WCHAR kCtlRefName[] = L"Control";
@@ -404,6 +416,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
 }
 
+_Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG cfg;
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDriverDeviceAdd);
