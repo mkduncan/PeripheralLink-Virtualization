@@ -1,6 +1,6 @@
 ;
 ; PeripheralLink Virtual USB Host Controller Driver (KMDF + UdeCx)
-; Fidelity V4: Emulates a virtual USB 2.0 host controller (pid.codes private test IDs VID 0x1209, PID 0x0001..0x000F;
+; Target Fidelity V4 (driver not yet loaded): Virtual USB 2.0 host controller (pid.codes private test IDs VID 0x1209, PID 0x0001..0x000F;
 ; for private testing only, not unique, must not be redistributed on physical hardware)
 ; so unmodified Windows in-box class drivers (usbprint.sys, usbser.sys, hidusb.sys,
 ; winusb.sys, usbccgp.sys) bind natively to virtual devices.

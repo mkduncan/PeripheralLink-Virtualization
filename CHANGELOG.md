@@ -2,6 +2,13 @@
 
 All notable changes to `PeripheralLink-Virtualization` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Merged Linux KVM guest rig (`linux-guest-rig.yml`, `48764095068`) booting Ubuntu 6.8 generic (`virtme-ng`), Ubuntu 24.04 cloud image (QEMU/KVM+SSH), and Linux `6.12.121` (`KASAN`+`UBSAN`+`lockdep`) and loading/unloading `dummy_hcd` (debug kernel), `libcomposite`, `usb_f_printer`, `usb_f_ss_lb`, `uhid`, `hci_vhci`, `mac80211_hwsim`, and `usbip`.
+- Merged Windows packaging, static-analysis, and hosted UMDF probe rig (`windows-driver-rig.yml`, `48764095785`) building MSBuild `.vcxproj` projects against NuGet WDK `10.0.26100.6584` (`KMDF 1.33`, `UMDF 2.33`, `UdeCx 1.1`, `NetAdapterCx 2.5`) with `0` `/analyze` warnings, `InfVerif /v /u`, `Inf2Cat`, `0` CodeQL (`mustfix`/`recommended`) findings, and starting `pl_vserial` on hosted `windows-2025` (`TESTSIGNING` active, `hello_err=13`).
+- Corrected stale `10.0.28000.3231` / `1.35` / `2.35` / `InfVerif`-blocked / Linux-VM-blocked claims across `README.md`, `docs/specs/virtualization-architecture.md`, `docs/VERIFICATION.md`, `.github/workflows/release.yml`, `scripts/generate_sbom.py`, and `.inf` header comments.
+
 ## [0.1.1] - 2026-12-10
 
 Pre-1.0 hardening, NetAdapterCx ring API fix, unsigned WDK driver linking, fatal UBSan, sustained fuzzing, and workflow-built pre-release packaging.
