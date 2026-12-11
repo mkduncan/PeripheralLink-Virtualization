@@ -190,27 +190,72 @@ PY
   fi
   local member_sha
   member_sha="$(sha256sum "${bin_file}" | awk '{print $1}')"
-  local ossl_out
-  ossl_out="$(osslsigncode verify -CAfile "${MS_ROOTS_PEM}" -TSA-CAfile "${TSA_ROOTS_PEM}" -in "${bin_file}" 2>&1)" || {
-    echo "ERROR: osslsigncode verify failed for ${actual_member}:" >&2
-    echo "${ossl_out}" >&2
-    exit 1
-  }
-  if ! grep -q "Signature verification: ok" <<<"${ossl_out}"; then
-    echo "ERROR: Signature verification not ok for ${actual_member}" >&2
+  local ossl_out ossl_rc verification_mode
+  verification_mode="wall-clock"
+  ossl_rc=0
+  ossl_out="$(osslsigncode verify -CAfile "${MS_ROOTS_PEM}" -TSA-CAfile "${TSA_ROOTS_PEM}" -in "${bin_file}" 2>&1)" || ossl_rc=$?
+  if [[ "${ossl_rc}" -ne 0 ]]; then
+    if grep -q "Error: certificate has expired" <<<"${ossl_out}" && grep -q "Timestamp time:" <<<"${ossl_out}" && grep -q "CN=Microsoft Windows" <<<"${ossl_out}"; then
+      local ts_info ts_epoch ts_iso
+      ts_info="$(python3 - "${actual_member}" <<<"${ossl_out}" <<'PY'
+import datetime, re, sys
+member = sys.argv[1]
+txt = sys.stdin.read()
+m = re.search(r'^\s*Timestamp time:\s*(.+)$', txt, re.MULTILINE)
+if not m:
+    sys.stderr.write(f"ERROR: Could not parse Timestamp time for {member}\n")
+    sys.exit(1)
+raw_ts = " ".join(m.group(1).strip().split())
+dt = datetime.datetime.strptime(raw_ts, "%b %d %H:%M:%S %Y GMT").replace(tzinfo=datetime.timezone.utc)
+lo = datetime.datetime(2024, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+hi = datetime.datetime(2026, 10, 19, 18, 51, 42, tzinfo=datetime.timezone.utc)
+if not (lo <= dt <= hi):
+    sys.stderr.write(f"ERROR: Parsed Timestamp time {dt.isoformat()} outside allowed window for {member}\n")
+    sys.exit(1)
+print(f"{int(dt.timestamp())}|{dt.isoformat()}")
+PY
+)" || {
+        echo "ERROR: Timestamp extraction/window check failed for ${actual_member}:" >&2
+        echo "${ossl_out}" >&2
+        exit 1
+      }
+      ts_epoch="${ts_info%%|*}"
+      ts_iso="${ts_info#*|}"
+      verification_mode="countersigned-timestamp (${ts_iso} / epoch ${ts_epoch})"
+      ossl_rc=0
+      ossl_out="$(osslsigncode verify -CAfile "${MS_ROOTS_PEM}" -TSA-CAfile "${TSA_ROOTS_PEM}" -time "${ts_epoch}" -in "${bin_file}" 2>&1)" || ossl_rc=$?
+    fi
+  fi
+  if [[ "${ossl_rc}" -ne 0 ]]; then
+    echo "ERROR: osslsigncode verify failed for ${actual_member} (${verification_mode}):" >&2
     echo "${ossl_out}" >&2
     exit 1
   fi
-  if ! grep -qi "Microsoft" <<<"${ossl_out}"; then
-    echo "ERROR: Signer does not identify Microsoft for ${actual_member}" >&2
+  python3 - "${actual_member}" <<<"${ossl_out}" <<'PY'
+import re, sys
+member = sys.argv[1]
+txt = sys.stdin.read()
+if "Signature verification: ok" not in txt:
+    sys.stderr.write(f"ERROR: Signature verification not ok for {member}\n")
+    sys.exit(1)
+if "O=Microsoft Corporation/CN=Microsoft Windows" not in txt or "Microsoft Root Certificate Authority" not in txt:
+    sys.stderr.write(f"ERROR: Signer/root chain mismatch for {member}\n")
+    sys.exit(1)
+cur = re.findall(r'Current message digest\s*:\s*([0-9A-Fa-f]+)', txt)
+calc = re.findall(r'Calculated message digest\s*:\s*([0-9A-Fa-f]+)', txt)
+if not cur or not calc or len(cur) != len(calc) or any(a.upper() != b.upper() for a, b in zip(cur, calc)):
+    sys.stderr.write(f"ERROR: Digest mismatch in osslsigncode output for {member}\n")
+    sys.exit(1)
+PY
+  if [[ $? -ne 0 ]]; then
     echo "${ossl_out}" >&2
     exit 1
   fi
   {
-    echo "=== ${actual_member} (sha256=${member_sha}) ==="
+    echo "=== ${actual_member} (sha256=${member_sha}, mode=${verification_mode}) ==="
     echo "${ossl_out}"
   } >> "${ISO_VERIFY_LOG}"
-  echo "Verified Microsoft Authenticode signature on ${actual_member} (sha256=${member_sha})"
+  echo "Verified Microsoft Authenticode signature on ${actual_member} (sha256=${member_sha}, mode=${verification_mode})"
 }
 
 verify_iso_member "efi/boot/bootx64.efi" "bootx64"
@@ -400,7 +445,7 @@ with s:
         time.sleep(1.0)
 PY
 
-TIMEOUT_SECS=2100
+TIMEOUT_SECS=1680
 ELAPSED=0
 TIMED_OUT=0
 LAST_SER_BYTES=0
