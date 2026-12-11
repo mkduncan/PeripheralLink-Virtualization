@@ -14,12 +14,9 @@ DriverVer   = 12/07/2026,0.1.0.0
 PnpLockdown = 1
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTamd64,NTx86
+%ManufacturerName% = Standard,NTamd64
 
 [Standard.NTamd64]
-%DeviceDesc% = PlVSerial_Install, ROOT\PeripheralLink_VSerial
-
-[Standard.NTx86]
 %DeviceDesc% = PlVSerial_Install, ROOT\PeripheralLink_VSerial
 
 [PlVSerial_Install.NT]
@@ -48,7 +45,7 @@ UmdfKernelModeClientPolicy = AllowKernelModeClients
 UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
 
 [PlVSerial_WdfSection]
-UmdfLibraryVersion = 2.33.0
+UmdfLibraryVersion = 2.35.0
 ServiceBinary = %13%\pl_vserial.dll
 
 [WUDFRD_ServiceInstall]

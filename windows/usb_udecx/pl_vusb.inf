@@ -47,7 +47,7 @@ ServiceBinary = %13%\pl_vusb.sys
 KmdfService = pl_vusb, PlVUsb_WdfSection
 
 [PlVUsb_WdfSection]
-KmdfLibraryVersion = 1.33
+KmdfLibraryVersion = 1.35
 UdecxVersion       = 1.1
 
 [SourceDisksNames]

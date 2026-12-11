@@ -18,6 +18,16 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 | **v0.1.1 Release-Gate Main CI (`ci.yml`)** | `main` (`185626a`) | 3 jobs: Win2025 MSVC+WDK `/WX` Compile+Link, Linux GCC V3 PTY/veth, Linux Clang 19 ASan+Fatal UBSan + 60s `fuzz_virt_cores` | `windows-2025`, `ubuntu-24.04` | 2026-12-10 | **3 / 0 / 0 jobs** | **V3** + **WDK compile+unsigned link** | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/48487902841 |
 | **v0.1.1 Release Packaging (`release.yml`)** | `tag v0.1.1` (`185626a`) | 4 jobs: Resolve Pinned Siblings (`Contract` `v0.1.1` `8bb7423`) & CI Gate, `linux-x64` & `windows-x64` packages, build-derived CycloneDX SBOM, `SHA256SUMS.txt` + SLSA attestation, publish pre-release | `ubuntu-24.04`, `windows-2025` | 2026-12-10 | **4 / 0 / 0 jobs** (`prerelease=True`, 5 assets verified vs `SHA256SUMS.txt`, SLSA attested) | **Release (`v0.1.1`)** | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/48488635022 |
 
+### Verified Release Asset Digests (`v0.1.1`)
+
+| Asset | SHA-256 (`SHA256SUMS.txt` & GitHub Release Digest) |
+|---|---|
+| `NOTICE.txt` | `87e311740c44a21dde102ea41a329ae2f88eac991c6231140c27ad2c43a8bde1` |
+| `peripherallink-virtualization-v0.1.1-linux-x64.tar.gz` | `9b01c375121610b62890a77ba972205fae5c1e1e3c2fe615dd23e5e306cf5b47` |
+| `peripherallink-virtualization-v0.1.1-windows-x64.zip` | `cdf46689c652188717475d79bb89dca409ec2e4c8f7a4906842ac9e9dd07a1ba` |
+| `sbom-virtualization.cdx.json` | `f52ef0939a399270c039c30fe0d0f8937f15321494eadc599eddf84a10c04c48` |
+| `SHA256SUMS.txt` *(GitHub asset digest)* | `37e430ae50225616f9860c7b915b3b74f6d03b16ff490c65803ac5bb5842e790` |
+
 ---
 
 ## 2. Recorded Local Clean-Tree Verification Runs (`2026-12-07`, Commit `2a90ece`)
