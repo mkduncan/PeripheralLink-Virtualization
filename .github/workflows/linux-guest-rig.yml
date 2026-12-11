@@ -1,4 +1,4 @@
-name: Linux Guest Rig (KVM: virtme-ng, Ubuntu Cloud Image, KASAN+UBSAN+lockdep)
+name: "Linux Guest Rig (KVM - virtme-ng, Ubuntu Cloud Image, KASAN+UBSAN+lockdep)"
 
 on:
   workflow_dispatch:
