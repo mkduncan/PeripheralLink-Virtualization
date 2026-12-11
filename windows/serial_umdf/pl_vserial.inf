@@ -21,13 +21,8 @@ PnpLockdown = 1
 
 [PlVSerial_Install.NT]
 CopyFiles = UMDriverCopy
-AddProperty = PlVSerial_DeviceProperties
 Include = wudfrd.inf
 Needs = WUDFRD.NT
-
-[PlVSerial_DeviceProperties]
-; DEVPKEY_Device_BusReportedDeviceDesc (DEVPROP_TYPE_STRING = 18)
-{540b947e-8b40-45bc-a8a2-6a0b894cbda2},4,18,,%DeviceDesc%
 
 [PlVSerial_Install.NT.HW]
 Include = wudfrd.inf

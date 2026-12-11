@@ -44,11 +44,27 @@ $codeql = Resolve-CodeQlExe
 Write-Host "Using CodeQL CLI: $codeql"
 & $codeql version
 
-Write-Host "=== Downloading microsoft/windows-drivers and microsoft/cpp-queries CodeQL packs ==="
-& $codeql pack download microsoft/windows-drivers
-if ($LASTEXITCODE -ne 0) { throw "codeql pack download microsoft/windows-drivers failed" }
-& $codeql pack download microsoft/cpp-queries
-if ($LASTEXITCODE -ne 0) { throw "codeql pack download microsoft/cpp-queries failed" }
+Write-Host "=== Downloading microsoft/windows-drivers@1.10.0 and referenced packs ==="
+& $codeql pack download microsoft/windows-drivers@1.10.0 microsoft/cpp-queries@0.0.5
+if ($LASTEXITCODE -ne 0) { throw "codeql pack download microsoft/windows-drivers@1.10.0 microsoft/cpp-queries@0.0.5 failed" }
+
+$suitesDir = Join-Path $env:USERPROFILE ".codeql\packages\microsoft\windows-drivers\1.10.0\windows-driver-suites"
+if (Test-Path $suitesDir) {
+    $extraPacks = New-Object System.Collections.Generic.HashSet[string]
+    Get-ChildItem -Path $suitesDir -Filter "*.qls" | ForEach-Object {
+        $txt = Get-Content -Raw $_.FullName
+        foreach ($m in [regex]::Matches($txt, '([a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+@[0-9a-zA-Z._-]+)')) {
+            [void]$extraPacks.Add($m.Groups[1].Value)
+        }
+    }
+    foreach ($p in $extraPacks) {
+        if ($p -ne "microsoft/windows-drivers@1.10.0" -and $p -ne "microsoft/cpp-queries@0.0.5") {
+            Write-Host "Downloading suite dependency pack: $p"
+            & $codeql pack download $p
+            if ($LASTEXITCODE -ne 0) { throw "codeql pack download $p failed" }
+        }
+    }
+}
 
 if (Test-Path $DbDir) { Remove-Item -Recurse -Force $DbDir }
 $buildCmd = "msbuild `"$slnPath`" /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:1 /nr:false"
@@ -79,11 +95,11 @@ $mustfixSarif = Join-Path $ReportDir "codeql-mustfix.sarif"
 $recSarif = Join-Path $ReportDir "codeql-recommended.sarif"
 
 Write-Host "=== Analyzing with microsoft/windows-drivers:windows-driver-suites/mustfix.qls ==="
-& $codeql database analyze $DbDir "microsoft/windows-drivers:windows-driver-suites/mustfix.qls" --format=sarifv2.1.0 --output=$mustfixSarif --ram=6144 --threads=4
+& $codeql database analyze $DbDir "microsoft/windows-drivers@1.10.0:windows-driver-suites/mustfix.qls" --download --format=sarifv2.1.0 --output=$mustfixSarif --ram=6144 --threads=4
 if ($LASTEXITCODE -ne 0) { throw "codeql database analyze (mustfix.qls) failed" }
 
 Write-Host "=== Analyzing with microsoft/windows-drivers:windows-driver-suites/recommended.qls ==="
-& $codeql database analyze $DbDir "microsoft/windows-drivers:windows-driver-suites/recommended.qls" --format=sarifv2.1.0 --output=$recSarif --ram=6144 --threads=4
+& $codeql database analyze $DbDir "microsoft/windows-drivers@1.10.0:windows-driver-suites/recommended.qls" --download --format=sarifv2.1.0 --output=$recSarif --ram=6144 --threads=4
 if ($LASTEXITCODE -ne 0) { throw "codeql database analyze (recommended.qls) failed" }
 
 function Get-SarifSummary([string]$sarifPath) {
