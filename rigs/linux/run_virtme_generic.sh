@@ -48,11 +48,13 @@ cat > "$IO_DIR/guest_check.sh" <<'EOF'
 set -euo pipefail
 
 GUEST_OUT="$1"
+IO_ROOT="$(dirname "$GUEST_OUT")"
 mkdir -p "$GUEST_OUT"
 
 echo "=== Guest uname ==="
 uname -a
-dmesg | grep -q 'Hypervisor detected: KVM' || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
+dmesg > /tmp/boot-dmesg.txt
+grep -q 'Hypervisor detected: KVM' /tmp/boot-dmesg.txt || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
 
 echo "=== Running project binaries inside generic KVM guest ==="
 {
@@ -154,7 +156,7 @@ echo "VIRTME_GENERIC_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_check.sh"
 
-timeout 180s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash -c "IO_ROOT='$IO_DIR' '$IO_DIR/guest_check.sh' '$IO_DIR/out'"
+timeout 180s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/virtme-generic-result.json"

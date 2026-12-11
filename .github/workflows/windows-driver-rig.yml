@@ -73,7 +73,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $probePath = "$env:RUNNER_TEMP\win-driver-reports\wdk-toolset-probe.txt"
-          {
+          & {
             echo "=== VCTargetsPath PlatformToolsets ==="
             $vcRoot = "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets"
             if (-not (Test-Path $vcRoot)) {
@@ -83,6 +83,10 @@ jobs:
             if ($vcRoot -and (Test-Path $vcRoot)) {
               Get-ChildItem -Path $vcRoot -Directory | Select-Object -ExpandProperty Name
             }
+            echo "=== Search VS & Windows Kits for WindowsKernelModeDriver / WindowsUserModeDriver ==="
+            Get-ChildItem -Path "${env:ProgramFiles}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Windows Kits" -Recurse -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like "*WindowsKernelModeDriver*" -or $_.Name -like "*WindowsUserModeDriver*" } |
+              Select-Object -ExpandProperty FullName
             echo "=== NuGet WDK .props / .targets ==="
             Get-ChildItem -Path "$env:RUNNER_TEMP\wdk-nuget" -Recurse -Include *.props,*.targets -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
           } | Out-File -FilePath $probePath -Encoding UTF8

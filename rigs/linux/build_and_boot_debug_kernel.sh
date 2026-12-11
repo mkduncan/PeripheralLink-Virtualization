@@ -141,11 +141,13 @@ cat > "$IO_DIR/guest_debug_check.sh" <<'EOF'
 set -euo pipefail
 
 GUEST_OUT="$1"
+IO_ROOT="$(dirname "$GUEST_OUT")"
 mkdir -p "$GUEST_OUT"
 
 echo "=== Debug kernel guest uname ==="
 uname -a
-dmesg | grep -q 'Hypervisor detected: KVM' || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
+dmesg > /tmp/boot-dmesg.txt
+grep -q 'Hypervisor detected: KVM' /tmp/boot-dmesg.txt || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
 
 echo "=== Running project binaries inside KASAN+UBSAN+lockdep KVM guest ==="
 {
@@ -247,7 +249,7 @@ echo "DEBUG_KERNEL_BOOT_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_debug_check.sh"
 
-timeout 180s vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash -c "IO_ROOT='$IO_DIR' '$IO_DIR/guest_debug_check.sh' '$IO_DIR/out'"
+timeout 180s vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/debug-kernel-result.json"
