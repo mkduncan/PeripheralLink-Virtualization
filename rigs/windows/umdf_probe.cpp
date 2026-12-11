@@ -51,27 +51,25 @@ static std::string json_escape(const std::string& s) {
     return out;
 }
 
-static std::string find_device_interface(const GUID& ifaceGuid) {
-    HDEVINFO hInfo = SetupDiGetClassDevsW(&ifaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (hInfo == INVALID_HANDLE_VALUE) return {};
+static std::string find_device_interface_for_instance(const GUID& ifaceGuid, const wchar_t* deviceInstanceId) {
+    if (!deviceInstanceId || !*deviceInstanceId) return {};
+    ULONG listLen = 0;
+    CONFIGRET cr = CM_Get_Device_Interface_List_SizeW(
+        &listLen,
+        const_cast<LPGUID>(&ifaceGuid),
+        const_cast<DEVINSTID_W>(deviceInstanceId),
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    if (cr != CR_SUCCESS || listLen <= 1) return {};
 
-    SP_DEVICE_INTERFACE_DATA ifData{};
-    ifData.cbSize = sizeof(ifData);
-    std::string found;
-    if (SetupDiEnumDeviceInterfaces(hInfo, nullptr, &ifaceGuid, 0, &ifData)) {
-        DWORD reqSize = 0;
-        SetupDiGetDeviceInterfaceDetailW(hInfo, &ifData, nullptr, 0, &reqSize, nullptr);
-        if (reqSize > 0) {
-            std::vector<uint8_t> buf(reqSize, 0);
-            auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
-            detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-            if (SetupDiGetDeviceInterfaceDetailW(hInfo, &ifData, detail, reqSize, nullptr, nullptr)) {
-                found = utf8_from_wide(detail->DevicePath);
-            }
-        }
-    }
-    SetupDiDestroyDeviceInfoList(hInfo);
-    return found;
+    std::vector<wchar_t> listBuf(listLen, L'\0');
+    cr = CM_Get_Device_Interface_ListW(
+        const_cast<LPGUID>(&ifaceGuid),
+        const_cast<DEVINSTID_W>(deviceInstanceId),
+        listBuf.data(),
+        listLen,
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+    if (cr != CR_SUCCESS || listBuf[0] == L'\0') return {};
+    return utf8_from_wide(listBuf.data());
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -129,6 +127,21 @@ int wmain(int argc, wchar_t** argv) {
         nullptr, hwId, infPath, INSTALLFLAG_FORCE, &rebootRequired);
     DWORD updateErr = updated ? ERROR_SUCCESS : GetLastError();
 
+    BOOL diInstallOk = FALSE;
+    DWORD diInstallErr = 0;
+    BOOL diReboot = FALSE;
+    if (!updated) {
+        diInstallOk = DiInstallDevice(nullptr, hDevInfo, &devInfoData, nullptr, 0, &diReboot);
+        diInstallErr = diInstallOk ? ERROR_SUCCESS : GetLastError();
+        if (diReboot) {
+            rebootRequired = TRUE;
+        }
+    }
+
+    if (updated || diInstallOk) {
+        Sleep(1000);
+    }
+
     ULONG dnStatus = 0;
     ULONG dnProblem = 0;
     CONFIGRET cr = CM_Get_DevNode_Status(&dnStatus, &dnProblem, devInfoData.DevInst, 0);
@@ -137,8 +150,8 @@ int wmain(int argc, wchar_t** argv) {
     CM_Get_Device_IDW(devInfoData.DevInst, instIdW, MAX_DEVICE_ID_LEN, 0);
     std::string instId = utf8_from_wide(instIdW);
 
-    std::string ctlPath = find_device_interface(GUID_DEVINTERFACE_PL_VSERIAL_CTL);
-    std::string comportPath = find_device_interface(PL_GUID_DEVINTERFACE_COMPORT);
+    std::string ctlPath = find_device_interface_for_instance(GUID_DEVINTERFACE_PL_VSERIAL_CTL, instIdW);
+    std::string comportPath = find_device_interface_for_instance(PL_GUID_DEVINTERFACE_COMPORT, instIdW);
     bool helloOk = false;
     DWORD helloErr = 0;
 
@@ -213,11 +226,14 @@ int wmain(int argc, wchar_t** argv) {
 
     std::printf(
         "{\"created\":true,\"instance_id\":\"%s\",\"update_driver_ok\":%s,\"update_driver_err\":%lu,"
+        "\"di_install_ok\":%s,\"di_install_err\":%lu,"
         "\"reboot_required\":%s,\"cm_ret\":%lu,\"devnode_status\":%lu,\"problem_number\":%lu,"
         "\"ctl_interface_found\":%s,\"comport_interface_found\":%s,\"hello_ok\":%s,\"hello_err\":%lu}\n",
         json_escape(instId).c_str(),
         updated ? "true" : "false",
         updateErr,
+        diInstallOk ? "true" : "false",
+        diInstallErr,
         rebootRequired ? "true" : "false",
         static_cast<unsigned long>(cr),
         static_cast<unsigned long>(dnStatus),

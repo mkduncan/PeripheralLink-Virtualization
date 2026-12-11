@@ -180,6 +180,20 @@ typedef struct _PL_VNET_CTL_CTX {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_WDF_CTX, PlVNetGetContext)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_CTL_CTX, PlVNetGetCtlContext)
 
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
+static EVT_WDF_DEVICE_SURPRISE_REMOVAL EvtDeviceSurpriseRemoval;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtDeviceCleanup;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtCtlIoDeviceControl;
+static EVT_NET_ADAPTER_CREATE_TXQUEUE EvtAdapterCreateTxQueue;
+static EVT_NET_ADAPTER_CREATE_RXQUEUE EvtAdapterCreateRxQueue;
+static EVT_PACKET_QUEUE_ADVANCE EvtTxQueueAdvance;
+static EVT_PACKET_QUEUE_ADVANCE EvtRxQueueAdvance;
+static EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED EvtPacketQueueSetNotificationEnabled;
+static EVT_PACKET_QUEUE_CANCEL EvtTxQueueCancel;
+static EVT_PACKET_QUEUE_CANCEL EvtRxQueueCancel;
+
 /*
  * NetAdapterCx datapath stub: currently drains and drops TX/RX packet rings
  * (setting `pkt->Ignore = 1` and advancing `BeginIndex = EndIndex`) pending
@@ -196,27 +210,33 @@ static VOID PlVNetDrainRings(const NET_RING_COLLECTION* rings) {
     fr->BeginIndex = fr->EndIndex;
 }
 
+_Use_decl_annotations_
 static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
     PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
 }
 
+_Use_decl_annotations_
 static VOID EvtRxQueueAdvance(NETPACKETQUEUE PacketQueue) {
     PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
 }
 
+_Use_decl_annotations_
 static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOOLEAN NotificationEnabled) {
     UNREFERENCED_PARAMETER(PacketQueue);
     UNREFERENCED_PARAMETER(NotificationEnabled);
 }
 
+_Use_decl_annotations_
 static VOID EvtTxQueueCancel(NETPACKETQUEUE PacketQueue) {
     PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
 }
 
+_Use_decl_annotations_
 static VOID EvtRxQueueCancel(NETPACKETQUEUE PacketQueue) {
     PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQueueInit) {
     UNREFERENCED_PARAMETER(Adapter);
     NET_PACKET_QUEUE_CONFIG qCfg;
@@ -229,6 +249,7 @@ static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQ
     return NetTxQueueCreate(TxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &txQueue);
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtAdapterCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT* RxQueueInit) {
     UNREFERENCED_PARAMETER(Adapter);
     NET_PACKET_QUEUE_CONFIG qCfg;
@@ -260,6 +281,7 @@ static VOID PlVNetApplyLinkState(NETADAPTER Adapter, bool LinkUp, uint32_t Speed
     NetAdapterSetLinkState(Adapter, &linkState);
 }
 
+_Use_decl_annotations_
 static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                   size_t OutputBufferLength, size_t InputBufferLength,
                                   ULONG IoControlCode) {
@@ -318,6 +340,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
                                          WDFCMRESLIST ResourcesRaw,
                                          WDFCMRESLIST ResourcesTranslated) {
@@ -347,6 +370,7 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     return NetAdapterStart(ctx->Adapter);
 }
 
+_Use_decl_annotations_
 static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     PPL_VNET_WDF_CTX ctx = PlVNetGetContext(Device);
     NETADAPTER adapter = NULL;
@@ -361,6 +385,7 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     }
 }
 
+_Use_decl_annotations_
 static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
     PPL_VNET_WDF_CTX ctx = PlVNetGetContext(device);
@@ -423,6 +448,7 @@ static NTSTATUS PlVNetCreateControlDevice(WDFDRIVER Driver, WDFDEVICE AdapterDev
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES attrs;
@@ -484,6 +510,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG cfg;
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDriverDeviceAdd);

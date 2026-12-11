@@ -49,9 +49,10 @@
       <ExceptionHandling>false</ExceptionHandling>
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);UDECX_VERSION_MAJOR=$(PlUdeMajor);UDECX_VERSION_MINOR=$(PlUdeMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets /external:W0 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /external:W0 /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
       <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
     </ClCompile>
     <Link>
@@ -75,9 +76,10 @@
       <ExceptionHandling>false</ExceptionHandling>
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);UDECX_VERSION_MAJOR=$(PlUdeMajor);UDECX_VERSION_MINOR=$(PlUdeMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets /external:W0 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /external:W0 /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
       <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
     </ClCompile>
     <Link>

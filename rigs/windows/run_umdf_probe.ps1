@@ -75,14 +75,21 @@ finally {
 
 $installedToStore = [bool]$installedStoreInf
 $deviceStarted = $false
-if ($probeObj -and $probeObj.created -and $probeObj.update_driver_ok -and ($probeObj.problem_number -eq 0)) {
+if ($probeObj -and $probeObj.created -and ($probeObj.update_driver_ok -or $probeObj.di_install_ok) -and (($probeObj.devnode_status -band 0x0A) -eq 0x0A) -and ($probeObj.problem_number -eq 0)) {
     $deviceStarted = $true
+}
+
+$setupApiLog = Join-Path $env:SystemRoot "INF\setupapi.dev.log"
+$setupApiTailPath = Join-Path $ReportDir "setupapi-dev-tail.log"
+if (Test-Path $setupApiLog) {
+    Get-Content -Path $setupApiLog -Tail 150 -ErrorAction SilentlyContinue | Set-Content -Path $setupApiTailPath -Encoding UTF8
 }
 
 $report = [PSCustomObject]@{
     os_caption           = $os.Caption
     os_version           = $os.Version
     os_build             = $os.BuildNumber
+    system_start_options = "$startOpts"
     testsigning_enabled  = $testSigningOn
     pnputil_exit         = $pnputilExit
     installed_to_store   = $installedToStore
@@ -98,6 +105,7 @@ $txtPath = Join-Path $ReportDir "umdf-probe.txt"
 $report | ConvertTo-Json -Depth 6 | Set-Content -Path $jsonPath -Encoding UTF8
 $txtBody = @"
 OS: $($os.Caption) ($($os.Version) build $($os.BuildNumber))
+SystemStartOptions: $startOpts
 Test-signing enabled on runner: $testSigningOn
 pnputil /add-driver exit: $pnputilExit
 Installed to driver store: $installedToStore ($installedStoreInf)
