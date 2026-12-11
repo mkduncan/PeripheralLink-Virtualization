@@ -34,7 +34,11 @@ $allDrivers = @(
 )
 
 if ($OnlyDrivers.Count -gt 0) {
-    $allDrivers = @($allDrivers | Where-Object { $OnlyDrivers -contains $_.name })
+    $wantedDrivers = @($OnlyDrivers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $allDrivers = @($allDrivers | Where-Object { $wantedDrivers -contains $_.name })
+    if ($allDrivers.Count -eq 0) {
+        throw "No matching drivers found for OnlyDrivers='$($OnlyDrivers -join ',')'"
+    }
 }
 
 $certDir = Join-Path $env:RUNNER_TEMP "pl-ephemeral-cert"
@@ -212,7 +216,7 @@ finally {
     if (-not $KeepSignedPackages -and -not $SkipSigning) {
         if (Test-Path $PackageOutDir) { Remove-Item -Recurse -Force $PackageOutDir -ErrorAction SilentlyContinue }
         if (Test-Path $certDir) { Remove-Item -Recurse -Force $certDir -ErrorAction SilentlyContinue }
-    } elseif (Test-Path $certDir) {
+    } elseif ($SkipSigning -and (Test-Path $certDir)) {
         Remove-Item -Recurse -Force $certDir -ErrorAction SilentlyContinue
     }
 }

@@ -77,6 +77,15 @@ jobs:
             /link setupapi.lib newdev.lib cfgmgr32.lib
           $toolsMeta = Get-Content -Raw "$env:RUNNER_TEMP\wdk-nuget\wdk-tools.json" | ConvertFrom-Json
           Copy-Item -Path $toolsMeta.signtool -Destination "$stageRoot\tools\signtool.exe" -Force
+          foreach ($req in @(
+            "$stageRoot\drivers\pl_vhid\pl_vhid.inf",
+            "$stageRoot\drivers\pl_vnet\pl_vnet.inf",
+            "$stageRoot\drivers\pl_vusb\pl_vusb.inf",
+            "$stageRoot\tools\guest_driver_test.exe",
+            "$stageRoot\tools\signtool.exe"
+          )) {
+            if (-not (Test-Path $req)) { throw "Missing staged file: $req" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-guest-unsigned-stage
