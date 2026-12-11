@@ -68,7 +68,6 @@ if [[ ! -e /dev/kvm ]]; then
   echo "ERROR: /dev/kvm is absent on runner" >&2
   exit 1
 fi
-sudo chmod 666 /dev/kvm
 
 echo "=== Installing QEMU, OVMF, genisoimage, mtools, p7zip-full ==="
 sudo apt-get update -qq
@@ -177,6 +176,86 @@ SERIAL_LOG="${RESULTS_DIR}/guest-serial.log"
 : > "${SERIAL_LOG}"
 QMP_SOCK="${WORKDIR}/qmp.sock"
 
+capture_qmp_png() {
+  local out_png="$1"
+  local ppm_path="${WORKDIR}/screen.ppm"
+  rm -f "${ppm_path}"
+  python3 - "${QMP_SOCK}" "${ppm_path}" "${out_png}" <<'PY' || true
+import json, os, socket, struct, sys, time, zlib
+
+sock_path, ppm_path, out_png = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(sock_path):
+    sys.exit(0)
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+s.connect(sock_path)
+with s:
+    f = s.makefile("rwb", buffering=0)
+    f.readline()
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.readline()
+    cmd = json.dumps({"execute": "screendump", "arguments": {"filename": ppm_path}}).encode("utf-8") + b"\n"
+    f.write(cmd)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        line = f.readline()
+        if not line:
+            break
+        msg = json.loads(line.decode("utf-8"))
+        if "return" in msg or "error" in msg:
+            break
+
+if not os.path.exists(ppm_path):
+    sys.exit(0)
+
+raw = open(ppm_path, "rb").read()
+tokens = []
+i = 0
+n = len(raw)
+while len(tokens) < 4 and i < n:
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    if i < n and raw[i] == ord("#"):
+        while i < n and raw[i] != ord("\n"):
+            i += 1
+        continue
+    start = i
+    while i < n and raw[i] not in b" \t\r\n#":
+        i += 1
+    if i > start:
+        tokens.append(raw[start:i].decode("ascii"))
+i += 1
+if len(tokens) < 4 or tokens[0] != "P6":
+    sys.exit(0)
+w, h = int(tokens[1]), int(tokens[2])
+pixels = raw[i:i + w * h * 3]
+if len(pixels) < w * h * 3:
+    sys.exit(0)
+
+stride = w * 3
+scanlines = bytearray()
+for y in range(h):
+    scanlines.append(0)
+    scanlines.extend(pixels[y * stride:(y + 1) * stride])
+
+def png_chunk(tag, payload):
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+idat = zlib.compress(bytes(scanlines), level=6)
+png_bytes = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b"")
+tmp_png = out_png + ".tmp"
+open(tmp_png, "wb").write(png_bytes)
+os.replace(tmp_png, out_png)
+PY
+  rm -f "${ppm_path}" 2>/dev/null || true
+}
+
+# Re-apply /dev/kvm permissions AFTER apt-get (installing qemu resets udev permissions on /dev/kvm)
+sudo chmod 666 /dev/kvm
+ls -la /dev/kvm
+
 echo "=== Booting Windows Server 2025 Evaluation Guest under KVM ==="
 qemu-system-x86_64 \
   -machine q35,accel=kvm \
@@ -251,6 +330,7 @@ echo "=== Waiting up to ${TIMEOUT_SECS}s for unattended install + 2 reboots + Dr
 while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if [[ "${ELAPSED}" -ge "${TIMEOUT_SECS}" ]]; then
     TIMED_OUT=1
+    capture_qmp_png "${RESULTS_DIR}/screen-timeout.png"
     echo "ERROR: Guest exceeded ${TIMEOUT_SECS}s timeout; shutting down QEMU" >&2
     kill "${QEMU_PID}" 2>/dev/null || true
     sleep 3
@@ -263,6 +343,9 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     qcow_mb="$(du -m "${SYS_DISK}" 2>/dev/null | cut -f1 || echo 0)"
     ser_bytes="$(stat -c%s "${SERIAL_LOG}" 2>/dev/null || echo 0)"
     echo "  elapsed=${ELAPSED}s qcow2=${qcow_mb}MB serial=${ser_bytes}B"
+  fi
+  if (( ELAPSED % 300 == 0 )); then
+    capture_qmp_png "${RESULTS_DIR}/screen-latest.png"
   fi
 done
 
