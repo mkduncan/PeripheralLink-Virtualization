@@ -51,6 +51,18 @@ static std::string json_escape(const std::string& s) {
     return out;
 }
 
+static bool ends_with_control(const std::string& s) {
+    const std::string suffix = "\\control";
+    if (s.size() < suffix.size()) return false;
+    size_t offset = s.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[offset + i]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (static_cast<char>(c) != suffix[i]) return false;
+    }
+    return true;
+}
+
 static std::string find_device_interface_for_instance(const GUID& ifaceGuid, const wchar_t* deviceInstanceId) {
     if (!deviceInstanceId || !*deviceInstanceId) return {};
     ULONG listLen = 0;
@@ -156,7 +168,7 @@ int wmain(int argc, wchar_t** argv) {
     DWORD helloErr = 0;
 
     if (!ctlPath.empty()) {
-        std::string fullCtl = ctlPath + "\\Control";
+        std::string fullCtl = ends_with_control(ctlPath) ? ctlPath : (ctlPath + "\\Control");
         int wlen = MultiByteToWideChar(CP_UTF8, 0, fullCtl.c_str(), -1, nullptr, 0);
         std::wstring fullCtlW(static_cast<size_t>(wlen), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, fullCtl.c_str(), -1, fullCtlW.data(), wlen);
@@ -228,7 +240,9 @@ int wmain(int argc, wchar_t** argv) {
         "{\"created\":true,\"instance_id\":\"%s\",\"update_driver_ok\":%s,\"update_driver_err\":%lu,"
         "\"di_install_ok\":%s,\"di_install_err\":%lu,"
         "\"reboot_required\":%s,\"cm_ret\":%lu,\"devnode_status\":%lu,\"problem_number\":%lu,"
-        "\"ctl_interface_found\":%s,\"comport_interface_found\":%s,\"hello_ok\":%s,\"hello_err\":%lu}\n",
+        "\"ctl_interface_found\":%s,\"comport_interface_found\":%s,"
+        "\"ctl_path\":\"%s\",\"comport_path\":\"%s\","
+        "\"hello_ok\":%s,\"hello_err\":%lu}\n",
         json_escape(instId).c_str(),
         updated ? "true" : "false",
         updateErr,
@@ -240,6 +254,8 @@ int wmain(int argc, wchar_t** argv) {
         static_cast<unsigned long>(dnProblem),
         ctlPath.empty() ? "false" : "true",
         comportPath.empty() ? "false" : "true",
+        json_escape(ctlPath).c_str(),
+        json_escape(comportPath).c_str(),
         helloOk ? "true" : "false",
         helloErr);
     return 0;
