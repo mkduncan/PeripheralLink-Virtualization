@@ -1,4 +1,4 @@
-name: "Windows Driver Packaging, Static Analysis & UMDF Probe"
+name: "Windows Driver Build, Packaging, Analysis & Hosted Load Rig"
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   msbuild-package-and-static-analysis:
-    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat + CodeQL
+    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat/signtool + CodeQL
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
@@ -40,8 +40,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\win-driver-reports" | Out-Null
+          $buildLogPath = "$env:RUNNER_TEMP\win-driver-reports\msbuild-build.log"
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false 2>&1 | Tee-Object -FilePath $buildLogPath
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild driver build failed with exit code $LASTEXITCODE" }
           $expOut = (dumpbin /EXPORTS PeripheralLink-Virtualization\windows\out\x64\Release\pl_vserial\pl_vserial.dll | Out-String)
           Write-Host $expOut
           if ($expOut -notmatch "FxDriverEntryUm") { throw "pl_vserial.dll does not export FxDriverEntryUm" }
@@ -68,6 +70,31 @@ jobs:
           $ErrorActionPreference = 'Stop'
           powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_codeql_drivers.ps1 `
             -ReportDir "$env:RUNNER_TEMP\win-driver-reports"
+      - name: Probe WDK Driver PlatformToolsets Availability
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probePath = "$env:RUNNER_TEMP\win-driver-reports\wdk-toolset-probe.txt"
+          & {
+            echo "=== VCTargetsPath PlatformToolsets ==="
+            $vcRoot = "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets"
+            if (-not (Test-Path $vcRoot)) {
+              $vcRoot = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Directory -Filter "PlatformToolsets" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            }
+            echo "VCTargets PlatformToolsets dir: $vcRoot"
+            if ($vcRoot -and (Test-Path $vcRoot)) {
+              Get-ChildItem -Path $vcRoot -Directory | Select-Object -ExpandProperty Name
+            }
+            echo "=== Search VS & Windows Kits for WindowsKernelModeDriver / WindowsUserModeDriver ==="
+            Get-ChildItem -Path "${env:ProgramFiles}\Microsoft Visual Studio", "${env:ProgramFiles(x86)}\Windows Kits" -Recurse -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like "*WindowsKernelModeDriver*" -or $_.Name -like "*WindowsUserModeDriver*" } |
+              Select-Object -ExpandProperty FullName
+            echo "=== Microsoft.DriverKit.Build.Tasks DLLs ==="
+            Get-ChildItem -Path "$env:RUNNER_TEMP\wdk-nuget", "${env:ProgramFiles(x86)}\Windows Kits\10" -Recurse -Filter "Microsoft.DriverKit.Build.Tasks*.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            echo "=== NuGet WDK .props / .targets ==="
+            Get-ChildItem -Path "$env:RUNNER_TEMP\wdk-nuget" -Recurse -Include *.props,*.targets -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          } | Out-File -FilePath $probePath -Encoding UTF8
+          Get-Content $probePath
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -75,8 +102,8 @@ jobs:
           path: ${{ runner.temp }}\win-driver-reports
           retention-days: 14
 
-  umdf-hosted-probe:
-    name: UMDF 2 Hosted Runner Probe (pnputil Without Test-Signing)
+  hosted-load-pl_vserial:
+    name: "Hosted Windows 2025: pl_vserial UMDF Load & Handshake Probe (TESTSIGNING On)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -103,44 +130,116 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           msbuild PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild /nr:false
           $expOut = (dumpbin /EXPORTS PeripheralLink-Virtualization\windows\out\x64\Release\pl_vserial\pl_vserial.dll | Out-String)
-          Write-Host $expOut
           if ($expOut -notmatch "FxDriverEntryUm") { throw "pl_vserial.dll does not export FxDriverEntryUm" }
-      - name: Stage & Throwaway Test-Sign pl_vserial Package
+      - name: Stage, Ephemeral Test-Sign & Verify pl_vserial Package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
             -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
             -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
-            -PackageOutDir "$env:RUNNER_TEMP\umdf-probe-pkg" `
-            -ReportDir "$env:RUNNER_TEMP\umdf-probe-reports" `
+            -PackageOutDir "$env:RUNNER_TEMP\hosted-vserial-pkg" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vserial-reports" `
             -OnlyDrivers pl_vserial `
             -KeepSignedPackages
-      - name: Build umdf_probe.exe Helper
+      - name: Build hosted_driver_load.exe Helper (/MT)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cl /nologo /c /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
-            /Fo"$env:RUNNER_TEMP\pl_contract_wire_probe.obj"
-          cl /nologo /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
-            PeripheralLink-Virtualization\rigs\windows\umdf_probe.cpp `
-            "$env:RUNNER_TEMP\pl_contract_wire_probe.obj" `
-            /Fe:"$env:RUNNER_TEMP\umdf_probe.exe" `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+            "$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj" `
+            /Fe:"$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib
-      - name: Probe pnputil & UMDF 2 Instantiation Without Test-Signing
+      - name: Load pl_vserial Under UMDF Verifier on Hosted windows-2025
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_umdf_probe.ps1 `
-            -PackageDir "$env:RUNNER_TEMP\umdf-probe-pkg\pl_vserial" `
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_hosted_driver_load.ps1 `
+            -DriverName pl_vserial `
+            -Kind umdf `
+            -PackageDir "$env:RUNNER_TEMP\hosted-vserial-pkg\pl_vserial" `
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
-            -ProbeExe "$env:RUNNER_TEMP\umdf_probe.exe" `
-            -ReportDir "$env:RUNNER_TEMP\umdf-probe-reports"
+            -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vserial-reports"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-umdf-probe-report
-          path: ${{ runner.temp }}\umdf-probe-reports
+          name: windows-hosted-load-pl_vserial-report
+          path: ${{ runner.temp }}\hosted-vserial-reports
+          retention-days: 14
+
+  hosted-load-pl_vhid:
+    name: "Hosted Windows 2025: pl_vhid KMDF Load, Framework Verifier & Driver Verifier"
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build pl_vhid KMDF Driver via MSBuild
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\hid_vhf\pl_vhid.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild /nr:false
+      - name: Stage, Ephemeral Test-Sign & Verify pl_vhid Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$env:RUNNER_TEMP\hosted-vhid-pkg" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vhid-reports" `
+            -OnlyDrivers pl_vhid `
+            -KeepSignedPackages
+      - name: Build hosted_driver_load.exe Helper (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+            "$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj" `
+            /Fe:"$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
+            /link setupapi.lib newdev.lib cfgmgr32.lib
+      - name: Load pl_vhid Under KMDF Verifier & Live Driver Verifier on Hosted windows-2025
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_hosted_driver_load.ps1 `
+            -DriverName pl_vhid `
+            -Kind kmdf `
+            -PackageDir "$env:RUNNER_TEMP\hosted-vhid-pkg\pl_vhid" `
+            -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
+            -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vhid-reports" `
+            -RequireHelloOk `
+            -RequireVerifierCounters
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-hosted-load-pl_vhid-report
+          path: ${{ runner.temp }}\hosted-vhid-reports
           retention-days: 14

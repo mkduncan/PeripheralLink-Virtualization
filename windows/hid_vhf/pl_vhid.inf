@@ -1,6 +1,6 @@
 ;
 ; PeripheralLink Virtual HID Device Driver (KMDF + VHF)
-; Target Fidelity V3 (driver not yet loaded): Virtual HID device directly under hidclass.sys via vhf.sys.
+; Virtual HID device directly under hidclass.sys via vhf.sys (KMDF + VHF).
 ; NOT USB host controller emulation (use pl_vusb UdeCx for Fidelity V4 USB HID).
 ; pid.codes private test ID VID 0x1209 / PID 0x0006 (for private testing only; not unique; never for physical hardware).
 ; Install ONLY inside disposable Windows VMs with test-signing enabled.

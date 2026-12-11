@@ -423,13 +423,12 @@ PlContractStatus pl_vhid_core_handle_frame(PlVHidCoreState* st,
  * Compiled when WDK 10.0.26100+ with VHF (`vhf.h`) is installed (`PL_BUILD_WDK_KMDF`).
  *
  * IRQL & Security Invariants:
- *   - Control device enforces restrictive SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`.
+ *   - Restrictive SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` is enforced on the PnP device stack via `pl_vhid.inf` (`HKR,,Security`).
  *   - Spinlocks are NEVER held across `VhfReadReportSubmit`, `VhfAsyncOperationComplete`,
  *     or `WdfRequestCompleteWithInformation`.
  */
 #include <ntddk.h>
 #include <wdf.h>
-#include <wdmsec.h>
 #include <vhf.h>
 #include <initguid.h>
 
@@ -660,7 +659,6 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
 _Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
-    static const UNICODE_STRING sddlControl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device = NULL;
@@ -672,11 +670,6 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceSurpriseRemoval = EvtDeviceSurpriseRemoval;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
-
-    status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddlControl);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, PL_VHID_WDF_CTX);
     attrs.EvtCleanupCallback = EvtDeviceCleanup;

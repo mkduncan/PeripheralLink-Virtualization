@@ -159,6 +159,10 @@ ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
 set -euo pipefail
 mkdir -p /tmp/pl-guest-results
 
+sudo dmesg > /tmp/cloud-boot-dmesg.txt
+grep -q 'Hypervisor detected: KVM' /tmp/cloud-boot-dmesg.txt || { echo "ERROR: Guest dmesg does not show KVM" >&2; exit 1; }
+test "$(systemd-detect-virt)" = "kvm" || { echo "ERROR: systemd-detect-virt did not return kvm" >&2; exit 1; }
+
 /tmp/pl-guest-bundle/bin/test_virt_serial_net
 /tmp/pl-guest-bundle/bin/test_virt_usb_hid
 /tmp/pl-guest-bundle/bin/test_virt_qemu_qmp
@@ -238,6 +242,7 @@ with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "status": "pass",
         "kernel": krel,
+        "kvm_verified": True,
         "dummy_hcd_present": dummy_present,
         "modules_verified": mods,
         "checks": [
@@ -268,6 +273,7 @@ for _ in $(seq 1 30); do
     sleep 2
 done
 
+grep -q 'Hypervisor detected: KVM' "$OUT_DIR/cloud-guest-serial.log" || { echo "ERROR: cloud-guest-serial.log does not show KVM" >&2; exit 1; }
 test -f "$OUT_DIR/cloud-guest-summary.json"
 grep -q '"status": "pass"' "$OUT_DIR/cloud-guest-summary.json"
 cat "$OUT_DIR/cloud-guest-summary.json"

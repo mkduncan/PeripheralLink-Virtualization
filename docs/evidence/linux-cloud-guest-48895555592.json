@@ -1,0 +1,22 @@
+{
+  "status": "pass",
+  "kernel": "6.8.0-147-generic",
+  "kvm_verified": true,
+  "dummy_hcd_present": false,
+  "modules_verified": [
+    "libcomposite",
+    "uhid",
+    "hci_vhci",
+    "mac80211_hwsim",
+    "usbip-core",
+    "vhci-hcd"
+  ],
+  "checks": [
+    "test_virt_serial_net",
+    "test_virt_usb_hid",
+    "test_virt_qemu_qmp",
+    "pl_pty_bridge",
+    "pl_net_virt.sh demo"
+  ],
+  "dmesg_clean": true
+}
