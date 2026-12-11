@@ -361,7 +361,7 @@ static int run_verify_and_remove() {
             }
             Sleep(500);
         }
-        if (!found) {
+        if (hInfo == INVALID_HANDLE_VALUE) {
             found = find_existing_devnode(d.hwId, &hInfo, &did, &instIdW);
             if (found) {
                 cr = CM_Get_DevNode_Status(&dnStatus, &dnProblem, did.DevInst, 0);

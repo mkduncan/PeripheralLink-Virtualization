@@ -1,24 +1,5 @@
 $ErrorActionPreference = "Stop"
 
-$plioVol = $null
-for ($i = 0; $i -lt 20; $i++) {
-    $plioVol = Get-Volume -FileSystemLabel "PLIO" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($plioVol -and $plioVol.DriveLetter) { break }
-    Start-Sleep -Seconds 1
-}
-if (-not $plioVol -or -not $plioVol.DriveLetter) {
-    shutdown.exe /s /t 0
-    exit 1
-}
-
-$ioRoot = "$($plioVol.DriveLetter):"
-$resDir = Join-Path $ioRoot "results"
-New-Item -ItemType Directory -Force -Path $resDir | Out-Null
-$logPath = Join-Path $resDir "guest.log"
-$stateFile = "C:\pl_rig_state.txt"
-$oemInfsFile = "C:\pl_oem_infs.txt"
-$certThumbFile = "C:\pl_cert_thumb.txt"
-
 function Write-SerialLine([string]$line) {
     try {
         $sp = New-Object System.IO.Ports.SerialPort("COM1", 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
@@ -31,6 +12,45 @@ function Write-SerialLine([string]$line) {
     }
 }
 
+$ioRoot = $null
+for ($i = 0; $i -lt 30 -and -not $ioRoot; $i++) {
+    Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.IsOffline } | Set-Disk -IsOffline $false -ErrorAction SilentlyContinue
+    $plioVol = Get-Volume -FileSystemLabel "PLIO" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($plioVol -and $plioVol.DriveLetter) {
+        $candRoot = "$($plioVol.DriveLetter):"
+        if (Test-Path (Join-Path $candRoot "scripts\guest_bootstrap.ps1")) {
+            $ioRoot = $candRoot
+            break
+        }
+    }
+    foreach ($code in 68..90) {
+        $candRoot = "$([char]$code):"
+        if (Test-Path (Join-Path $candRoot "scripts\guest_bootstrap.ps1")) {
+            $ioRoot = $candRoot
+            break
+        }
+    }
+    if (-not $ioRoot) {
+        Start-Sleep -Seconds 1
+    }
+}
+if (-not $ioRoot) {
+    $diskInfo = (Get-Disk -ErrorAction SilentlyContinue | Out-String) -replace '\r?\n', ' | '
+    $volInfo = (Get-Volume -ErrorAction SilentlyContinue | Out-String) -replace '\r?\n', ' | '
+    Write-SerialLine "PL_GUEST_NO_PLIO disks=[$diskInfo] vols=[$volInfo]"
+    shutdown.exe /s /t 0
+    exit 1
+}
+
+$resDir = Join-Path $ioRoot "results"
+New-Item -ItemType Directory -Force -Path $resDir | Out-Null
+$logPath = Join-Path $resDir "guest.log"
+$stateFile = "C:\pl_rig_state.txt"
+$oemInfsFile = "C:\pl_oem_infs.txt"
+$certThumbFile = "C:\pl_cert_thumb.txt"
+$wrapperScript = "C:\pl_run_bootstrap.ps1"
+$taskName = "PlGuestRig"
+
 function Write-RigLog([string]$msg) {
     $line = ("[{0}] {1}" -f ([DateTime]::UtcNow.ToString("o")), $msg)
     Add-Content -Path $logPath -Value $line -Encoding UTF8
@@ -38,8 +58,71 @@ function Write-RigLog([string]$msg) {
 }
 
 function Schedule-NextRun {
-    $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Volume -FileSystemLabel PLIO | ForEach-Object { & ($_.DriveLetter + '':\scripts\guest_bootstrap.ps1'') }"'
-    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" -Name "PlGuestRig" -Value $cmd -Force
+    $wrapper = @'
+function Write-BootSerial([string]$line) {
+    try {
+        $sp = New-Object System.IO.Ports.SerialPort("COM1", 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+        $sp.Open()
+        $sp.WriteLine($line)
+        $sp.Close()
+        $sp.Dispose()
+    } catch {}
+}
+Write-BootSerial "PL_GUEST_ONSTART_WRAPPER"
+$scriptPath = $null
+for ($i = 0; $i -lt 30 -and -not $scriptPath; $i++) {
+    Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.IsOffline } | Set-Disk -IsOffline $false -ErrorAction SilentlyContinue
+    $v = Get-Volume -FileSystemLabel "PLIO" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($v -and $v.DriveLetter) {
+        $cand = "$($v.DriveLetter):\scripts\guest_bootstrap.ps1"
+        if (Test-Path $cand) { $scriptPath = $cand; break }
+    }
+    foreach ($code in 68..90) {
+        $cand = "$([char]$code):\scripts\guest_bootstrap.ps1"
+        if (Test-Path $cand) { $scriptPath = $cand; break }
+    }
+    if (-not $scriptPath) { Start-Sleep -Seconds 1 }
+}
+if ($scriptPath) {
+    & $scriptPath
+} else {
+    Write-BootSerial "PL_GUEST_ONSTART_NO_PLIO"
+    shutdown.exe /s /t 0
+}
+'@
+    Set-Content -Path $wrapperScript -Value $wrapper -Encoding UTF8
+    $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $wrapperScript"
+    $schOut = (& schtasks.exe /Create /F /TN $taskName /SC ONSTART /RU "SYSTEM" /RL HIGHEST /TR $tr 2>&1 | Out-String)
+    Write-RigLog "schtasks /Create exit=$LASTEXITCODE out=$($schOut.Trim())"
+    if ($LASTEXITCODE -ne 0) {
+        throw "schtasks /Create failed (exit=$LASTEXITCODE): $schOut"
+    }
+}
+
+function Remove-NextRun {
+    try {
+        $delOut = (& schtasks.exe /Delete /F /TN $taskName 2>&1 | Out-String)
+        Write-RigLog "schtasks /Delete exit=$LASTEXITCODE out=$($delOut.Trim())"
+    } catch {}
+    if (Test-Path $wrapperScript) { Remove-Item -Force $wrapperScript -ErrorAction SilentlyContinue }
+}
+
+function Collect-GuestDiagnostics([string]$outDir) {
+    try {
+        $setupLog = Join-Path $env:SystemRoot "INF\setupapi.dev.log"
+        if (Test-Path $setupLog) {
+            Get-Content -Path $setupLog -Tail 300 -ErrorAction SilentlyContinue | Set-Content -Path (Join-Path $outDir "setupapi.dev.tail.log") -Encoding UTF8
+        }
+    } catch {}
+    try {
+        $evs = Get-WinEvent -LogName System -MaxEvents 200 -ErrorAction SilentlyContinue | Where-Object { $_.Level -le 3 } | Select-Object -First 60
+        $lines = foreach ($ev in $evs) {
+            "[{0:o}] Level={1} Id={2} Provider={3}: {4}" -f $ev.TimeCreated, $ev.LevelDisplayName, $ev.Id, $ev.ProviderName, ($ev.Message -replace '\r?\n', ' ')
+        }
+        if ($lines) {
+            Set-Content -Path (Join-Path $outDir "system-events.txt") -Value $lines -Encoding UTF8
+        }
+    } catch {}
 }
 
 function Flush-PlioVolume {
@@ -120,12 +203,12 @@ try {
                 -Type CodeSigningCert `
                 -Subject "CN=PeripheralLink Guest Throwaway Test Cert" `
                 -KeyExportPolicy Exportable `
-                -CertStoreLocation "Cert:\CurrentUser\My" `
+                -CertStoreLocation "Cert:\LocalMachine\My" `
                 -NotAfter (Get-Date).AddHours(4)
             $certThumb = $cert.Thumbprint
-            Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $pfxPath -Password $secPass | Out-Null
-            Export-Certificate -Cert "Cert:\CurrentUser\My\$certThumb" -FilePath $cerPath | Out-Null
-            Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force
+            Export-PfxCertificate -Cert "Cert:\LocalMachine\My\$certThumb" -FilePath $pfxPath -Password $secPass | Out-Null
+            Export-Certificate -Cert "Cert:\LocalMachine\My\$certThumb" -FilePath $cerPath | Out-Null
+            Remove-Item "Cert:\LocalMachine\My\$certThumb" -Force
             Set-Content -Path $certThumbFile -Value $certThumb -Encoding ASCII
 
             Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
@@ -143,6 +226,9 @@ try {
             }
         }
         finally {
+            if ($certThumb -and (Test-Path "Cert:\LocalMachine\My\$certThumb")) {
+                Remove-Item "Cert:\LocalMachine\My\$certThumb" -Force -ErrorAction SilentlyContinue
+            }
             if (Test-Path $certWork) { Remove-Item -Recurse -Force $certWork -ErrorAction SilentlyContinue }
         }
 
@@ -260,6 +346,8 @@ try {
             error               = ""
         }
         $summary | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $resDir "guest-summary.json") -Encoding UTF8
+        Collect-GuestDiagnostics $resDir
+        Remove-NextRun
         Write-RigLog "PL_GUEST_RIG_COMPLETE status=$($summary.status) bugcheck=$bugcheckDetected verifier=$verifierActive"
         Flush-PlioVolume
         shutdown.exe /s /t 0
@@ -272,6 +360,8 @@ try {
 catch {
     $errMsg = $_.Exception.Message
     Write-RigLog "PL_GUEST_RIG_ERROR stage=${stage}: $errMsg"
+    Collect-GuestDiagnostics $resDir
+    Remove-NextRun
     $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
     $summary = [PSCustomObject]@{
         status              = "fail"

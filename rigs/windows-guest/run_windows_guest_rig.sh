@@ -42,7 +42,8 @@ pick_workdir_base() {
 
 WORK_BASE="$(pick_workdir_base)"
 WORKDIR="${WORK_BASE}/pl-win-guest-$$"
-mkdir -p "${WORKDIR}"
+sudo mkdir -p "${WORKDIR}"
+sudo chown "$(id -u):$(id -g)" "${WORKDIR}"
 
 cleanup() {
   set +e
@@ -71,7 +72,7 @@ sudo chmod 666 /dev/kvm
 
 echo "=== Installing QEMU, OVMF, genisoimage, mtools, p7zip-full ==="
 sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf genisoimage mtools p7zip-full dosfstools curl python3
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf genisoimage mtools p7zip-full dosfstools fdisk curl python3
 
 OVMF_CODE="$(find /usr/share/OVMF -maxdepth 2 -type f -name 'OVMF_CODE*.fd' ! -iname '*secboot*' ! -iname '*ms*' ! -iname '*snakeoil*' | sort -r | head -n1 || true)"
 OVMF_VARS="$(find /usr/share/OVMF -maxdepth 2 -type f -name 'OVMF_VARS*.fd' ! -iname '*secboot*' ! -iname '*ms*' ! -iname '*snakeoil*' | sort -r | head -n1 || true)"
@@ -112,12 +113,25 @@ WINPE_DRV_DIR="${OEM_DIR}/\$WinpeDriver\$"
 mkdir -p "${WINPE_DRV_DIR}/vioscsi" "${WINPE_DRV_DIR}/viostor" "${WINPE_DRV_DIR}/NetKVM"
 
 echo "=== Extracting Windows Server 2025 (2k25 amd64) VirtIO drivers ==="
-7z x -y "-o${WINPE_DRV_DIR}/vioscsi" "${VIRTIO_ISO}" "vioscsi/2k25/amd64/*" >/dev/null || \
-  7z x -y "-o${WINPE_DRV_DIR}/vioscsi" "${VIRTIO_ISO}" "vioscsi/2k22/amd64/*" >/dev/null
-7z x -y "-o${WINPE_DRV_DIR}/viostor" "${VIRTIO_ISO}" "viostor/2k25/amd64/*" >/dev/null || \
-  7z x -y "-o${WINPE_DRV_DIR}/viostor" "${VIRTIO_ISO}" "viostor/2k22/amd64/*" >/dev/null
-7z x -y "-o${WINPE_DRV_DIR}/NetKVM" "${VIRTIO_ISO}" "NetKVM/2k25/amd64/*" >/dev/null || \
-  7z x -y "-o${WINPE_DRV_DIR}/NetKVM" "${VIRTIO_ISO}" "NetKVM/2k22/amd64/*" >/dev/null
+extract_virtio_drv() {
+  local drv_name="$1"
+  local dst_dir="${WINPE_DRV_DIR}/${drv_name}"
+  7z e -y "-o${dst_dir}" "${VIRTIO_ISO}" "${drv_name}/2k25/amd64/*" >/dev/null || true
+  if ! find "${dst_dir}" -maxdepth 1 -iname '*.inf' | grep -q .; then
+    rm -f "${dst_dir}"/* 2>/dev/null || true
+    7z e -y "-o${dst_dir}" "${VIRTIO_ISO}" "${drv_name}/2k22/amd64/*" >/dev/null || true
+  fi
+  if ! find "${dst_dir}" -maxdepth 1 -iname '*.inf' | grep -q .; then
+    echo "ERROR: No .inf found for VirtIO driver ${drv_name} under 2k25/amd64 or 2k22/amd64" >&2
+    7z l "${VIRTIO_ISO}" | head -n 80 >&2 || true
+    exit 1
+  fi
+}
+
+extract_virtio_drv "vioscsi"
+extract_virtio_drv "viostor"
+extract_virtio_drv "NetKVM"
+find "${WINPE_DRV_DIR}" -type f | sort
 rm -f "${VIRTIO_ISO}"
 
 ADMIN_PW="$(python3 -c 'import secrets, string; alpha = string.ascii_letters + string.digits; print("Pl!" + "".join(secrets.choice(alpha) for _ in range(18)) + "9#")')"
@@ -132,7 +146,8 @@ PY
 unset ADMIN_PW
 
 OEM_ISO="${WORKDIR}/oemdrv.iso"
-genisoimage -quiet -J -r -V "OEMDRV" -o "${OEM_ISO}" "${OEM_DIR}"
+genisoimage -quiet -iso-level 3 -J -joliet-long -r -V "OEMDRV" -o "${OEM_ISO}" "${OEM_DIR}"
+isoinfo -J -f -i "${OEM_ISO}" || true
 rm -rf "${OEM_DIR}"
 
 SYS_DISK="${WORKDIR}/win2025.qcow2"
@@ -140,17 +155,23 @@ qemu-img create -f qcow2 "${SYS_DISK}" 30G >/dev/null
 
 IO_IMG="${WORKDIR}/io.img"
 truncate -s 256M "${IO_IMG}"
-mkfs.vfat -F 32 -n "PLIO" "${IO_IMG}" >/dev/null
-mmd -i "${IO_IMG}" ::/drivers ::/tools ::/scripts ::/results
+printf 'label: dos\n2048,,c\n' | sfdisk --quiet "${IO_IMG}"
+mkfs.vfat -F 32 -n "PLIO" --offset=2048 "${IO_IMG}" >/dev/null
+IO_PART="${IO_IMG}@@1M"
+mmd -i "${IO_PART}" ::/drivers ::/tools ::/scripts ::/results
 for drv in pl_vhid pl_vnet pl_vusb; do
   if [[ -d "${STAGE_DIR}/drivers/${drv}" ]]; then
-    mmd -i "${IO_IMG}" "::/drivers/${drv}"
-    mcopy -i "${IO_IMG}" "${STAGE_DIR}/drivers/${drv}"/* "::/drivers/${drv}/"
+    mmd -i "${IO_PART}" "::/drivers/${drv}"
+    mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/${drv}"/* "::/drivers/${drv}/"
   fi
 done
-mcopy -i "${IO_IMG}" "${STAGE_DIR}/tools/guest_driver_test.exe" ::/tools/
-mcopy -i "${IO_IMG}" "${STAGE_DIR}/tools/signtool.exe" ::/tools/
-mcopy -i "${IO_IMG}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
+mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/guest_driver_test.exe" ::/tools/
+mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/signtool.exe" ::/tools/
+if [[ -f "${STAGE_DIR}/tools/signtool.exe.manifest" ]]; then
+  mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/signtool.exe.manifest" ::/tools/
+fi
+mcopy -i "${IO_PART}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
+mdir -i "${IO_PART}" ::
 
 SERIAL_LOG="${RESULTS_DIR}/guest-serial.log"
 : > "${SERIAL_LOG}"
@@ -161,14 +182,14 @@ qemu-system-x86_64 \
   -machine q35,accel=kvm \
   -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
   -smp 4 \
-  -m 10240 \
+  -m 8192 \
   -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
   -drive "if=pflash,format=raw,file=${WORKDIR}/OVMF_VARS.fd" \
   -device virtio-scsi-pci,id=scsi0 \
   -drive "file=${SYS_DISK},format=qcow2,if=none,id=hd0,discard=unmap" \
   -device scsi-hd,drive=hd0,bus=scsi0.0,scsi-id=0,lun=0,bootindex=1 \
   -drive "file=${IO_IMG},format=raw,if=none,id=hd1" \
-  -device scsi-hd,drive=hd1,bus=scsi0.0,scsi-id=0,lun=1,bootindex=3 \
+  -device scsi-hd,drive=hd1,bus=scsi0.0,scsi-id=1,lun=0 \
   -drive "file=${WIN_ISO},media=cdrom,if=none,id=cd0,readonly=on" \
   -device ide-cd,drive=cd0,bus=ide.0,bootindex=2 \
   -drive "file=${OEM_ISO},media=cdrom,if=none,id=cd1,readonly=on" \
@@ -183,6 +204,13 @@ qemu-system-x86_64 \
   -device usb-kbd \
   >"${RESULTS_DIR}/qemu-stdout.log" 2>"${RESULTS_DIR}/qemu-stderr.log" &
 QEMU_PID=$!
+
+sleep 2
+if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+  echo "ERROR: QEMU exited immediately" >&2
+  cat "${RESULTS_DIR}/qemu-stderr.log" >&2 || true
+  exit 1
+fi
 
 # Feed space/return over QMP during initial UEFI boot to pass "Press any key to boot from CD or DVD..."
 python3 - "${QMP_SOCK}" <<'PY' || true
@@ -205,7 +233,7 @@ with s:
     f.readline()
     f.write(b'{"execute":"qmp_capabilities"}\n')
     f.readline()
-    for _ in range(12):
+    for _ in range(25):
         for key in ("spc", "ret"):
             cmd = json.dumps({
                 "execute": "send-key",
@@ -213,7 +241,7 @@ with s:
             }).encode("utf-8") + b"\n"
             f.write(cmd)
             f.readline()
-        time.sleep(1.5)
+        time.sleep(1.0)
 PY
 
 TIMEOUT_SECS=5400
@@ -243,9 +271,13 @@ QEMU_PID=""
 
 echo "=== Extracting PLIO ::/results from io.img ==="
 mkdir -p "${RESULTS_DIR}/plio"
-mcopy -s -i "${IO_IMG}" ::/results/* "${RESULTS_DIR}/plio/" 2>/dev/null || true
+mcopy -s -i "${IO_PART}" ::/results/* "${RESULTS_DIR}/plio/" 2>/dev/null || true
 
 ls -laR "${RESULTS_DIR}" || true
+if [[ -s "${RESULTS_DIR}/qemu-stderr.log" ]]; then
+  echo "=== qemu-stderr.log ==="
+  cat "${RESULTS_DIR}/qemu-stderr.log"
+fi
 if [[ -s "${SERIAL_LOG}" ]]; then
   echo "=== guest-serial.log ==="
   cat "${SERIAL_LOG}"

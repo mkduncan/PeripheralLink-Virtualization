@@ -67,16 +67,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $stageRoot = "$env:RUNNER_TEMP\win-guest-stage"
-          cl /nologo /c /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_guest.obj"
-          cl /nologo /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Virtualization\rigs\windows-guest\guest_driver_test.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_guest.obj" `
             /Fe:"$stageRoot\tools\guest_driver_test.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib
           $toolsMeta = Get-Content -Raw "$env:RUNNER_TEMP\wdk-nuget\wdk-tools.json" | ConvertFrom-Json
           Copy-Item -Path $toolsMeta.signtool -Destination "$stageRoot\tools\signtool.exe" -Force
+          if (Test-Path "$($toolsMeta.signtool).manifest") {
+            Copy-Item -Path "$($toolsMeta.signtool).manifest" -Destination "$stageRoot\tools\signtool.exe.manifest" -Force
+          }
           foreach ($req in @(
             "$stageRoot\drivers\pl_vhid\pl_vhid.inf",
             "$stageRoot\drivers\pl_vnet\pl_vnet.inf",
