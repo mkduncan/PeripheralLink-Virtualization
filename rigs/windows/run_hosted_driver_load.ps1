@@ -63,6 +63,7 @@ $verifierActiveCommand = ""
 $verifierFlagsHex = "0x00000000"
 $verifierHasActiveChecks = $false
 $verifierUsedDifNow = $false
+$verifierDifStatusOk = $false
 $verifierNonzeroStats = $false
 $verifierHelpOut = ""
 $verifierVolatileText = New-Object System.Collections.Generic.List[string]
@@ -81,107 +82,10 @@ try {
     }
     Write-Host "Configured WDF Framework Verifier at $wdfRegPath"
 
-    # 2. Pre-load Driver Verifier live settings (no reboot) for KMDF drivers
+    # 2. Capture verifier.exe /? before load; live Driver Verifier is attached once the driver is running
     if ($Kind -eq "kmdf") {
         $verifierHelpOut = (& verifier.exe /? 2>&1 | Out-String)
         Set-Content -Path (Join-Path $ReportDir "verifier-help.txt") -Value $verifierHelpOut -Encoding UTF8
-
-        $difArgSets = @(
-            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "18", "20", "/driver", $sysFileName, "/now"),
-            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "18", "20", "/now", "/driver", $sysFileName),
-            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "/driver", $sysFileName, "/now"),
-            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "/now", "/driver", $sysFileName),
-            @("/dif", "1", "4", "5", "6", "/driver", $sysFileName, "/now"),
-            @("/dif", "1", "4", "5", "6", "/now", "/driver", $sysFileName),
-            @("/dif", "1", "/driver", $sysFileName, "/now"),
-            @("/dif", "1", "/now", "/driver", $sysFileName)
-        )
-        foreach ($difArgs in $difArgSets) {
-            $cmdLabel = "verifier $($difArgs -join ' ')"
-            $vdOut = (& verifier.exe @difArgs 2>&1 | Out-String)
-            $vdExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== $cmdLabel (exit=$vdExit) ===")
-            $verifierVolatileText.Add($vdOut.Trim())
-            if ($vdExit -eq 0) {
-                $verifierMode = "dif_now"
-                $verifierUsedDifNow = $true
-                $verifierActiveCommand = $cmdLabel
-                $verifierVolatilePreFlagsExit = 0
-                $verifierVolatilePreAddExit = 0
-                break
-            }
-        }
-
-        if (-not $verifierUsedDifNow) {
-            $difSetOut = (& verifier.exe /dif 1 2 4 5 6 8 9 12 /driver $sysFileName 2>&1 | Out-String)
-            $difSetExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== two-step verifier /dif 1 2 4 5 6 8 9 12 /driver $sysFileName (exit=$difSetExit) ===")
-            $verifierVolatileText.Add($difSetOut.Trim())
-            if ($difSetExit -eq 0) {
-                $difNowOut = (& verifier.exe /dif /now 2>&1 | Out-String)
-                $difNowExit = $LASTEXITCODE
-                $verifierVolatileText.Add("=== two-step verifier /dif /now (exit=$difNowExit) ===")
-                $verifierVolatileText.Add($difNowOut.Trim())
-                if ($difNowExit -eq 0) {
-                    $verifierMode = "dif_now"
-                    $verifierUsedDifNow = $true
-                    $verifierActiveCommand = "verifier /dif 1 2 4 5 6 8 9 12 /driver $sysFileName && verifier /dif /now"
-                    $verifierVolatilePreFlagsExit = 0
-                    $verifierVolatilePreAddExit = 0
-                } else {
-                    $difNowClassesOut = (& verifier.exe /dif 1 2 4 5 6 8 9 12 /now 2>&1 | Out-String)
-                    $difNowClassesExit = $LASTEXITCODE
-                    $verifierVolatileText.Add("=== two-step verifier /dif 1 2 4 5 6 8 9 12 /now (exit=$difNowClassesExit) ===")
-                    $verifierVolatileText.Add($difNowClassesOut.Trim())
-                    if ($difNowClassesExit -eq 0) {
-                        $verifierMode = "dif_now"
-                        $verifierUsedDifNow = $true
-                        $verifierActiveCommand = "verifier /dif 1 2 4 5 6 8 9 12 /driver $sysFileName && verifier /dif 1 2 4 5 6 8 9 12 /now"
-                        $verifierVolatilePreFlagsExit = 0
-                        $verifierVolatilePreAddExit = 0
-                    } else {
-                        $vClr = (& verifier.exe /reset 2>&1 | Out-String)
-                        $verifierVolatileText.Add("=== two-step fallback verifier /reset (exit=$LASTEXITCODE) ===")
-                        $verifierVolatileText.Add($vClr.Trim())
-                    }
-                }
-            }
-        }
-
-        if (-not $verifierUsedDifNow) {
-            $vaOut = (& verifier.exe /volatile /adddriver $sysFileName 2>&1 | Out-String)
-            $verifierVolatilePreAddExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== pre-load verifier /volatile /adddriver $sysFileName (exit=$verifierVolatilePreAddExit) ===")
-            $verifierVolatileText.Add($vaOut.Trim())
-
-            $volFlagsList = @("0x00000600", "0x00000400", "0x00000200")
-            $volSucceededFlag = ""
-            foreach ($vf in $volFlagsList) {
-                $vfOut = (& verifier.exe /volatile /flags $vf 2>&1 | Out-String)
-                $verifierVolatilePreFlagsExit = $LASTEXITCODE
-                $verifierVolatileText.Add("=== verifier /volatile /flags $vf (exit=$verifierVolatilePreFlagsExit) ===")
-                $verifierVolatileText.Add($vfOut.Trim())
-                if ($verifierVolatilePreFlagsExit -eq 0) {
-                    $volSucceededFlag = $vf
-                    break
-                }
-            }
-
-            if ($volSucceededFlag -or $verifierVolatilePreAddExit -eq 0) {
-                $verifierMode = "volatile"
-                $verifierActiveCommand = if ($volSucceededFlag) {
-                    "verifier /volatile /adddriver $sysFileName && verifier /volatile /flags $volSucceededFlag"
-                } else {
-                    "verifier /volatile /adddriver $sysFileName"
-                }
-            }
-        }
-
-        $preQueryOut = (& verifier.exe /query 2>&1 | Out-String)
-        $verifierVolatileText.Add("=== pre-load verifier /query (exit=$LASTEXITCODE) ===")
-        $verifierVolatileText.Add($preQueryOut.Trim())
-
-        Write-Host ($verifierVolatileText -join "`n")
     }
 
     # 3. Trust ephemeral job-local throwaway cert
@@ -216,42 +120,91 @@ try {
         Format-List | Out-String)
 
     if ($Kind -eq "kmdf") {
+        $difArgSets = @(
+            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "/driver", $sysFileName, "/now"),
+            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "/now", "/driver", $sysFileName),
+            @("/dif", "1", "4", "5", "6", "/driver", $sysFileName, "/now"),
+            @("/dif", "1", "/driver", $sysFileName, "/now")
+        )
+        foreach ($difArgs in $difArgSets) {
+            $cmdLabel = "verifier $($difArgs -join ' ')"
+            $vdOut = (& verifier.exe @difArgs 2>&1 | Out-String)
+            $vdExit = $LASTEXITCODE
+            $verifierVolatileText.Add("=== post-load $cmdLabel (exit=$vdExit) ===")
+            $verifierVolatileText.Add($vdOut.Trim())
+            if ($vdExit -eq 0 -and ($vdOut -match '"StatusCode":\s*0x00000000') -and ($vdOut -match '"CurrentlyEnabled":\s*Yes')) {
+                $verifierMode = "dif_now"
+                $verifierUsedDifNow = $true
+                $verifierDifStatusOk = $true
+                $verifierActiveCommand = $cmdLabel
+                $verifierVolatilePreFlagsExit = 0
+                $verifierVolatilePreAddExit = 0
+                break
+            }
+            if ($vdExit -eq 0) {
+                $vClr = (& verifier.exe /reset 2>&1 | Out-String)
+                $verifierVolatileText.Add("=== clear partial /dif state verifier /reset (exit=$LASTEXITCODE) ===")
+                $verifierVolatileText.Add($vClr.Trim())
+            }
+        }
+
+        if (-not $verifierDifStatusOk) {
+            $vaPost = (& verifier.exe /volatile /adddriver $sysFileName 2>&1 | Out-String)
+            $verifierVolatilePostAddExit = $LASTEXITCODE
+            $verifierVolatileText.Add("=== fallback verifier /volatile /adddriver $sysFileName (exit=$verifierVolatilePostAddExit) ===")
+            $verifierVolatileText.Add($vaPost.Trim())
+
+            $volSucceededFlag = ""
+            foreach ($vf in @("0x00000400", "0x00000200")) {
+                $vfOut = (& verifier.exe /volatile /flags $vf 2>&1 | Out-String)
+                $verifierVolatilePreFlagsExit = $LASTEXITCODE
+                $verifierVolatileText.Add("=== fallback verifier /volatile /flags $vf (exit=$verifierVolatilePreFlagsExit) ===")
+                $verifierVolatileText.Add($vfOut.Trim())
+                if ($verifierVolatilePreFlagsExit -eq 0) {
+                    $volSucceededFlag = $vf
+                    break
+                }
+            }
+            if ($volSucceededFlag -or $verifierVolatilePostAddExit -eq 0) {
+                $verifierMode = "volatile"
+                $verifierActiveCommand = if ($volSucceededFlag) {
+                    "verifier /volatile /adddriver $sysFileName && verifier /volatile /flags $volSucceededFlag"
+                } else {
+                    "verifier /volatile /adddriver $sysFileName"
+                }
+            }
+        }
+
+        Write-Host ($verifierVolatileText -join "`n")
+
+        $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
+        $retestExit = $LASTEXITCODE
+        Write-Host "hosted_driver_load (--test-only under active verifier) exit=$retestExit output=$retestOut"
+        $retestTrim = $retestOut.Trim()
+        if ($retestTrim.StartsWith("{")) {
+            $retestJson = $retestTrim
+            $retestObj = $retestJson | ConvertFrom-Json
+        }
+
         $verifierQueryLoadedOut = (& verifier.exe /query 2>&1 | Out-String)
         $verifierQuerySettingsOut = (& verifier.exe /querysettings 2>&1 | Out-String)
         $verifierListedLoaded = ($verifierQueryLoadedOut -match [regex]::Escape($sysFileName))
-
-        if (-not $verifierListedLoaded -and -not $verifierUsedDifNow) {
-            # Some Windows builds only attach /volatile /adddriver after the driver image is loaded in memory
-            $vaPost = (& verifier.exe /volatile /adddriver $sysFileName 2>&1 | Out-String)
-            $verifierVolatilePostAddExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== post-load verifier /volatile /adddriver $sysFileName (exit=$verifierVolatilePostAddExit) ===")
-            $verifierVolatileText.Add($vaPost.Trim())
-
-            $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
-            $retestTrim = $retestOut.Trim()
-            if ($retestTrim.StartsWith("{")) {
-                $retestJson = $retestTrim
-                $retestObj = $retestJson | ConvertFrom-Json
-            }
-            $verifierQueryLoadedOut = (& verifier.exe /query 2>&1 | Out-String)
-            $verifierQuerySettingsOut = (& verifier.exe /querysettings 2>&1 | Out-String)
-            $verifierListedLoaded = ($verifierQueryLoadedOut -match [regex]::Escape($sysFileName))
-        }
 
         if ($verifierQueryLoadedOut -match 'Verifier Flags:\s*(0x[0-9a-fA-F]+)') {
             $verifierFlagsHex = $Matches[1]
         }
         $verifierHasActiveChecks = ($verifierFlagsHex -ne "0x00000000") -or
             ($verifierQuerySettingsOut -match 'Active Rule Classes:\s+(?!None\b)\S') -or
-            ($verifierQueryLoadedOut -match 'Active Rule Classes:\s+(?!None\b)\S')
+            ($verifierQueryLoadedOut -match 'Active Rule Classes:\s+(?!None\b)\S') -or
+            $verifierDifStatusOk
         $verifierNonzeroStats = [bool](
             ($verifierQueryLoadedOut -match 'load:\s*[1-9]\d*') -or
             ($verifierQueryLoadedOut -match '(Raise IRQLs|Acquire Spin Locks|Pool Allocations Attempted):\s*[1-9]\d*')
         )
 
-        Write-Host "=== verifier /query (while $DriverName loaded) ==="
+        Write-Host "=== verifier /query (while $DriverName loaded under verifier) ==="
         Write-Host $verifierQueryLoadedOut
-        Write-Host "=== verifier /querysettings (while $DriverName loaded) ==="
+        Write-Host "=== verifier /querysettings (while $DriverName loaded under verifier) ==="
         Write-Host $verifierQuerySettingsOut
     }
 }
@@ -260,6 +213,14 @@ finally {
         $rmOut = (& $HarnessExe --remove --driver $DriverName 2>&1 | Out-String)
         Write-Host "hosted_driver_load --remove: $($rmOut.Trim())"
     } catch {}
+
+    if ($Kind -eq "kmdf") {
+        try {
+            $vqUnload = (& verifier.exe /query 2>&1 | Out-String)
+            $verifierVolatileText.Add("=== post-unload verifier /query (exit=$LASTEXITCODE) ===")
+            $verifierVolatileText.Add($vqUnload.Trim())
+        } catch {}
+    }
 
     if ($installedStoreInf) {
         $cleanupOut = (& pnputil.exe /delete-driver $installedStoreInf /uninstall /force 2>&1 | Out-String)
@@ -274,10 +235,11 @@ finally {
                 $vsOut = (& verifier.exe /stop 2>&1 | Out-String)
                 $verifierVolatileText.Add("=== cleanup verifier /stop (exit=$LASTEXITCODE) ===")
                 $verifierVolatileText.Add($vsOut.Trim())
+            } else {
+                $vrOut = (& verifier.exe /volatile /removedriver $sysFileName 2>&1 | Out-String)
+                $verifierVolatileText.Add("=== cleanup verifier /volatile /removedriver $sysFileName (exit=$LASTEXITCODE) ===")
+                $verifierVolatileText.Add($vrOut.Trim())
             }
-            $vrOut = (& verifier.exe /volatile /removedriver $sysFileName 2>&1 | Out-String)
-            $verifierVolatileText.Add("=== cleanup verifier /volatile /removedriver $sysFileName (exit=$LASTEXITCODE) ===")
-            $verifierVolatileText.Add($vrOut.Trim())
             $vReset = (& verifier.exe /reset 2>&1 | Out-String)
             $verifierVolatileText.Add("=== cleanup verifier /reset (exit=$LASTEXITCODE) ===")
             $verifierVolatileText.Add($vReset.Trim())
@@ -420,6 +382,14 @@ if ($RequireHelloOk -and -not $helloOk) {
 }
 if ($RequireHelloOk -and -not $extraOk) {
     throw "Hosted load FAILED: $DriverName extra functional check failed (json=$installJson)"
+}
+if ($RequireHelloOk -and $Kind -eq "kmdf" -and $retestObj) {
+    if (-not $retestObj.hello_ok) {
+        throw "Hosted load FAILED: $DriverName --test-only HELLO failed under active verifier (json=$retestJson)"
+    }
+    if (-not $retestObj.extra_ok) {
+        throw "Hosted load FAILED: $DriverName --test-only extra check failed under active verifier (json=$retestJson)"
+    }
 }
 if ($RequireVerifierCounters -and -not $verifierListedLoaded) {
     throw "Hosted load FAILED: Driver Verifier /query did not list $sysFileName while loaded"
