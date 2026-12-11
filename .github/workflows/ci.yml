@@ -38,15 +38,15 @@ jobs:
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/msvc-x64 --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
-      - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.28000
+      - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.26100
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $wdkRoot = Join-Path $env:RUNNER_TEMP "wdk-nuget"
           New-Item -ItemType Directory -Force -Path $wdkRoot | Out-Null
-          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
-          nuget install Microsoft.Windows.SDK.CPP.x64 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
+          nuget install Microsoft.Windows.WDK.x64 -Version 10.0.26100.6584 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
+          nuget install Microsoft.Windows.SDK.CPP.x64 -Version 10.0.26100.9457 -OutputDirectory $wdkRoot -NonInteractive | Out-Null
 
           $wdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.WDK.x64.*" | Sort-Object Name -Descending | Select-Object -First 1
           $sdkPkg = Get-ChildItem -Path $wdkRoot -Directory -Filter "Microsoft.Windows.SDK.CPP.*" | Where-Object { $_.Name -notlike "*x64*" -and $_.Name -notlike "*x86*" -and $_.Name -notlike "*arm*" } | Sort-Object Name -Descending | Select-Object -First 1

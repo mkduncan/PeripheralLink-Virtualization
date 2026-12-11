@@ -1,0 +1,135 @@
+name: "Windows Driver Packaging, Static Analysis & UMDF Probe"
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  msbuild-package-and-static-analysis:
+    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat + CodeQL
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build All 4 Drivers via MSBuild (Release|x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4
+      - name: Run MSVC /analyze Build on All 4 Drivers (Zero Findings)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /p:PlEnableAnalyze=true /t:Rebuild /m:4
+      - name: Package Drivers (stampinf, InfVerif, Inf2Cat, Throwaway Test-Sign)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$env:RUNNER_TEMP\win-driver-pkgs" `
+            -ReportDir "$env:RUNNER_TEMP\win-driver-reports"
+      - name: Run CodeQL Driver Suites (mustfix.qls & recommended.qls)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_codeql_drivers.ps1 `
+            -ReportDir "$env:RUNNER_TEMP\win-driver-reports"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-driver-analysis-reports
+          path: ${{ runner.temp }}\win-driver-reports
+          retention-days: 14
+
+  umdf-hosted-probe:
+    name: UMDF 2 Hosted Runner Probe (pnputil Without Test-Signing)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build pl_vserial UMDF 2 Driver via MSBuild
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\serial_umdf\pl_vserial.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild
+      - name: Stage & Throwaway Test-Sign pl_vserial Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$env:RUNNER_TEMP\umdf-probe-pkg" `
+            -ReportDir "$env:RUNNER_TEMP\umdf-probe-reports" `
+            -OnlyDrivers pl_vserial `
+            -KeepSignedPackages
+      - name: Build umdf_probe.exe Helper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\rigs\windows\umdf_probe.cpp `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fe:"$env:RUNNER_TEMP\umdf_probe.exe" `
+            /link setupapi.lib newdev.lib cfgmgr32.lib
+      - name: Probe pnputil & UMDF 2 Instantiation Without Test-Signing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_umdf_probe.ps1 `
+            -PackageDir "$env:RUNNER_TEMP\umdf-probe-pkg\pl_vserial" `
+            -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
+            -ProbeExe "$env:RUNNER_TEMP\umdf_probe.exe" `
+            -ReportDir "$env:RUNNER_TEMP\umdf-probe-reports"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-umdf-probe-report
+          path: ${{ runner.temp }}\umdf-probe-reports
+          retention-days: 14

@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{1F7A4E23-3FD9-4606-8945-607E411FE5F9}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>pl_vnet</RootNamespace>
+    <WindowsTargetPlatformVersion>$(PlWdkKitVer)</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <WholeProgramOptimization>false</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>pl_vnet</TargetName>
+    <TargetExt>.sys</TargetExt>
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <Optimization>Disabled</Optimization>
+      <BasicRuntimeChecks>Default</BasicRuntimeChecks>
+      <ExceptionHandling>false</ExceptionHandling>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);NET_VERSION_MAJOR=$(PlNetCxMajor);NET_VERSION_MINOR=$(PlNetCxMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets /external:W0 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /external:W0 /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
+      <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
+    </ClCompile>
+    <Link>
+      <SubSystem>Native</SubSystem>
+      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
+      <EntryPointSymbol>FxDriverEntry</EntryPointSymbol>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalOptions>/DRIVER %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalLibraryDirectories>$(PlKmLibDirs);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>WdfDriverEntry.lib;WdfLdr.lib;wdmsec.lib;ntoskrnl.lib;hal.lib;BufferOverflowFastFailK.lib;NetAdapterCxStub.lib</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <CompileAs>CompileAsC</CompileAs>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <Optimization>MaxSpeed</Optimization>
+      <BasicRuntimeChecks>Default</BasicRuntimeChecks>
+      <ExceptionHandling>false</ExceptionHandling>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);NET_VERSION_MAJOR=$(PlNetCxMajor);NET_VERSION_MINOR=$(PlNetCxMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets /external:W0 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /external:W0 /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
+      <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
+    </ClCompile>
+    <Link>
+      <SubSystem>Native</SubSystem>
+      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
+      <EntryPointSymbol>FxDriverEntry</EntryPointSymbol>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalOptions>/DRIVER %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalLibraryDirectories>$(PlKmLibDirs);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>WdfDriverEntry.lib;WdfLdr.lib;wdmsec.lib;ntoskrnl.lib;hal.lib;BufferOverflowFastFailK.lib;NetAdapterCxStub.lib</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClInclude Include="pl_vnet.h" />
+    <ClCompile Include="pl_vnet.c" />
+    <ClCompile Include="$(PlContractDir)\src\pl_contract_wire.c" />
+    <None Include="pl_vnet.inf" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

@@ -1,0 +1,39 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "pl_vserial", "serial_umdf\pl_vserial.vcxproj", "{7B9BD8DB-BFF5-446A-8F8D-50A01DF00185}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "pl_vhid", "hid_vhf\pl_vhid.vcxproj", "{B1D155F8-3920-4ACB-85AB-22CF3C762E13}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "pl_vnet", "net_netadaptercx\pl_vnet.vcxproj", "{1F7A4E23-3FD9-4606-8945-607E411FE5F9}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "pl_vusb", "usb_udecx\pl_vusb.vcxproj", "{EC25F444-E5C0-4AF6-B7A7-8E7B61AD78BF}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{7B9BD8DB-BFF5-446A-8F8D-50A01DF00185}.Debug|x64.ActiveCfg = Debug|x64
+		{7B9BD8DB-BFF5-446A-8F8D-50A01DF00185}.Debug|x64.Build.0 = Debug|x64
+		{7B9BD8DB-BFF5-446A-8F8D-50A01DF00185}.Release|x64.ActiveCfg = Release|x64
+		{7B9BD8DB-BFF5-446A-8F8D-50A01DF00185}.Release|x64.Build.0 = Release|x64
+		{B1D155F8-3920-4ACB-85AB-22CF3C762E13}.Debug|x64.ActiveCfg = Debug|x64
+		{B1D155F8-3920-4ACB-85AB-22CF3C762E13}.Debug|x64.Build.0 = Debug|x64
+		{B1D155F8-3920-4ACB-85AB-22CF3C762E13}.Release|x64.ActiveCfg = Release|x64
+		{B1D155F8-3920-4ACB-85AB-22CF3C762E13}.Release|x64.Build.0 = Release|x64
+		{1F7A4E23-3FD9-4606-8945-607E411FE5F9}.Debug|x64.ActiveCfg = Debug|x64
+		{1F7A4E23-3FD9-4606-8945-607E411FE5F9}.Debug|x64.Build.0 = Debug|x64
+		{1F7A4E23-3FD9-4606-8945-607E411FE5F9}.Release|x64.ActiveCfg = Release|x64
+		{1F7A4E23-3FD9-4606-8945-607E411FE5F9}.Release|x64.Build.0 = Release|x64
+		{EC25F444-E5C0-4AF6-B7A7-8E7B61AD78BF}.Debug|x64.ActiveCfg = Debug|x64
+		{EC25F444-E5C0-4AF6-B7A7-8E7B61AD78BF}.Debug|x64.Build.0 = Debug|x64
+		{EC25F444-E5C0-4AF6-B7A7-8E7B61AD78BF}.Release|x64.ActiveCfg = Release|x64
+		{EC25F444-E5C0-4AF6-B7A7-8E7B61AD78BF}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

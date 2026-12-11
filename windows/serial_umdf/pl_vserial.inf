@@ -45,7 +45,7 @@ UmdfKernelModeClientPolicy = AllowKernelModeClients
 UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
 
 [PlVSerial_WdfSection]
-UmdfLibraryVersion = 2.35.0
+UmdfLibraryVersion = 2.33.0
 ServiceBinary = %13%\pl_vserial.dll
 
 [WUDFRD_ServiceInstall]
