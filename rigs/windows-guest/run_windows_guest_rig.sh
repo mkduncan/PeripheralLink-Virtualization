@@ -197,10 +197,10 @@ PY
   if [[ "${ossl_rc}" -ne 0 ]]; then
     if grep -q "Error: certificate has expired" <<<"${ossl_out}" && grep -q "Timestamp time:" <<<"${ossl_out}" && grep -q "CN=Microsoft Windows" <<<"${ossl_out}"; then
       local ts_info ts_epoch ts_iso
-      ts_info="$(python3 - "${actual_member}" <<<"${ossl_out}" <<'PY'
-import datetime, re, sys
+      ts_info="$(OSSL_OUT="${ossl_out}" python3 - "${actual_member}" <<'PY'
+import datetime, os, re, sys
 member = sys.argv[1]
-txt = sys.stdin.read()
+txt = os.environ["OSSL_OUT"]
 m = re.search(r'^\s*Timestamp time:\s*(.+)$', txt, re.MULTILINE)
 if not m:
     sys.stderr.write(f"ERROR: Could not parse Timestamp time for {member}\n")
@@ -231,10 +231,10 @@ PY
     echo "${ossl_out}" >&2
     exit 1
   fi
-  python3 - "${actual_member}" <<<"${ossl_out}" <<'PY'
-import re, sys
+  OSSL_OUT="${ossl_out}" python3 - "${actual_member}" <<'PY' || { echo "${ossl_out}" >&2; exit 1; }
+import os, re, sys
 member = sys.argv[1]
-txt = sys.stdin.read()
+txt = os.environ["OSSL_OUT"]
 if "Signature verification: ok" not in txt:
     sys.stderr.write(f"ERROR: Signature verification not ok for {member}\n")
     sys.exit(1)
@@ -247,10 +247,6 @@ if not cur or not calc or len(cur) != len(calc) or any(a.upper() != b.upper() fo
     sys.stderr.write(f"ERROR: Digest mismatch in osslsigncode output for {member}\n")
     sys.exit(1)
 PY
-  if [[ $? -ne 0 ]]; then
-    echo "${ossl_out}" >&2
-    exit 1
-  fi
   {
     echo "=== ${actual_member} (sha256=${member_sha}, mode=${verification_mode}) ==="
     echo "${ossl_out}"
