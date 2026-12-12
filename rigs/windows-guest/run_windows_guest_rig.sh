@@ -260,6 +260,7 @@ rm -rf "${ISO_EXTRACT}"
 
 OEM_DIR="${WORKDIR}/oemdrv"
 mkdir -p "${OEM_DIR}"
+cp "${SCRIPT_DIR}/firstlogon.ps1" "${OEM_DIR}/firstlogon.ps1"
 
 ADMIN_PW="$(python3 -c 'import secrets, string; alpha = string.ascii_letters + string.digits; print("Pl!" + "".join(secrets.choice(alpha) for _ in range(18)) + "9#")')"
 export ADMIN_PW
@@ -289,6 +290,7 @@ mmd -i "${IO_PART}" ::/drivers ::/drivers/pl_vhid ::/tools ::/scripts ::/results
 mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/pl_vhid"/* ::/drivers/pl_vhid/
 mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/hosted_driver_load.exe" ::/tools/
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
+mcopy -i "${IO_PART}" "${SCRIPT_DIR}/firstlogon.ps1" ::/scripts/
 mdir -i "${IO_PART}" ::
 
 SERIAL_LOG="${RESULTS_DIR}/guest-serial.log"
@@ -375,7 +377,7 @@ PY
 sudo chmod 666 /dev/kvm
 ls -la /dev/kvm
 
-echo "=== Booting Windows Server 2025 Evaluation Guest under KVM (Q35 AHCI + e1000e) ==="
+echo "=== Booting Windows Server 2025 Evaluation Guest under KVM (Q35 AHCI, no NIC) ==="
 qemu-system-x86_64 \
   -machine q35,accel=kvm \
   -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
@@ -391,8 +393,7 @@ qemu-system-x86_64 \
   -device ide-cd,drive=cd0,bus=ide.2,bootindex=2 \
   -drive "file=${OEM_ISO},media=cdrom,if=none,id=cd1,readonly=on" \
   -device ide-cd,drive=cd1,bus=ide.3 \
-  -netdev user,id=net0 \
-  -device e1000e,netdev=net0 \
+  -nic none \
   -serial "file:${SERIAL_LOG}" \
   -qmp "unix:${QMP_SOCK},server=on,wait=off" \
   -display none \
@@ -441,7 +442,7 @@ with s:
         time.sleep(1.0)
 PY
 
-TIMEOUT_SECS=1680
+TIMEOUT_SECS=1500
 ELAPSED=0
 TIMED_OUT=0
 LAST_SER_BYTES=0
@@ -467,6 +468,11 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
     qcow_mb="$(du -m "${SYS_DISK}" 2>/dev/null | cut -f1 || echo 0)"
     echo "  [rig] elapsed=${ELAPSED}s qcow2=${qcow_mb}MB serial=${ser_bytes}B"
   fi
+  case "${ELAPSED}" in
+    180|240|300|360|420|480|600)
+      capture_qmp_png "${RESULTS_DIR}/screen-${ELAPSED}s.png"
+      ;;
+  esac
   if (( ELAPSED % 180 == 0 )); then
     capture_qmp_png "${RESULTS_DIR}/screen-latest.png"
   fi

@@ -57,6 +57,19 @@ function Clear-DiskBlocks {
     }
 }
 
+function Invoke-Native([string]$Exe, [string[]]$ArgList) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $global:LASTEXITCODE = 0
+        $out = (& $Exe @ArgList 2>&1 | Out-String)
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [PSCustomObject]@{ ExitCode = $rc; Output = $out }
+}
+
 function Schedule-NextRun {
     $wrapper = @'
 $ErrorActionPreference = 'Continue'
@@ -90,8 +103,10 @@ try {
     }
     if ($scriptPath) {
         Write-BootSerial "PL_GUEST_ONSTART_LAUNCH $scriptPath"
+        $global:LASTEXITCODE = 0
         & $scriptPath
         Write-BootSerial "PL_GUEST_ONSTART_RETURNED rc=$LASTEXITCODE"
+        Start-Sleep -Seconds 5
     } else {
         Write-BootSerial "PL_GUEST_ONSTART_NO_PLIO"
     }
@@ -99,20 +114,21 @@ try {
     Write-BootSerial ("PL_GUEST_ONSTART_FATAL " + ($_.Exception.Message -replace '\r?\n', ' '))
 }
 shutdown.exe /s /t 0
+Start-Sleep -Seconds 30
 '@
     Set-Content -Path $wrapperScript -Value $wrapper -Encoding UTF8
     $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $wrapperScript"
-    $schOut = (& schtasks.exe /Create /F /TN $taskName /SC ONSTART /RU "SYSTEM" /RL HIGHEST /TR $tr 2>&1 | Out-String)
-    Write-RigLog "schtasks /Create exit=$LASTEXITCODE out=$($schOut.Trim())"
-    if ($LASTEXITCODE -ne 0) {
-        throw "schtasks /Create failed (exit=$LASTEXITCODE): $schOut"
+    $schRes = Invoke-Native "schtasks.exe" @("/Create", "/F", "/TN", $taskName, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", $tr)
+    Write-RigLog "schtasks /Create exit=$($schRes.ExitCode) out=$($schRes.Output.Trim())"
+    if ($schRes.ExitCode -ne 0) {
+        throw "schtasks /Create failed (exit=$($schRes.ExitCode)): $($schRes.Output)"
     }
 }
 
 function Remove-NextRun {
     try {
-        $delOut = (& schtasks.exe /Delete /F /TN $taskName 2>&1 | Out-String)
-        Write-RigLog "schtasks /Delete exit=$LASTEXITCODE out=$($delOut.Trim())"
+        $delRes = Invoke-Native "schtasks.exe" @("/Delete", "/F", "/TN", $taskName)
+        Write-RigLog "schtasks /Delete exit=$($delRes.ExitCode) out=$($delRes.Output.Trim())"
     } catch {}
     if (Test-Path $wrapperScript) { Remove-Item -Force $wrapperScript -ErrorAction SilentlyContinue }
 }
@@ -268,10 +284,10 @@ try {
         End-Step "stage1_check_inbox_drivers"
 
         Begin-Step "stage1_bcdedit_testsigning"
-        $bcdOut = (& bcdedit.exe /set testsigning on 2>&1 | Out-String)
-        Write-RigLog "bcdedit /set testsigning on exit=$LASTEXITCODE output=$($bcdOut.Trim())"
-        if ($LASTEXITCODE -ne 0) {
-            throw "bcdedit /set testsigning on failed: $bcdOut"
+        $bcdRes = Invoke-Native "bcdedit.exe" @("/set", "testsigning", "on")
+        Write-RigLog "bcdedit /set testsigning on exit=$($bcdRes.ExitCode) output=$($bcdRes.Output.Trim())"
+        if ($bcdRes.ExitCode -ne 0) {
+            throw "bcdedit /set testsigning on failed: $($bcdRes.Output)"
         }
         End-Step "stage1_bcdedit_testsigning"
 
@@ -282,6 +298,7 @@ try {
         End-Step "stage1_schedule_next_and_reboot"
         Write-RigLog "PL_GUEST_STAGE1_REBOOT"
         Restart-Computer -Force
+        Start-Sleep -Seconds 60
         exit 0
     }
     elseif ($stage -eq 2) {
@@ -360,8 +377,9 @@ try {
 
         Begin-Step "stage2_pnputil_add_driver"
         $infPath = Join-Path $drvDstRoot "pl_vhid\pl_vhid.inf"
-        $pnpOut = (& pnputil.exe /add-driver $infPath /install 2>&1 | Out-String)
-        $pnpExit = $LASTEXITCODE
+        $pnpRes = Invoke-Native "pnputil.exe" @("/add-driver", $infPath, "/install")
+        $pnpOut = $pnpRes.Output
+        $pnpExit = $pnpRes.ExitCode
         Write-RigLog "pnputil pl_vhid exit=$pnpExit out=$($pnpOut.Trim())"
         if ($pnpExit -ne 0 -and $pnpExit -ne 3010) {
             throw "pnputil /add-driver failed for pl_vhid (exit=$pnpExit): $pnpOut"
@@ -372,8 +390,9 @@ try {
         End-Step "stage2_pnputil_add_driver"
 
         Begin-Step "stage2_install_and_test_pl_vhid"
-        $installOut = (& $testExe --install-and-test --driver pl_vhid --inf $infPath 2>&1 | Out-String)
-        $installExit = $LASTEXITCODE
+        $installRes = Invoke-Native $testExe @("--install-and-test", "--driver", "pl_vhid", "--inf", $infPath)
+        $installOut = $installRes.Output
+        $installExit = $installRes.ExitCode
         Set-Content -Path (Join-Path $resDir "install-pl_vhid.json") -Value $installOut.Trim() -Encoding UTF8
         Write-RigLog "hosted_driver_load --install-and-test exit=$installExit out=$($installOut.Trim())"
         if ($installExit -ne 0) {
@@ -386,13 +405,15 @@ try {
         End-Step "stage2_install_and_test_pl_vhid"
 
         Begin-Step "stage2_enable_persistent_verifier"
-        $verOut = (& verifier.exe /standard /driver pl_vhid.sys 2>&1 | Out-String)
-        $verExit = $LASTEXITCODE
+        $verRes = Invoke-Native "verifier.exe" @("/standard", "/driver", "pl_vhid.sys")
+        $verOut = $verRes.Output
+        $verExit = $verRes.ExitCode
         Write-RigLog "verifier /standard /driver pl_vhid.sys exit=$verExit out=$($verOut.Trim())"
         if ($verExit -ne 0 -and $verExit -ne 2) {
             throw "verifier.exe /standard failed (exit=$verExit): $verOut"
         }
-        $vqsPre = (& verifier.exe /querysettings 2>&1 | Out-String)
+        $vqsPreRes = Invoke-Native "verifier.exe" @("/querysettings")
+        $vqsPre = $vqsPreRes.Output
         Set-Content -Path (Join-Path $resDir "verifier-settings-stage2.txt") -Value $vqsPre -Encoding UTF8
         if ($vqsPre -notmatch 'pl_vhid\.sys') {
             throw "verifier /querysettings does not list pl_vhid.sys after Stage 2 configuration"
@@ -406,6 +427,7 @@ try {
         End-Step "stage2_schedule_stage3_and_reboot"
         Write-RigLog "PL_GUEST_STAGE2_REBOOT"
         Restart-Computer -Force
+        Start-Sleep -Seconds 60
         exit 0
     }
     elseif ($stage -eq 3) {
@@ -415,7 +437,7 @@ try {
         Begin-Step "stage3_wait_driver_running"
         $scState = ""
         for ($w = 0; $w -lt 30; $w++) {
-            $scOut = (& sc.exe query pl_vhid 2>&1 | Out-String)
+            $scOut = (Invoke-Native "sc.exe" @("query", "pl_vhid")).Output
             $scState = ($scOut -replace '\r?\n', ' ')
             if ($scOut -match 'RUNNING') { break }
             Start-Sleep -Seconds 1
@@ -424,34 +446,36 @@ try {
         End-Step "stage3_wait_driver_running"
 
         Begin-Step "stage3_verifier_query_pre"
-        $vqPre = (& verifier.exe /query 2>&1 | Out-String)
-        $vqs = (& verifier.exe /querysettings 2>&1 | Out-String)
+        $vqPre = (Invoke-Native "verifier.exe" @("/query")).Output
+        $vqs = (Invoke-Native "verifier.exe" @("/querysettings")).Output
         Set-Content -Path (Join-Path $resDir "verifier-query-pre.txt") -Value ("=== verifier /querysettings ===`r`n$vqs`r`n=== verifier /query ===`r`n$vqPre") -Encoding UTF8
         End-Step "stage3_verifier_query_pre"
 
         Begin-Step "stage3_test_under_verifier"
-        $testOut = (& $testExe --test-only --driver pl_vhid 2>&1 | Out-String)
-        $testExit = $LASTEXITCODE
+        $testRes = Invoke-Native $testExe @("--test-only", "--driver", "pl_vhid")
+        $testOut = $testRes.Output
+        $testExit = $testRes.ExitCode
         Set-Content -Path (Join-Path $resDir "test-under-dv.json") -Value $testOut.Trim() -Encoding UTF8
         Write-RigLog "hosted_driver_load --test-only exit=$testExit out=$($testOut.Trim())"
         End-Step "stage3_test_under_verifier"
 
         Begin-Step "stage3_verifier_query_post"
-        $vqPost = (& verifier.exe /query 2>&1 | Out-String)
+        $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
         Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value ("=== verifier /query (post-test, loaded) ===`r`n$vqPost") -Encoding UTF8
         $postParsed = Parse-VerifierQuery $vqPost
         Write-RigLog ("Parsed verifier post: flags=$($postParsed.flags_hex) listed=$($postParsed.driver_listed) load=$($postParsed.load_count) unload=$($postParsed.unload_count) summary_nonzero=$($postParsed.summary_nonzero)")
         End-Step "stage3_verifier_query_post"
 
         Begin-Step "stage3_remove_under_verifier"
-        $remOut = (& $testExe --remove --driver pl_vhid 2>&1 | Out-String)
-        $remExit = $LASTEXITCODE
+        $remRes = Invoke-Native $testExe @("--remove", "--driver", "pl_vhid")
+        $remOut = $remRes.Output
+        $remExit = $remRes.ExitCode
         Set-Content -Path (Join-Path $resDir "remove-under-dv.json") -Value $remOut.Trim() -Encoding UTF8
         Write-RigLog "hosted_driver_load --remove exit=$remExit out=$($remOut.Trim())"
         End-Step "stage3_remove_under_verifier"
 
         Begin-Step "stage3_verifier_query_unloaded"
-        $vqUnloaded = (& verifier.exe /query 2>&1 | Out-String)
+        $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
         Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
         $unloadedParsed = Parse-VerifierQuery $vqUnloaded
         Write-RigLog ("Parsed verifier unloaded: listed=$($unloadedParsed.driver_listed) load=$($unloadedParsed.load_count) unload=$($unloadedParsed.unload_count)")
@@ -462,13 +486,13 @@ try {
             foreach ($oem in (Get-Content $oemInfsFile)) {
                 $oemTrim = $oem.Trim()
                 if ($oemTrim) {
-                    $delOut = (& pnputil.exe /delete-driver $oemTrim /uninstall /force 2>&1 | Out-String)
-                    Write-RigLog "pnputil /delete-driver $oemTrim exit=$LASTEXITCODE"
+                    $delRes = Invoke-Native "pnputil.exe" @("/delete-driver", $oemTrim, "/uninstall", "/force")
+                    Write-RigLog "pnputil /delete-driver $oemTrim exit=$($delRes.ExitCode)"
                 }
             }
         }
-        $verResetOut = (& verifier.exe /reset 2>&1 | Out-String)
-        Write-RigLog "verifier /reset exit=$LASTEXITCODE out=$($verResetOut.Trim())"
+        $verResetRes = Invoke-Native "verifier.exe" @("/reset")
+        Write-RigLog "verifier /reset exit=$($verResetRes.ExitCode) out=$($verResetRes.Output.Trim())"
         if (Test-Path $certThumbFile) {
             $thumb = (Get-Content -Raw $certThumbFile).Trim()
             if ($thumb) {
@@ -548,6 +572,7 @@ try {
         Write-RigLog "PL_GUEST_RIG_COMPLETE status=$($summary.status) bugcheck=$bugcheckDetected verifier_loaded=$verifierDriverLoaded flags=$($postParsed.flags_hex)"
         Flush-PlioVolume
         shutdown.exe /s /t 0
+        Start-Sleep -Seconds 60
         exit 0
     }
     else {
@@ -579,5 +604,6 @@ catch {
         Flush-PlioVolume
     }
     shutdown.exe /s /t 0
+    Start-Sleep -Seconds 60
     exit 1
 }
