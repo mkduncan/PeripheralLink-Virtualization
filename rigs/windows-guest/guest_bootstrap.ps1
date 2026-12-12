@@ -291,32 +291,7 @@ try {
         }
         End-Step "stage1_check_inbox_drivers"
 
-        Begin-Step "stage1_bcdedit_testsigning"
-        $bcdRes = Invoke-Native "bcdedit.exe" @("/set", "testsigning", "on")
-        Write-RigLog "bcdedit /set testsigning on exit=$($bcdRes.ExitCode) output=$($bcdRes.Output.Trim())"
-        if ($bcdRes.ExitCode -ne 0) {
-            throw "bcdedit /set testsigning on failed: $($bcdRes.Output)"
-        }
-        End-Step "stage1_bcdedit_testsigning"
-
-        Begin-Step "stage1_schedule_next_and_reboot"
-        Set-Content -Path $stateFile -Value "2" -Encoding ASCII
-        Schedule-NextRun
-        Flush-PlioVolume
-        End-Step "stage1_schedule_next_and_reboot"
-        Write-RigLog "PL_GUEST_STAGE1_REBOOT"
-        Restart-Computer -Force
-        Start-Sleep -Seconds 60
-        exit 0
-    }
-    elseif ($stage -eq 2) {
-        Begin-Step "stage2_verify_testsigning"
-        if (-not $testSigningOn) {
-            throw "TESTSIGNING did not take effect after Stage 1 reboot (SystemStartOptions=$startOpts)"
-        }
-        End-Step "stage2_verify_testsigning"
-
-        Begin-Step "stage2_stage_binaries"
+        Begin-Step "stage1_stage_binaries"
         $drvDstRoot = "C:\pl_drivers"
         $toolDstRoot = "C:\pl_tools"
         if (Test-Path $drvDstRoot) { Remove-Item -Recurse -Force $drvDstRoot }
@@ -327,9 +302,9 @@ try {
         if (-not (Test-Path $srcTool)) { throw "Missing $srcTool" }
         $testExe = Join-Path $toolDstRoot "hosted_driver_load.exe"
         Copy-Item -Path $srcTool -Destination $testExe -Force
-        End-Step "stage2_stage_binaries"
+        End-Step "stage1_stage_binaries"
 
-        Begin-Step "stage2_inbox_throwaway_sign"
+        Begin-Step "stage1_inbox_throwaway_sign"
         $certWork = "C:\pl_cert_tmp"
         New-Item -ItemType Directory -Force -Path $certWork | Out-Null
         $cerPath = Join-Path $certWork "guest_throwaway.cer"
@@ -338,8 +313,11 @@ try {
             $cert = New-SelfSignedCertificate `
                 -Type CodeSigningCert `
                 -Subject "CN=PeripheralLink Guest Throwaway Test Cert" `
-                -KeyExportPolicy NonExportable `
-                -CertStoreLocation "Cert:\LocalMachine\My" `
+                -Provider "Microsoft Enhanced RSA and AES Cryptographic Provider" `
+                -HashAlgorithm "SHA256" `
+                -KeyLength 2048 `
+                -KeyExportPolicy Exportable `
+                -CertStoreLocation "Cert:\CurrentUser\My" `
                 -NotAfter (Get-Date).AddHours(4)
             $certThumb = $cert.Thumbprint
             Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
@@ -366,12 +344,59 @@ try {
             }
         }
         finally {
-            if ($certThumb -and (Test-Path "Cert:\LocalMachine\My\$certThumb")) {
-                Remove-Item "Cert:\LocalMachine\My\$certThumb" -Force -ErrorAction SilentlyContinue
+            if ($certThumb -and (Test-Path "Cert:\CurrentUser\My\$certThumb")) {
+                Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force -ErrorAction SilentlyContinue
             }
             if (Test-Path $certWork) { Remove-Item -Recurse -Force $certWork -ErrorAction SilentlyContinue }
         }
-        End-Step "stage2_inbox_throwaway_sign"
+        End-Step "stage1_inbox_throwaway_sign"
+
+        Begin-Step "stage1_bcdedit_testsigning"
+        $bcdRes = Invoke-Native "bcdedit.exe" @("/set", "testsigning", "on")
+        Write-RigLog "bcdedit /set testsigning on exit=$($bcdRes.ExitCode) output=$($bcdRes.Output.Trim())"
+        if ($bcdRes.ExitCode -ne 0) {
+            throw "bcdedit /set testsigning on failed: $($bcdRes.Output)"
+        }
+        End-Step "stage1_bcdedit_testsigning"
+
+        Begin-Step "stage1_schedule_next_and_reboot"
+        Set-Content -Path $stateFile -Value "2" -Encoding ASCII
+        Schedule-NextRun
+        Flush-PlioVolume
+        End-Step "stage1_schedule_next_and_reboot"
+        Write-RigLog "PL_GUEST_STAGE1_REBOOT"
+        Restart-Computer -Force
+        Start-Sleep -Seconds 60
+        exit 0
+    }
+    elseif ($stage -eq 2) {
+        Begin-Step "stage2_verify_testsigning"
+        if (-not $testSigningOn) {
+            throw "TESTSIGNING did not take effect after Stage 1 reboot (SystemStartOptions=$startOpts)"
+        }
+        End-Step "stage2_verify_testsigning"
+
+        Begin-Step "stage2_verify_staged_binaries"
+        $drvDstRoot = "C:\pl_drivers"
+        $testExe = "C:\pl_tools\hosted_driver_load.exe"
+        $dDir = Join-Path $drvDstRoot "pl_vhid"
+        $infCheck = Join-Path $dDir "pl_vhid.inf"
+        $sysPath = Join-Path $dDir "pl_vhid.sys"
+        $catPath = Join-Path $dDir "pl_vhid.cat"
+        foreach ($reqFile in @($testExe, $infCheck, $sysPath, $catPath)) {
+            if (-not (Test-Path $reqFile)) {
+                throw "Missing staged file in Stage 2: $reqFile"
+            }
+        }
+        foreach ($t in @($sysPath, $catPath)) {
+            $checkSig = Get-AuthenticodeSignature -FilePath $t
+            $sigThumb = if ($checkSig.SignerCertificate) { $checkSig.SignerCertificate.Thumbprint } else { "" }
+            Write-RigLog "Stage 2 signature check $t Status=$($checkSig.Status) Thumbprint=$sigThumb Message=$($checkSig.StatusMessage)"
+            if ($checkSig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+                throw "Stage 2 signature validation failed on ${t}: Status=$($checkSig.Status) Msg=$($checkSig.StatusMessage)"
+            }
+        }
+        End-Step "stage2_verify_staged_binaries"
 
         Begin-Step "stage2_framework_verifier_reg"
         $wdfRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\pl_vhid\Parameters\Wdf"
@@ -444,7 +469,7 @@ try {
 
         Begin-Step "stage3_wait_driver_running"
         $scState = ""
-        for ($w = 0; $w -lt 30; $w++) {
+        for ($w = 0; $w -lt 60; $w++) {
             $scOut = (Invoke-Native "sc.exe" @("query", "pl_vhid")).Output
             $scState = ($scOut -replace '\r?\n', ' ')
             if ($scOut -match 'RUNNING') { break }
@@ -483,6 +508,7 @@ try {
         End-Step "stage3_remove_under_verifier"
 
         Begin-Step "stage3_verifier_query_unloaded"
+        Start-Sleep -Seconds 3
         $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
         Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
         $unloadedParsed = Parse-VerifierQuery $vqUnloaded
@@ -589,7 +615,10 @@ try {
 }
 catch {
     $errMsg = $_.Exception.Message
-    Write-RigLog "PL_GUEST_RIG_ERROR stage=${stage}: $errMsg"
+    $errLine = $_.InvocationInfo.ScriptLineNumber
+    $errStmt = ($_.InvocationInfo.Line -replace '\r?\n', ' ').Trim()
+    $errStack = ($_.ScriptStackTrace -replace '\r?\n', ' | ')
+    Write-RigLog "PL_GUEST_RIG_ERROR stage=${stage} line=${errLine}: $errMsg | stmt=[$errStmt] | stack=[$errStack]"
     Collect-GuestDiagnostics $resDir
     Remove-NextRun
     $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
@@ -607,6 +636,9 @@ catch {
             bugcheck_detected      = ($minidumps.Count -gt 0)
             minidump_count         = $minidumps.Count
             error                  = $errMsg
+            error_line             = $errLine
+            error_statement        = $errStmt
+            error_stack            = $errStack
         }
         $summary | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $resDir "guest-summary.json") -Encoding UTF8
         Flush-PlioVolume
