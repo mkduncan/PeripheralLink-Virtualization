@@ -195,7 +195,7 @@ PY
   ossl_rc=0
   ossl_out="$(osslsigncode verify -CAfile "${MS_ROOTS_PEM}" -TSA-CAfile "${TSA_ROOTS_PEM}" -in "${bin_file}" 2>&1)" || ossl_rc=$?
   if [[ "${ossl_rc}" -ne 0 ]]; then
-    if grep -q "Error: certificate has expired" <<<"${ossl_out}" && grep -q "Timestamp time:" <<<"${ossl_out}" && grep -q "CN=Microsoft Windows" <<<"${ossl_out}"; then
+    if grep -q "Error: certificate has expired" <<<"${ossl_out}" && grep -q "Timestamp time:" <<<"${ossl_out}" && grep -Eq "O=Microsoft Corporation/CN=Microsoft (Windows|Corporation)" <<<"${ossl_out}"; then
       local ts_info ts_epoch ts_iso
       ts_info="$(OSSL_OUT="${ossl_out}" python3 - "${actual_member}" <<'PY'
 import datetime, os, re, sys
@@ -238,7 +238,7 @@ txt = os.environ["OSSL_OUT"]
 if "Signature verification: ok" not in txt:
     sys.stderr.write(f"ERROR: Signature verification not ok for {member}\n")
     sys.exit(1)
-if "O=Microsoft Corporation/CN=Microsoft Windows" not in txt or "Microsoft Root Certificate Authority" not in txt:
+if ("O=Microsoft Corporation/CN=Microsoft Windows" not in txt and "O=Microsoft Corporation/CN=Microsoft Corporation" not in txt) or "Microsoft Root Certificate Authority" not in txt:
     sys.stderr.write(f"ERROR: Signer/root chain mismatch for {member}\n")
     sys.exit(1)
 cur = re.findall(r'Current message digest\s*:\s*([0-9A-Fa-f]+)', txt)
