@@ -273,13 +273,21 @@ try {
         End-Step "stage1_crashcontrol"
 
         Begin-Step "stage1_check_inbox_drivers"
-        foreach ($sysName in @("vhf.sys", "Wdf01000.sys")) {
+        $missingRequired = New-Object System.Collections.Generic.List[string]
+        foreach ($sysName in @("vhf.sys", "udecx.sys", "NetAdapterCx.sys", "Wdf01000.sys")) {
             $p = Join-Path $env:SystemRoot "System32\drivers\$sysName"
             $exists = Test-Path $p
-            Write-RigLog "Driver framework check $sysName exists=$exists"
-            if (-not $exists) {
-                throw "Required in-box driver missing: $p"
+            $ver = ""
+            if ($exists) {
+                try { $ver = (Get-Item $p).VersionInfo.ProductVersion } catch {}
             }
+            Write-RigLog "Driver framework check $sysName exists=$exists ver=[$ver]"
+            if (-not $exists -and ($sysName -in @("vhf.sys", "Wdf01000.sys"))) {
+                $missingRequired.Add($p)
+            }
+        }
+        if ($missingRequired.Count -gt 0) {
+            throw "Required in-box driver missing: $($missingRequired -join ', ')"
         }
         End-Step "stage1_check_inbox_drivers"
 
