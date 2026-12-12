@@ -146,18 +146,35 @@ function Add-MachineCertToStore([string]$StoreName, [string]$CerPath, [string]$E
     }
     Write-RigLog "Add-MachineCertToStore store=$StoreName existsBefore=$existsBefore owner=[$ownerInfo]"
 
-    New-Item -Path $regBase -Force -ErrorAction SilentlyContinue | Out-Null
-    New-Item -Path $regCerts -Force -ErrorAction SilentlyContinue | Out-Null
-
     $attempts = New-Object System.Collections.Generic.List[string]
+    $verified = $false
 
-    $cuRes = Invoke-Native "certutil.exe" @("-addstore", "-f", $StoreName, $CerPath)
-    $cuMsg = "certutil -addstore -f ${StoreName}: exit=$($cuRes.ExitCode) out=$($cuRes.Output.Trim() -replace '\r?\n', ' ')"
-    Write-RigLog $cuMsg
-    $attempts.Add($cuMsg)
+    try {
+        Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\LocalMachine\$StoreName" | Out-Null
+        $impMsg = "Import-Certificate LocalMachine\${StoreName}: succeeded"
+        Write-RigLog $impMsg
+        $attempts.Add($impMsg)
+    } catch {
+        $impMsg = "Import-Certificate LocalMachine\${StoreName} failed: $($_.Exception.Message)"
+        Write-RigLog $impMsg
+        $attempts.Add($impMsg)
+    }
 
     $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
         ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
+
+    if (-not $verified) {
+        New-Item -Path $regBase -Force -ErrorAction SilentlyContinue | Out-Null
+        New-Item -Path $regCerts -Force -ErrorAction SilentlyContinue | Out-Null
+
+        $cuRes = Invoke-Native "certutil.exe" @("-addstore", "-f", $StoreName, $CerPath)
+        $cuMsg = "certutil -addstore -f ${StoreName}: exit=$($cuRes.ExitCode) out=$($cuRes.Output.Trim() -replace '\r?\n', ' ')"
+        Write-RigLog $cuMsg
+        $attempts.Add($cuMsg)
+
+        $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
+            ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
+    }
 
     if (-not $verified) {
         try {
@@ -181,14 +198,25 @@ function Add-MachineCertToStore([string]$StoreName, [string]$CerPath, [string]$E
             ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
     }
 
-    if (-not $verified) {
+    if (-not $verified -or $StoreName -eq "Root") {
         $entRes = Invoke-Native "certutil.exe" @("-enterprise", "-addstore", "-f", $StoreName, $CerPath)
         $entMsg = "certutil -enterprise -addstore -f ${StoreName}: exit=$($entRes.ExitCode) out=$($entRes.Output.Trim() -replace '\r?\n', ' ')"
         Write-RigLog $entMsg
         $attempts.Add($entMsg)
-        $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
+        $verified = $verified -or
+            (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
             ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0) -or
             ((Invoke-Native "certutil.exe" @("-enterprise", "-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
+    }
+
+    if ($StoreName -eq "Root") {
+        try {
+            Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+            Write-RigLog "Import-Certificate CurrentUser\Root: succeeded"
+        } catch {
+            $uRes = Invoke-Native "certutil.exe" @("-user", "-addstore", "-f", "Root", $CerPath)
+            Write-RigLog "certutil -user -addstore -f Root: exit=$($uRes.ExitCode) out=$($uRes.Output.Trim() -replace '\r?\n', ' ')"
+        }
     }
 
     Write-RigLog "Add-MachineCertToStore store=$StoreName verified=$verified"
@@ -374,12 +402,16 @@ try {
         $cerPath = Join-Path $certWork "guest_throwaway.cer"
         $certThumb = $null
         try {
+            $cryptSvc = Get-Service -Name "CryptSvc" -ErrorAction SilentlyContinue
+            Write-RigLog ("CryptSvc status=" + $(if ($cryptSvc) { $cryptSvc.Status } else { "missing" }))
+            if ($cryptSvc -and $cryptSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                Start-Service -Name "CryptSvc" -ErrorAction SilentlyContinue
+                Write-RigLog ("CryptSvc status after Start-Service=" + (Get-Service -Name "CryptSvc" -ErrorAction SilentlyContinue).Status)
+            }
+
             $cert = New-SelfSignedCertificate `
                 -Type CodeSigningCert `
                 -Subject "CN=PeripheralLink Guest Throwaway Test Cert" `
-                -Provider "Microsoft Enhanced RSA and AES Cryptographic Provider" `
-                -HashAlgorithm "SHA256" `
-                -KeyLength 2048 `
                 -KeyExportPolicy Exportable `
                 -CertStoreLocation "Cert:\CurrentUser\My" `
                 -NotAfter (Get-Date).AddHours(4)
@@ -389,6 +421,10 @@ try {
 
             Add-MachineCertToStore -StoreName "Root" -CerPath $cerPath -ExpectedThumb $certThumb
             Add-MachineCertToStore -StoreName "TrustedPublisher" -CerPath $cerPath -ExpectedThumb $certThumb
+
+            $cvRes = Invoke-Native "certutil.exe" @("-verify", $cerPath)
+            Set-Content -Path (Join-Path $resDir "cert-verify.txt") -Value $cvRes.Output -Encoding UTF8
+            Write-RigLog ("certutil -verify exit=$($cvRes.ExitCode) summary=" + (($cvRes.Output -replace '\r?\n', ' | ').Trim()))
 
             $dDir = Join-Path $drvDstRoot "pl_vhid"
             $sysPath = Join-Path $dDir "pl_vhid.sys"
@@ -410,6 +446,12 @@ try {
         finally {
             if ($certThumb -and (Test-Path "Cert:\CurrentUser\My\$certThumb")) {
                 Remove-Item "Cert:\CurrentUser\My\$certThumb" -Force -ErrorAction SilentlyContinue
+            }
+            if ($certThumb) {
+                $null = Invoke-Native "certutil.exe" @("-user", "-delstore", "Root", $certThumb)
+                if (Test-Path "Cert:\CurrentUser\Root\$certThumb") {
+                    Remove-Item "Cert:\CurrentUser\Root\$certThumb" -Force -ErrorAction SilentlyContinue
+                }
             }
             if (Test-Path $certWork) { Remove-Item -Recurse -Force $certWork -ErrorAction SilentlyContinue }
         }
