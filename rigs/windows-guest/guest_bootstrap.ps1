@@ -127,10 +127,74 @@ Start-Sleep -Seconds 30
 
 function Remove-NextRun {
     try {
-        $delRes = Invoke-Native "schtasks.exe" @("/Delete", "/F", "/TN", $taskName)
-        Write-RigLog "schtasks /Delete exit=$($delRes.ExitCode) out=$($delRes.Output.Trim())"
+        $qRes = Invoke-Native "schtasks.exe" @("/Query", "/TN", $taskName)
+        if ($qRes.ExitCode -eq 0) {
+            $delRes = Invoke-Native "schtasks.exe" @("/Delete", "/F", "/TN", $taskName)
+            Write-RigLog "schtasks /Delete exit=$($delRes.ExitCode) out=$($delRes.Output.Trim())"
+        }
     } catch {}
     if (Test-Path $wrapperScript) { Remove-Item -Force $wrapperScript -ErrorAction SilentlyContinue }
+}
+
+function Add-MachineCertToStore([string]$StoreName, [string]$CerPath, [string]$ExpectedThumb) {
+    $regBase = "HKLM:\SOFTWARE\Microsoft\SystemCertificates\$StoreName"
+    $regCerts = Join-Path $regBase "Certificates"
+    $existsBefore = Test-Path $regBase
+    $ownerInfo = ""
+    if ($existsBefore) {
+        try { $ownerInfo = (Get-Acl $regBase).Owner } catch {}
+    }
+    Write-RigLog "Add-MachineCertToStore store=$StoreName existsBefore=$existsBefore owner=[$ownerInfo]"
+
+    New-Item -Path $regBase -Force -ErrorAction SilentlyContinue | Out-Null
+    New-Item -Path $regCerts -Force -ErrorAction SilentlyContinue | Out-Null
+
+    $attempts = New-Object System.Collections.Generic.List[string]
+
+    $cuRes = Invoke-Native "certutil.exe" @("-addstore", "-f", $StoreName, $CerPath)
+    $cuMsg = "certutil -addstore -f ${StoreName}: exit=$($cuRes.ExitCode) out=$($cuRes.Output.Trim() -replace '\r?\n', ' ')"
+    Write-RigLog $cuMsg
+    $attempts.Add($cuMsg)
+
+    $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
+        ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
+
+    if (-not $verified) {
+        try {
+            $x509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($CerPath)
+            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($StoreName, [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+            $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+            try {
+                $store.Add($x509)
+            } finally {
+                $store.Close()
+            }
+            $xMsg = "X509Store.Add(${StoreName}) completed"
+            Write-RigLog $xMsg
+            $attempts.Add($xMsg)
+        } catch {
+            $xMsg = "X509Store.Add(${StoreName}) failed: $($_.Exception.Message)"
+            Write-RigLog $xMsg
+            $attempts.Add($xMsg)
+        }
+        $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
+            ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
+    }
+
+    if (-not $verified) {
+        $entRes = Invoke-Native "certutil.exe" @("-enterprise", "-addstore", "-f", $StoreName, $CerPath)
+        $entMsg = "certutil -enterprise -addstore -f ${StoreName}: exit=$($entRes.ExitCode) out=$($entRes.Output.Trim() -replace '\r?\n', ' ')"
+        Write-RigLog $entMsg
+        $attempts.Add($entMsg)
+        $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
+            ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0) -or
+            ((Invoke-Native "certutil.exe" @("-enterprise", "-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
+    }
+
+    Write-RigLog "Add-MachineCertToStore store=$StoreName verified=$verified"
+    if (-not $verified) {
+        throw "Failed to add certificate $ExpectedThumb to LocalMachine\$StoreName ($($attempts -join ' | '))"
+    }
 }
 
 function Collect-GuestDiagnostics([string]$outDir) {
@@ -323,8 +387,8 @@ try {
             Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
             Set-Content -Path $certThumbFile -Value $certThumb -Encoding ASCII
 
-            Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
-            Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" | Out-Null
+            Add-MachineCertToStore -StoreName "Root" -CerPath $cerPath -ExpectedThumb $certThumb
+            Add-MachineCertToStore -StoreName "TrustedPublisher" -CerPath $cerPath -ExpectedThumb $certThumb
 
             $dDir = Join-Path $drvDstRoot "pl_vhid"
             $sysPath = Join-Path $dDir "pl_vhid.sys"
@@ -530,6 +594,10 @@ try {
         if (Test-Path $certThumbFile) {
             $thumb = (Get-Content -Raw $certThumbFile).Trim()
             if ($thumb) {
+                $null = Invoke-Native "certutil.exe" @("-delstore", "Root", $thumb)
+                $null = Invoke-Native "certutil.exe" @("-delstore", "TrustedPublisher", $thumb)
+                $null = Invoke-Native "certutil.exe" @("-enterprise", "-delstore", "Root", $thumb)
+                $null = Invoke-Native "certutil.exe" @("-enterprise", "-delstore", "TrustedPublisher", $thumb)
                 Remove-Item "Cert:\LocalMachine\Root\$thumb" -Force -ErrorAction SilentlyContinue
                 Remove-Item "Cert:\LocalMachine\TrustedPublisher\$thumb" -Force -ErrorAction SilentlyContinue
             }
