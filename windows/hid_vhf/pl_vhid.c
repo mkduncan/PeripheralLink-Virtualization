@@ -237,10 +237,12 @@ PlContractStatus pl_vhid_core_get_last_input_report(const PlVHidCoreState* st,
                                                     size_t out_cap,
                                                     size_t* out_len) {
     size_t i;
+    if (out_len) {
+        *out_len = 0u;
+    }
     if (!st || !out_len || !out_buf) {
         return PL_CSTATUS_INVALID_ARG;
     }
-    *out_len = 0u;
     if (st->surprise_removed) {
         return PL_CSTATUS_DEVICE_REMOVED;
     }
@@ -266,12 +268,14 @@ PlContractStatus pl_vhid_core_read_input_report(PlVHidCoreState* st,
                                                 size_t out_cap,
                                                 size_t* out_len) {
     const PlVHidReportEntry* slot;
-    if (!st || !out_len || (out_cap > 0u && !out_buf)) {
-        return PL_CSTATUS_INVALID_ARG;
+    if (out_len) {
+        *out_len = 0u;
     }
-    *out_len = 0u;
     if (out_report_id) {
         *out_report_id = 0u;
+    }
+    if (!st || !out_len || (out_cap > 0u && !out_buf)) {
+        return PL_CSTATUS_INVALID_ARG;
     }
     if (st->surprise_removed) {
         return PL_CSTATUS_DEVICE_REMOVED;
@@ -330,12 +334,14 @@ PlContractStatus pl_vhid_core_read_output_report(PlVHidCoreState* st,
                                                  size_t out_cap,
                                                  size_t* out_len) {
     const PlVHidReportEntry* slot;
-    if (!st || !out_len || (out_cap > 0u && !out_buf)) {
-        return PL_CSTATUS_INVALID_ARG;
+    if (out_len) {
+        *out_len = 0u;
     }
-    *out_len = 0u;
     if (out_report_id) {
         *out_report_id = 0u;
+    }
+    if (!st || !out_len || (out_cap > 0u && !out_buf)) {
+        return PL_CSTATUS_INVALID_ARG;
     }
     if (st->surprise_removed) {
         return PL_CSTATUS_DEVICE_REMOVED;
@@ -405,10 +411,12 @@ PlContractStatus pl_vhid_core_get_feature_report(const PlVHidCoreState* st,
                                                  size_t out_cap,
                                                  size_t* out_len) {
     size_t i;
+    if (out_len) {
+        *out_len = 0u;
+    }
     if (!st || !out_len || (out_cap > 0u && !out_buf)) {
         return PL_CSTATUS_INVALID_ARG;
     }
-    *out_len = 0u;
     if (st->surprise_removed) {
         return PL_CSTATUS_DEVICE_REMOVED;
     }
@@ -468,10 +476,12 @@ PlContractStatus pl_vhid_core_pop_event_frame(PlVHidCoreState* st,
     PlContractStatus enc_st;
     size_t needed;
 
+    if (out_written) {
+        *out_written = 0u;
+    }
     if (!st || !out_frame || !out_written) {
         return PL_CSTATUS_INVALID_ARG;
     }
-    *out_written = 0u;
     if (st->event_count == 0u) {
         return st->surprise_removed ? PL_CSTATUS_DEVICE_REMOVED : PL_CSTATUS_TIMEOUT;
     }
@@ -545,10 +555,12 @@ PlContractStatus pl_vhid_core_handle_frame(PlVHidCoreState* st,
     uint8_t reply_buf[PL_VHID_MAX_REPORT_DESC + 16u];
     size_t reply_len = 0u;
 
+    if (out_written) {
+        *out_written = 0u;
+    }
     if (!st || !in_frame || !out_frame || !out_written) {
         return PL_CSTATUS_INVALID_ARG;
     }
-    *out_written = 0u;
     memset(&req, 0, sizeof(req));
     memset(&resp, 0, sizeof(resp));
     memset(reply_buf, 0, sizeof(reply_buf));
@@ -912,7 +924,7 @@ static VOID PlVHidTraceEmit(USHORT EventId,
     EventDataDescCreate(&data[3], &Generation, sizeof(Generation));
     EventDataDescCreate(&data[4], &Code, sizeof(Code));
     EventDataDescCreate(&data[5], &Status, sizeof(Status));
-    (void)EtwWrite(g_PlVHidEtwRegHandle, &desc, 6u, data);
+    (void)EtwWrite(g_PlVHidEtwRegHandle, &desc, NULL, 6u, data);
 }
 
 static ULONG PlVHidCancelPollRequests(_In_ PPL_VHID_WDF_CTX ctx,
@@ -1272,9 +1284,9 @@ static VOID EvtVhfAsyncOperationWriteReport(PVOID VhfClientContext,
     VhfAsyncOperationComplete(VhfOperationHandle, vhfStatus);
 }
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
 static VOID PlVHidDeleteVhfSynchronized(_In_ PPL_VHID_WDF_CTX ctx) {
     VHFHANDLE handleToDelete = NULL;
-    BOOLEAN atPassive = (KeGetCurrentIrql() == PASSIVE_LEVEL) ? TRUE : FALSE;
 
     WdfSpinLockAcquire(ctx->Lock);
     ctx->VhfDeleting = TRUE;
@@ -1284,10 +1296,8 @@ static VOID PlVHidDeleteVhfSynchronized(_In_ PPL_VHID_WDF_CTX ctx) {
 
     if (handleToDelete != NULL) {
         /* Drain any in-flight VhfReadReportSubmit calls before deleting VHF handle */
-        if (atPassive) {
-            KeWaitForSingleObject(&ctx->VhfDrainEvent, Executive, KernelMode, FALSE, NULL);
-        }
-        VhfDelete(handleToDelete, atPassive);
+        KeWaitForSingleObject(&ctx->VhfDrainEvent, Executive, KernelMode, FALSE, NULL);
+        VhfDelete(handleToDelete, TRUE);
     }
 }
 
@@ -1417,8 +1427,10 @@ static NTSTATUS PlVHidSubmitQueuedInputToVhf(_In_ WDFDEVICE Device) {
 _Use_decl_annotations_
 static VOID EvtFileCreate(WDFDEVICE Device, WDFREQUEST Request, WDFFILEOBJECT FileObject) {
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(Device);
-    PPL_VHID_FILE_CTX fctx = PlVHidGetFileContext(FileObject);
-    fctx->SessionId = 0u;
+    if (FileObject != NULL) {
+        PPL_VHID_FILE_CTX fctx = PlVHidGetFileContext(FileObject);
+        fctx->SessionId = 0u;
+    }
     PlVHidTraceEmit(PL_VHID_TRACE_SESSION, 4u, 0u, 0u,
                     ctx->Core ? ctx->Core->device_id : 1u,
                     ctx->Core ? ctx->Core->generation : 0u,
@@ -1428,6 +1440,9 @@ static VOID EvtFileCreate(WDFDEVICE Device, WDFREQUEST Request, WDFFILEOBJECT Fi
 
 _Use_decl_annotations_
 static VOID EvtFileCleanup(WDFFILEOBJECT FileObject) {
+    if (FileObject == NULL) {
+        return;
+    }
     WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(device);
     PPL_VHID_FILE_CTX fctx = PlVHidGetFileContext(FileObject);
@@ -1446,8 +1461,11 @@ static VOID EvtFileCleanup(WDFFILEOBJECT FileObject) {
 
 _Use_decl_annotations_
 static VOID EvtFileClose(WDFFILEOBJECT FileObject) {
-    PPL_VHID_FILE_CTX fctx = PlVHidGetFileContext(FileObject);
-    PlVHidTraceEmit(PL_VHID_TRACE_SESSION, 4u, fctx->SessionId, 0u, 1u, 0u, 0x0003u, STATUS_SUCCESS);
+    uint64_t sessId = 0u;
+    if (FileObject != NULL) {
+        sessId = PlVHidGetFileContext(FileObject)->SessionId;
+    }
+    PlVHidTraceEmit(PL_VHID_TRACE_SESSION, 4u, sessId, 0u, 1u, 0u, 0x0003u, STATUS_SUCCESS);
 }
 
 _Use_decl_annotations_
@@ -1846,10 +1864,18 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(device);
 
     if (ctx->PollQueue != NULL) {
-        WdfIoQueuePurgeSynchronously(ctx->PollQueue);
+        WdfIoQueuePurge(ctx->PollQueue, WDF_NO_EVENT_CALLBACK, WDF_NO_CONTEXT);
     }
     if (ctx->Lock != NULL) {
-        PlVHidDeleteVhfSynchronized(ctx);
+        VHFHANDLE residual = NULL;
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->VhfDeleting = TRUE;
+        residual = ctx->VhfHandle;
+        ctx->VhfHandle = NULL;
+        WdfSpinLockRelease(ctx->Lock);
+        if (residual != NULL) {
+            VhfDelete(residual, FALSE);
+        }
     }
 }
 

@@ -68,6 +68,9 @@
 #ifndef _Success_
 #define _Success_(expr)
 #endif
+#ifndef _Use_decl_annotations_
+#define _Use_decl_annotations_
+#endif
 #endif
 #include "pl_contract/pl_contract_wire.h"
 #include "pl_contract/pl_contract_ioctl.h"
@@ -211,6 +214,7 @@ PlContractStatus pl_vhid_core_submit_input_report(_Inout_ PlVHidCoreState* st,
                                                   size_t len);
 
 _Check_return_
+_Success_(return == PL_CSTATUS_OK)
 PlContractStatus pl_vhid_core_get_last_input_report(_In_ const PlVHidCoreState* st,
                                                     uint8_t report_id,
                                                     _Out_writes_bytes_to_(out_cap, *out_len) uint8_t* out_buf,
@@ -218,6 +222,7 @@ PlContractStatus pl_vhid_core_get_last_input_report(_In_ const PlVHidCoreState* 
                                                     _Out_ size_t* out_len);
 
 _Check_return_
+_Success_(return == PL_CSTATUS_OK)
 PlContractStatus pl_vhid_core_read_input_report(_Inout_ PlVHidCoreState* st,
                                                 _Out_opt_ uint8_t* out_report_id,
                                                 _Out_writes_bytes_to_opt_(out_cap, *out_len) uint8_t* out_buf,
@@ -231,6 +236,7 @@ PlContractStatus pl_vhid_core_write_output_report(_Inout_ PlVHidCoreState* st,
                                                   size_t len);
 
 _Check_return_
+_Success_(return == PL_CSTATUS_OK)
 PlContractStatus pl_vhid_core_read_output_report(_Inout_ PlVHidCoreState* st,
                                                  _Out_opt_ uint8_t* out_report_id,
                                                  _Out_writes_bytes_to_opt_(out_cap, *out_len) uint8_t* out_buf,
@@ -244,6 +250,7 @@ PlContractStatus pl_vhid_core_set_feature_report(_Inout_ PlVHidCoreState* st,
                                                  size_t len);
 
 _Check_return_
+_Success_(return == PL_CSTATUS_OK)
 PlContractStatus pl_vhid_core_get_feature_report(_In_ const PlVHidCoreState* st,
                                                  uint8_t report_id,
                                                  _Out_writes_bytes_to_opt_(out_cap, *out_len) uint8_t* out_buf,
@@ -258,6 +265,7 @@ PlContractStatus pl_vhid_core_push_event(_Inout_ PlVHidCoreState* st,
                                          size_t payload_len);
 
 _Check_return_
+_Success_(return == PL_CSTATUS_OK)
 PlContractStatus pl_vhid_core_pop_event_frame(_Inout_ PlVHidCoreState* st,
                                               uint64_t session_id,
                                               uint64_t request_id,
@@ -270,6 +278,7 @@ void pl_vhid_core_surprise_remove(_Inout_ PlVHidCoreState* st);
 
 /* Canonical PLK1 wire frame dispatcher */
 _Check_return_
+_Success_(return == PL_CSTATUS_OK)
 PlContractStatus pl_vhid_core_handle_frame(_Inout_ PlVHidCoreState* st,
                                            _In_reads_bytes_(in_len) const uint8_t* in_frame,
                                            size_t in_len,

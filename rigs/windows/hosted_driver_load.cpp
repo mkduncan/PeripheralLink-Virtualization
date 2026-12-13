@@ -1003,17 +1003,67 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
         }
         DWORD waitRem = WaitForSingleObject(ov.hEvent, 5000);
         CloseHandle(ov.hEvent);
-        CloseHandle(hCtl);
-        *ioHandle = INVALID_HANDLE_VALUE;
         if (waitRem != WAIT_OBJECT_0) {
+            CloseHandle(hCtl);
+            *ioHandle = INVALID_HANDLE_VALUE;
             *outDetail = "surprise_poll_did_not_complete";
             return false;
         }
+
+        /*
+         * While hCtl remains open, PnP processes IRP_MN_SURPRISE_REMOVAL (EvtDeviceSurpriseRemoval),
+         * tearing down the VHF HID interface while holding IRP_MN_REMOVE_DEVICE until handle close.
+         */
+        {
+            uint8_t staleIn[PL_CONTRACT_HEADER_SIZE]{}, staleOut[256]{};
+            size_t staleInLen = 0;
+            PlContractHeader staleHdr{};
+            pl_contract_header_init(&staleHdr, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_DESC, nextReq++, 1u, 1u);
+            staleHdr.device_generation = 1u; /* stale pre-removal generation */
+            pl_contract_encode_frame(&staleHdr, nullptr, 0u, staleIn, sizeof(staleIn), &staleInLen);
+            DWORD stBytes = 0, stErr = 0;
+            bool staleOk = send_ioctl_sync_ov(
+                hCtl, IOCTL_PL_TRANSACT, staleIn, static_cast<DWORD>(staleInLen),
+                staleOut, sizeof(staleOut), &stBytes, &stErr);
+            if (staleOk) {
+                PlContractHeader stResp{};
+                if (pl_contract_validate_frame(staleOut, stBytes, &stResp, nullptr, nullptr) == PL_CSTATUS_OK &&
+                    stResp.status == PL_CSTATUS_OK) {
+                    CloseHandle(hCtl);
+                    *ioHandle = INVALID_HANDLE_VALUE;
+                    *outDetail = "stale_gen_unexpectedly_succeeded_after_surprise_remove";
+                    return false;
+                }
+            }
+        }
+
+        bool hidGone = false;
+        for (int attempt = 0; attempt < 34; ++attempt) {
+            if (find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209").empty()) {
+                hidGone = true;
+                break;
+            }
+            Sleep(150);
+        }
+        CloseHandle(hCtl);
+        *ioHandle = INVALID_HANDLE_VALUE;
+        if (!hidGone) {
+            *outDetail = "hid_interface_still_present_after_surprise_removal";
+            return false;
+        }
+        Sleep(300);
 
         if (!restart_devnode_if_needed(spec.hwId, 15000)) {
             *outDetail = "post_surprise_restart_failed";
             return false;
         }
+
+        std::wstring restartedHid = find_hid_interface_for_ids(PL_VHID_VID_SYNTHETIC, PL_VHID_PID_VENDOR_8B, 10000);
+        if (restartedHid.empty()) {
+            *outDetail = "post_surprise_hid_interface_missing";
+            return false;
+        }
+        *classIfacePath = restartedHid;
 
         std::wstring newCtlPath;
         for (int attempt = 0; attempt < 20 && newCtlPath.empty(); ++attempt) {
