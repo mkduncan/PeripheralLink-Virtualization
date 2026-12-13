@@ -103,7 +103,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vserial:
-    name: "Hosted Windows 2025: pl_vserial UMDF Load & Handshake Probe (TESTSIGNING On)"
+    name: "Hosted Windows 2025: pl_vserial UMDF Load & Handshake (Framework Verifier Enabled)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -165,7 +165,8 @@ jobs:
             -PackageDir "$env:RUNNER_TEMP\hosted-vserial-pkg\pl_vserial" `
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
             -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
-            -ReportDir "$env:RUNNER_TEMP\hosted-vserial-reports"
+            -ReportDir "$env:RUNNER_TEMP\hosted-vserial-reports" `
+            -RequireHelloOk
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -242,4 +243,144 @@ jobs:
         with:
           name: windows-hosted-load-pl_vhid-report
           path: ${{ runner.temp }}\hosted-vhid-reports
+          retention-days: 14
+
+  hosted-load-pl_vnet:
+    name: "Hosted Windows 2025: pl_vnet NetAdapterCx Load & Handshake (Framework Verifier Enabled)"
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build pl_vnet KMDF + NetAdapterCx Driver via MSBuild
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\net_netadaptercx\pl_vnet.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild /nr:false
+      - name: Stage, Ephemeral Test-Sign & Verify pl_vnet Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$env:RUNNER_TEMP\hosted-vnet-pkg" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vnet-reports" `
+            -OnlyDrivers pl_vnet `
+            -KeepSignedPackages
+      - name: Build hosted_driver_load.exe Helper (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+            "$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj" `
+            /Fe:"$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
+            /link setupapi.lib newdev.lib cfgmgr32.lib
+      - name: Load pl_vnet on Hosted windows-2025
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_hosted_driver_load.ps1 `
+            -DriverName pl_vnet `
+            -Kind kmdf `
+            -PackageDir "$env:RUNNER_TEMP\hosted-vnet-pkg\pl_vnet" `
+            -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
+            -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vnet-reports" `
+            -RequireHelloOk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-hosted-load-pl_vnet-report
+          path: ${{ runner.temp }}\hosted-vnet-reports
+          retention-days: 14
+
+  hosted-load-pl_vusb:
+    name: "Hosted Windows 2025: pl_vusb UdeCx Load & Handshake (Framework Verifier Enabled)"
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build pl_vusb KMDF + UdeCx Driver via MSBuild
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.vcxproj /p:Configuration=Release /p:Platform=x64 /t:Rebuild /nr:false
+      - name: Stage, Ephemeral Test-Sign & Verify pl_vusb Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$env:RUNNER_TEMP\hosted-vusb-pkg" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vusb-reports" `
+            -OnlyDrivers pl_vusb `
+            -KeepSignedPackages
+      - name: Build hosted_driver_load.exe Helper (/MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+            "$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj" `
+            /Fe:"$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
+            /link setupapi.lib newdev.lib cfgmgr32.lib
+      - name: Load pl_vusb on Hosted windows-2025
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\run_hosted_driver_load.ps1 `
+            -DriverName pl_vusb `
+            -Kind kmdf `
+            -PackageDir "$env:RUNNER_TEMP\hosted-vusb-pkg\pl_vusb" `
+            -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
+            -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
+            -ReportDir "$env:RUNNER_TEMP\hosted-vusb-reports" `
+            -RequireHelloOk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-hosted-load-pl_vusb-report
+          path: ${{ runner.temp }}\hosted-vusb-reports
           retention-days: 14

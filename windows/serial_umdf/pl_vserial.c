@@ -129,13 +129,52 @@ PlContractStatus pl_vserial_core_handle_frame(PlVSerialCoreState* st,
     uint8_t* reply_buf = st->scratch_reply;
     size_t reply_len = 0;
 
-    if (req.family_id == PL_FAMILY_CONTROL && req.op_code == PL_OP_CANCEL) {
-        pl_vserial_core_cancel_pending(st);
-        resp.status = PL_CSTATUS_OK;
-    } else if (req.family_id == PL_FAMILY_CONTROL && req.op_code == PL_OP_DEVICE_REMOVE) {
-        pl_vserial_core_surprise_remove(st);
-        resp.device_generation = st->generation;
-        resp.status = PL_CSTATUS_OK;
+    if (req.family_id == PL_FAMILY_CONTROL) {
+        switch (req.op_code) {
+            case PL_OP_HELLO: {
+                PlHelloPayload client_h, server_h, neg;
+                PlContractStatus st2 = pl_hello_decode(payload, payload_len, &client_h);
+                if (st2 == PL_CSTATUS_OK) {
+                    server_h.min_major = PL_CONTRACT_VERSION_MAJOR;
+                    server_h.max_major = PL_CONTRACT_VERSION_MAJOR;
+                    server_h.preferred_minor = PL_CONTRACT_VERSION_MINOR;
+                    server_h.reserved = 0u;
+                    server_h.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
+                    server_h.fidelity_level = 3u; /* V3: UMDF 2 Virtual Serial COM Port */
+                    server_h.capability_mask = PL_CCAP_SERIAL | PL_CCAP_FAULT_INJECT;
+                    st2 = pl_contract_negotiate(&client_h, &server_h, &neg);
+                    if (st2 == PL_CSTATUS_OK) {
+                        st2 = pl_hello_encode(&neg, reply_buf, PL_VSERIAL_MAX_REPLY_BYTES);
+                        if (st2 == PL_CSTATUS_OK) {
+                            reply_len = PL_HELLO_PAYLOAD_SIZE;
+                        }
+                    }
+                }
+                resp.status = st2;
+                break;
+            }
+            case PL_OP_PING: {
+                size_t echo_len = (payload_len < PL_VSERIAL_MAX_REPLY_BYTES) ? payload_len : PL_VSERIAL_MAX_REPLY_BYTES;
+                if (echo_len > 0u && payload != NULL) {
+                    memcpy(reply_buf, payload, echo_len);
+                }
+                reply_len = echo_len;
+                resp.status = PL_CSTATUS_OK;
+                break;
+            }
+            case PL_OP_CANCEL:
+                pl_vserial_core_cancel_pending(st);
+                resp.status = PL_CSTATUS_OK;
+                break;
+            case PL_OP_DEVICE_REMOVE:
+                pl_vserial_core_surprise_remove(st);
+                resp.device_generation = st->generation;
+                resp.status = PL_CSTATUS_OK;
+                break;
+            default:
+                resp.status = PL_CSTATUS_UNSUPPORTED_OP;
+                break;
+        }
     } else if (req.family_id == PL_FAMILY_SERIAL) {
         switch (req.op_code) {
             case PL_SERIAL_OP_SET_LINE_CODING: {

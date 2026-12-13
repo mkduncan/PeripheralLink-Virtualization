@@ -13,10 +13,19 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 STAGE_DIR="${1:-}"
 RESULTS_DIR="${2:-${REPO_ROOT}/build/windows-guest-results}"
+DRIVER_NAME="${3:-pl_vhid}"
 
-if [[ -z "${STAGE_DIR}" || ! -f "${STAGE_DIR}/drivers/pl_vhid/pl_vhid.inf" || ! -f "${STAGE_DIR}/drivers/pl_vhid/pl_vhid.sys" || ! -f "${STAGE_DIR}/drivers/pl_vhid/pl_vhid.cat" || ! -f "${STAGE_DIR}/tools/hosted_driver_load.exe" ]]; then
-  echo "Usage: $0 <unsigned-stage-dir> [results-dir]" >&2
-  echo "Expected <unsigned-stage-dir>/drivers/pl_vhid/pl_vhid.{inf,sys,cat} and tools/hosted_driver_load.exe" >&2
+case "${DRIVER_NAME}" in
+  pl_vhid|pl_vnet|pl_vusb) ;;
+  *)
+    echo "ERROR: Unsupported guest driver '${DRIVER_NAME}' (expected pl_vhid, pl_vnet, or pl_vusb)" >&2
+    exit 2
+    ;;
+esac
+
+if [[ -z "${STAGE_DIR}" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.inf" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.sys" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.cat" || ! -f "${STAGE_DIR}/tools/hosted_driver_load.exe" ]]; then
+  echo "Usage: $0 <unsigned-stage-dir> [results-dir] [driver-name]" >&2
+  echo "Expected <unsigned-stage-dir>/drivers/${DRIVER_NAME}/${DRIVER_NAME}.{inf,sys,cat} and tools/hosted_driver_load.exe" >&2
   exit 2
 fi
 
@@ -281,16 +290,19 @@ rm -rf "${OEM_DIR}"
 SYS_DISK="${WORKDIR}/win2025.qcow2"
 qemu-img create -f qcow2 "${SYS_DISK}" 30G >/dev/null
 
+printf '%s\n' "${DRIVER_NAME}" > "${WORKDIR}/target_driver.txt"
+
 IO_IMG="${WORKDIR}/io.img"
 truncate -s 256M "${IO_IMG}"
 printf 'label: dos\n2048,,c\n' | sfdisk --quiet "${IO_IMG}"
 mkfs.vfat -F 32 -n "PLIO" --offset=2048 "${IO_IMG}" >/dev/null
 IO_PART="${IO_IMG}@@1M"
-mmd -i "${IO_PART}" ::/drivers ::/drivers/pl_vhid ::/tools ::/scripts ::/results
-mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/pl_vhid"/* ::/drivers/pl_vhid/
+mmd -i "${IO_PART}" ::/drivers "::/drivers/${DRIVER_NAME}" ::/tools ::/scripts ::/results
+mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/${DRIVER_NAME}"/* "::/drivers/${DRIVER_NAME}/"
 mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/hosted_driver_load.exe" ::/tools/
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/firstlogon.ps1" ::/scripts/
+mcopy -i "${IO_PART}" "${WORKDIR}/target_driver.txt" ::/scripts/target_driver.txt
 mdir -i "${IO_PART}" ::
 
 SERIAL_LOG="${RESULTS_DIR}/guest-serial.log"
@@ -523,11 +535,13 @@ fi
 echo "=== plio/guest-summary.json ==="
 cat "${SUMMARY_JSON}"
 
-python3 - "${SUMMARY_JSON}" <<'PY'
+python3 - "${SUMMARY_JSON}" "${DRIVER_NAME}" <<'PY'
 import json, sys
 raw = open(sys.argv[1], "rb").read().decode("utf-8-sig")
+expected_driver = sys.argv[2]
 d = json.loads(raw)
 print("Parsed guest-summary:",
+      "driver=", d.get("driver"),
       "status=", d.get("status"),
       "testsigning=", d.get("testsigning_enabled"),
       "flags=", d.get("verifier_flags_hex"),
@@ -535,16 +549,22 @@ print("Parsed guest-summary:",
       "load_count=", d.get("load_count"),
       "unload_after_rem=", d.get("unload_count_after_rem"),
       "summary_nonzero=", d.get("summary_nonzero"),
+      "wdf_readback_ok=", d.get("wdf_verifier_readback_ok"),
+      "cert_removed_root=", d.get("cert_removed_root"),
+      "cert_removed_tp=", d.get("cert_removed_trusted_publisher"),
       "counters=", json.dumps(d.get("verifier_counters")),
       "test_ok=", d.get("test_under_dv_ok"),
       "remove_ok=", d.get("remove_under_dv_ok"),
       "bugcheck=", d.get("bugcheck_detected"),
       "minidumps=", d.get("minidump_count"))
+assert d.get("driver") == expected_driver, f"Driver mismatch: {d.get('driver')} != {expected_driver}"
 assert d.get("status") == "pass", f"Guest rig failed: {d}"
 assert d.get("testsigning_enabled") is True, f"Test-signing off: {d}"
-assert d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"pl_vhid not loaded under Driver Verifier: {d}"
+assert d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"{expected_driver} not loaded under Driver Verifier: {d}"
 assert d.get("verifier_flags_nonzero") is True, f"Verifier flags zero: {d}"
 assert d.get("summary_nonzero") is True, f"Driver Verifier summary counters all zero: {d}"
+assert d.get("wdf_verifier_readback_ok") is True, f"WDF Framework Verifier registry readback failed: {d}"
+assert d.get("cert_removed_root") is True and d.get("cert_removed_trusted_publisher") is True, f"Throwaway cert not removed: {d}"
 assert d.get("test_under_dv_ok") is True, f"Driver test under Driver Verifier failed: {d}"
 assert d.get("remove_under_dv_ok") is True, f"Driver remove under Driver Verifier failed: {d}"
 assert d.get("bugcheck_detected") is False, f"Bugcheck detected: {d}"
