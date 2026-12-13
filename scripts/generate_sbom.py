@@ -28,6 +28,9 @@ def main() -> int:
     parser.add_argument("--tag", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--ci-run-url", default="")
+    parser.add_argument("--linux-rig-url", default="")
+    parser.add_argument("--win-hosted-rig-url", default="")
+    parser.add_argument("--win-guest-rig-url", default="")
     args = parser.parse_args()
 
     dist = os.path.abspath(args.dist_dir)
@@ -95,11 +98,23 @@ def main() -> int:
                 "type": "application",
                 "name": "PeripheralLink-Virtualization",
                 "version": ver,
-                "description": "Virtual peripheral driver cores, unsigned WDK driver builds (never loaded), Linux PTY/netns tooling, and QEMU QMP orchestrator.",
+                "description": "Virtual peripheral driver cores, unsigned WDK driver builds, Linux virtual device tooling, and QEMU QMP orchestrator.",
                 "licenses": [{"license": {"id": "MIT"}}],
                 "properties": [
                     {"name": "peripherallink:commit", "value": args.commit},
                     {"name": "peripherallink:ci_run_url", "value": args.ci_run_url},
+                    *(
+                        [{"name": "peripherallink:linux_guest_rig_url", "value": args.linux_rig_url}]
+                        if args.linux_rig_url else []
+                    ),
+                    *(
+                        [{"name": "peripherallink:windows_driver_rig_url", "value": args.win_hosted_rig_url}]
+                        if args.win_hosted_rig_url else []
+                    ),
+                    *(
+                        [{"name": "peripherallink:windows_guest_rig_url", "value": args.win_guest_rig_url}]
+                        if args.win_guest_rig_url else []
+                    ),
                 ],
             },
         },
@@ -111,6 +126,11 @@ def main() -> int:
         json.dump(sbom, f, indent=2)
         f.write("\n")
 
+    rig_lines = (
+        (f"Linux Guest Rig:      {args.linux_rig_url}\n" if args.linux_rig_url else "")
+        + (f"Windows Hosted Rig:   {args.win_hosted_rig_url}\n" if args.win_hosted_rig_url else "")
+        + (f"Windows KVM Rig:      {args.win_guest_rig_url}\n" if args.win_guest_rig_url else "")
+    )
     notice_path = os.path.join(dist, "NOTICE.txt")
     with open(notice_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(
@@ -120,7 +140,8 @@ def main() -> int:
             "Any future out-of-tree Linux kernel module calling EXPORT_SYMBOL_GPL must carry\n"
             "a separate GPL-2.0-only license.\n\n"
             f"Commit:  {args.commit}\n"
-            f"CI Run:  {args.ci_run_url}\n\n"
+            f"CI Run:  {args.ci_run_url}\n"
+            f"{rig_lines}\n"
             "Windows WDK & Certification Disclosure:\n"
             "  - All 4 WDF driver projects build via MSBuild (/W4 /WX) against NuGet WDK\n"
             "    10.0.26100.6584 (KMDF 1.33, UMDF 2.33, UdeCx 1.1, NetAdapterCx 2.5) with\n"
