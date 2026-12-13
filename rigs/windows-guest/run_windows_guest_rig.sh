@@ -422,7 +422,8 @@ if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
   exit 1
 fi
 
-# Feed space/return over QMP during initial UEFI boot to pass "Press any key to boot from CD or DVD..."
+# Feed key 'a' over QMP during initial UEFI boot to pass "Press any key to boot from CD or DVD..."
+# without pressing Space/Enter later inside Windows Setup GUI (which triggers the focused [Cancel] button).
 python3 - "${QMP_SOCK}" <<'PY' || true
 import json, socket, sys, time
 sock_path = sys.argv[1]
@@ -443,8 +444,8 @@ with s:
     f.readline()
     f.write(b'{"execute":"qmp_capabilities"}\n')
     f.readline()
-    for _ in range(25):
-        for key in ("spc", "ret"):
+    for _ in range(12):
+        for key in ("a",):
             cmd = json.dumps({
                 "execute": "send-key",
                 "arguments": {"keys": [{"type": "qcode", "data": key}], "hold-time": 50},

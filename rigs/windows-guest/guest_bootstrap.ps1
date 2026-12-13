@@ -246,6 +246,41 @@ function Collect-GuestDiagnostics([string]$outDir) {
     } catch {}
 }
 
+function Get-GuestBugcheckInfo {
+    $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
+    $bugcheckEvents = @()
+    try {
+        $sysEv = Get-WinEvent -LogName System -MaxEvents 150 -ErrorAction SilentlyContinue
+        foreach ($ev in $sysEv) {
+            if ($ev.Id -eq 1001 -and $ev.Message -match '(?i)bugcheck|reboot from a bugcheck') {
+                $bugcheckEvents += ("{0:o} Id={1} {2}: {3}" -f $ev.TimeCreated, $ev.Id, $ev.ProviderName, ($ev.Message -replace '\r?\n', ' '))
+            } elseif ($ev.Id -eq 41 -and $ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power') {
+                $bcDetail = ""
+                if ($ev.Properties -and $ev.Properties.Count -ge 5) {
+                    $codeVal = [uint64]$ev.Properties[0].Value
+                    if ($codeVal -ne 0) {
+                        $p1 = [uint64]$ev.Properties[1].Value
+                        $p2 = [uint64]$ev.Properties[2].Value
+                        $p3 = [uint64]$ev.Properties[3].Value
+                        $p4 = [uint64]$ev.Properties[4].Value
+                        $bcDetail = ("BugcheckCode=0x{0:X} P1=0x{1:X} P2=0x{2:X} P3=0x{3:X} P4=0x{4:X}" -f $codeVal, $p1, $p2, $p3, $p4)
+                    }
+                } elseif ($ev.Message -match '(?i)BugcheckCode\s*[1-9]') {
+                    $bcDetail = ($ev.Message -replace '\r?\n', ' ')
+                }
+                if ($bcDetail) {
+                    $bugcheckEvents += ("{0:o} Id={1} {2}: {3} | {4}" -f $ev.TimeCreated, $ev.Id, $ev.ProviderName, $bcDetail, ($ev.Message -replace '\r?\n', ' '))
+                }
+            }
+        }
+    } catch {}
+    return [PSCustomObject]@{
+        minidumps         = $minidumps
+        bugcheck_events   = $bugcheckEvents
+        bugcheck_detected = ($minidumps.Count -gt 0) -or ($bugcheckEvents.Count -gt 0)
+    }
+}
+
 function Flush-PlioVolume {
     try {
         Get-Volume -FileSystemLabel "PLIO" -ErrorAction SilentlyContinue | Write-VolumeCache -ErrorAction SilentlyContinue
@@ -592,6 +627,47 @@ try {
         $testExe = "C:\pl_tools\hosted_driver_load.exe"
         if (-not (Test-Path $testExe)) { $testExe = Join-Path $ioRoot "tools\hosted_driver_load.exe" }
 
+        Begin-Step "stage3_check_prior_bugcheck"
+        $priorBc = Get-GuestBugcheckInfo
+        if ($priorBc.bugcheck_detected) {
+            foreach ($be in $priorBc.bugcheck_events) {
+                Write-RigLog "PL_PRIOR_BUGCHECK $be"
+            }
+            if ($priorBc.minidumps.Count -gt 0) {
+                $dumpDst = Join-Path $resDir "dumps"
+                New-Item -ItemType Directory -Force -Path $dumpDst | Out-Null
+                foreach ($d in $priorBc.minidumps) {
+                    Write-RigLog "PL_PRIOR_MINIDUMP name=$($d.Name) bytes=$($d.Length)"
+                    Copy-Item -Path $d.FullName -Destination $dumpDst -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Collect-GuestDiagnostics $resDir
+            $priorSummary = [PSCustomObject]@{
+                status                 = "fail"
+                driver                 = $script:driverName
+                failed_stage           = 3
+                os_caption             = $os.Caption
+                os_build               = $os.BuildNumber
+                system_start_opts      = $startOpts
+                testsigning_enabled    = $testSigningOn
+                verifier_driver_loaded = $false
+                verifier_flags_nonzero = $false
+                bugcheck_detected      = $true
+                minidump_count         = $priorBc.minidumps.Count
+                bugcheck_events        = $priorBc.bugcheck_events
+                error                  = "Guest bugchecked in Stage 3 before completion"
+            }
+            $priorSummary | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $resDir "guest-summary.json") -Encoding UTF8
+            Remove-NextRun
+            End-Step "stage3_check_prior_bugcheck bugcheck=True"
+            Write-RigLog "PL_GUEST_RIG_COMPLETE status=fail bugcheck=True"
+            Flush-PlioVolume
+            shutdown.exe /s /t 0
+            Start-Sleep -Seconds 60
+            exit 1
+        }
+        End-Step "stage3_check_prior_bugcheck bugcheck=False"
+
         Begin-Step "stage3_wait_driver_running"
         $scState = ""
         for ($w = 0; $w -lt 60; $w++) {
@@ -690,17 +766,9 @@ try {
         End-Step "stage3_cleanup_package_verifier_cert"
 
         Begin-Step "stage3_check_bugchecks_and_summarize"
-        $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
-        $bugcheckEvents = @()
-        try {
-            $sysEv = Get-WinEvent -LogName System -MaxEvents 120 -ErrorAction SilentlyContinue
-            foreach ($ev in $sysEv) {
-                if (($ev.Id -eq 1001 -and $ev.Message -match '(?i)bugcheck|reboot from a bugcheck') -or
-                    ($ev.Id -eq 41 -and $ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $ev.Message -match '(?i)BugcheckCode\s*[1-9]')) {
-                    $bugcheckEvents += ("{0:o} Id={1} {2}: {3}" -f $ev.TimeCreated, $ev.Id, $ev.ProviderName, ($ev.Message -replace '\r?\n', ' '))
-                }
-            }
-        } catch {}
+        $bcInfo = Get-GuestBugcheckInfo
+        $minidumps = $bcInfo.minidumps
+        $bugcheckEvents = $bcInfo.bugcheck_events
 
         if ($minidumps.Count -gt 0) {
             $dumpDst = Join-Path $resDir "dumps"
@@ -710,7 +778,7 @@ try {
             }
         }
 
-        $bugcheckDetected = ($minidumps.Count -gt 0) -or ($bugcheckEvents.Count -gt 0)
+        $bugcheckDetected = $bcInfo.bugcheck_detected
         $installObj = $null
         $testObj = $null
         $remObj = $null
