@@ -75,7 +75,7 @@ static const DriverSpec kDriverSpecs[] = {
         L"pl_vhid",
         &GUID_DEVCLASS_HIDCLASS,
         L"ROOT\\PeripheralLink_VHid",
-        L"PeripheralLink Virtual HID Device (KMDF VHF - V3)",
+        L"PeripheralLink Virtual HID Device (KMDF VHF)",
         &GUID_DEVINTERFACE_PL_VHID_CTL,
         nullptr,
         nullptr,

@@ -155,7 +155,7 @@ jobs:
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib
-      - name: Load pl_vserial Under UMDF Verifier on Hosted windows-2025
+      - name: Load pl_vserial on Hosted windows-2025
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -174,7 +174,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vhid:
-    name: "Hosted Windows 2025: pl_vhid KMDF Load, Framework Verifier & Driver Verifier"
+    name: "Hosted Windows 2025: pl_vhid KMDF Load & Handshake Probe (TESTSIGNING On)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -224,7 +224,7 @@ jobs:
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib
-      - name: Load pl_vhid Under KMDF Verifier & Live Driver Verifier on Hosted windows-2025
+      - name: Load pl_vhid on Hosted windows-2025
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
