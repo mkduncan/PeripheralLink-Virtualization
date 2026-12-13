@@ -1411,7 +1411,13 @@ static NTSTATUS PlVHidSubmitQueuedInputToVhf(_In_ WDFDEVICE Device) {
             packet.reportBufferLen = (ULONG)reportLen;
             packet.reportId = 0u;
         }
-        lastStatus = VhfReadReportSubmit(vhfHandle, &packet);
+        NTSTATUS submitStatus = VhfReadReportSubmit(vhfHandle, &packet);
+        if (!NT_SUCCESS(submitStatus)) {
+            PlVHidTraceEmit(PL_VHID_TRACE_VHF_ASYNC, 2u, 0u, 0u, 1u, 0u, PL_VHID_OP_SUBMIT_INPUT, submitStatus);
+            lastStatus = submitStatus;
+        } else {
+            lastStatus = STATUS_SUCCESS;
+        }
 
         WdfSpinLockAcquire(ctx->Lock);
         ctx->VhfActiveCalls--;
@@ -1491,6 +1497,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         bool hasSurpriseRemoveFlag = false;
         bool submitToVhf = false;
         bool rebuildVhf = false;
+        bool deleteVhfNow = false;
         bool triggerSurpriseRemoval = false;
         uint64_t cancelTargetReqId = 0u;
         uint64_t closeSessId = 0u;
@@ -1553,6 +1560,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                             rebuildVhf = true;
                         }
                     } else if (reqHdr.family_id == PL_FAMILY_CONTROL && reqHdr.op_code == PL_OP_DEVICE_REMOVE) {
+                        deleteVhfNow = true;
                         if (hasSurpriseRemoveFlag) {
                             triggerSurpriseRemoval = true;
                         }
@@ -1573,7 +1581,11 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             }
 
             if (submitToVhf) {
-                (void)PlVHidSubmitQueuedInputToVhf(device);
+                NTSTATUS vhfInSt = PlVHidSubmitQueuedInputToVhf(device);
+                if (!NT_SUCCESS(vhfInSt)) {
+                    PlVHidTraceEmit(PL_VHID_TRACE_VHF_ASYNC, 2u, reqHdr.session_id, reqHdr.request_id,
+                                    1u, respHdr.device_generation, PL_VHID_OP_SUBMIT_INPUT, vhfInSt);
+                }
             } else if (rebuildVhf) {
                 NTSTATUS vhfSt;
                 WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
@@ -1583,6 +1595,10 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                     PlVHidTraceEmit(PL_VHID_TRACE_IOCTL, 2u, reqHdr.session_id, reqHdr.request_id,
                                     1u, respHdr.device_generation, IOCTL_PL_TRANSACT, vhfSt);
                 }
+            } else if (deleteVhfNow) {
+                WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
+                PlVHidDeleteVhfSynchronized(ctx);
+                WdfWaitLockRelease(ctx->VhfLifecycleLock);
             }
 
             if (cst == PL_CSTATUS_BUFFER_TOO_SMALL) {
@@ -1751,11 +1767,7 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesRaw);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(Device);
-    NTSTATUS status;
-
-    WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
-    status = PlVHidCreateAndStartVhfLocked(Device);
-    WdfWaitLockRelease(ctx->VhfLifecycleLock);
+    NTSTATUS status = (ctx->Core != NULL) ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
 
     PlVHidTraceEmit(PL_VHID_TRACE_PNP_POWER, 4u, 0u, 0u, 1u,
                     ctx->Core ? ctx->Core->generation : 0u, 0x0010u, status);
@@ -1770,11 +1782,6 @@ static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device,
 
     if (ctx->PollQueue != NULL) {
         WdfIoQueuePurgeSynchronously(ctx->PollQueue);
-    }
-    if (ctx->VhfLifecycleLock != NULL) {
-        WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
-        PlVHidDeleteVhfSynchronized(ctx);
-        WdfWaitLockRelease(ctx->VhfLifecycleLock);
     }
     PlVHidTraceEmit(PL_VHID_TRACE_PNP_POWER, 4u, 0u, 0u, 1u,
                     ctx->Core ? ctx->Core->generation : 0u, 0x0011u, STATUS_SUCCESS);
@@ -1847,12 +1854,16 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     if (ctx->PollQueue != NULL) {
         WdfIoQueuePurgeSynchronously(ctx->PollQueue);
     }
-    if (ctx->VhfLifecycleLock != NULL) {
-        WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
-        PlVHidDeleteVhfSynchronized(ctx);
-        WdfWaitLockRelease(ctx->VhfLifecycleLock);
-    } else if (ctx->Lock != NULL) {
-        PlVHidDeleteVhfSynchronized(ctx);
+    if (ctx->Lock != NULL) {
+        VHFHANDLE residual = NULL;
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->VhfDeleting = TRUE;
+        residual = ctx->VhfHandle;
+        ctx->VhfHandle = NULL;
+        WdfSpinLockRelease(ctx->Lock);
+        if (residual != NULL) {
+            VhfDelete(residual, FALSE);
+        }
     }
     PlVHidTraceEmit(PL_VHID_TRACE_PNP_POWER, 3u, 0u, 0u, 1u,
                     ctx->Core ? ctx->Core->generation : 0u, 0x0040u, STATUS_DEVICE_REMOVED);
@@ -1867,14 +1878,18 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
         WdfIoQueuePurge(ctx->PollQueue, WDF_NO_EVENT_CALLBACK, WDF_NO_CONTEXT);
     }
     if (ctx->Lock != NULL) {
-        VHFHANDLE residual = NULL;
-        WdfSpinLockAcquire(ctx->Lock);
-        ctx->VhfDeleting = TRUE;
-        residual = ctx->VhfHandle;
-        ctx->VhfHandle = NULL;
-        WdfSpinLockRelease(ctx->Lock);
-        if (residual != NULL) {
-            VhfDelete(residual, FALSE);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            PlVHidDeleteVhfSynchronized(ctx);
+        } else {
+            VHFHANDLE residual = NULL;
+            WdfSpinLockAcquire(ctx->Lock);
+            ctx->VhfDeleting = TRUE;
+            residual = ctx->VhfHandle;
+            ctx->VhfHandle = NULL;
+            WdfSpinLockRelease(ctx->Lock);
+            if (residual != NULL) {
+                VhfDelete(residual, FALSE);
+            }
         }
     }
 }
@@ -1993,6 +2008,13 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
         status = WdfIoQueueCreate(device, &qCfg, &qAttrs, NULL);
     }
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
+    status = PlVHidCreateAndStartVhfLocked(device);
+    WdfWaitLockRelease(ctx->VhfLifecycleLock);
     if (!NT_SUCCESS(status)) {
         return status;
     }

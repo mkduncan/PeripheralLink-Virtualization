@@ -392,7 +392,7 @@ static bool send_contract_frame(HANDLE h,
 static std::wstring find_hid_interface_for_ids(uint16_t vid, uint16_t pid, int timeoutMs) {
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
     do {
-        auto ifaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
+        auto ifaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, nullptr);
         for (const auto& path : ifaces) {
             HANDLE hq = CreateFileW(
                 path.c_str(),
@@ -417,9 +417,34 @@ static std::wstring find_hid_interface_for_ids(uint16_t vid, uint16_t pid, int t
     return {};
 }
 
+static bool has_any_synthetic_hid_interface() {
+    auto ifaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, nullptr);
+    for (const auto& path : ifaces) {
+        HANDLE hq = CreateFileW(
+            path.c_str(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hq != INVALID_HANDLE_VALUE) {
+            HIDD_ATTRIBUTES attrs{};
+            attrs.Size = sizeof(attrs);
+            BOOL ok = HidD_GetAttributes(hq, &attrs);
+            CloseHandle(hq);
+            if (ok && attrs.VendorID == PL_VHID_VID_SYNTHETIC) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
     bool toggledDisable = false;
+    int attempt = 0;
     while (GetTickCount64() < deadline) {
         HDEVINFO hInfo = INVALID_HANDLE_VALUE;
         SP_DEVINFO_DATA did{};
@@ -431,7 +456,7 @@ static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
                 SetupDiDestroyDeviceInfoList(hInfo);
                 return true;
             }
-            if (!toggledDisable && (dnProblem != 0u || (dnStatus & 0x08u) == 0u)) {
+            if (!toggledDisable && (dnProblem != 0u || (attempt >= 6 && (dnStatus & 0x08u) == 0u))) {
                 SP_PROPCHANGE_PARAMS pcp{};
                 pcp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
                 pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
@@ -448,6 +473,7 @@ static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
             }
             SetupDiDestroyDeviceInfoList(hInfo);
         }
+        attempt++;
         Sleep(250);
     }
     return false;
@@ -1039,7 +1065,7 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
 
         bool hidGone = false;
         for (int attempt = 0; attempt < 34; ++attempt) {
-            if (find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209").empty()) {
+            if (!has_any_synthetic_hid_interface()) {
                 hidGone = true;
                 break;
             }
