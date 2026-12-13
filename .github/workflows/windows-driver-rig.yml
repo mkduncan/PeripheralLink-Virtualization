@@ -150,11 +150,11 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
       - name: Load pl_vserial on Hosted windows-2025
         shell: pwsh
         run: |
@@ -175,7 +175,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vhid:
-    name: "Hosted Windows 2025: pl_vhid KMDF Load & Handshake (Framework Verifier Enabled)"
+    name: "Hosted Windows 2025: pl_vhid KMDF/VHF Load, Multi-Personality HID Round-Trip & IOCTL/Cancel/Removal (Framework Verifier Enabled)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -220,11 +220,11 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
       - name: Load pl_vhid on Hosted windows-2025
         shell: pwsh
         run: |
@@ -290,11 +290,11 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
       - name: Load pl_vnet on Hosted windows-2025
         shell: pwsh
         run: |
@@ -360,11 +360,11 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
       - name: Load pl_vusb on Hosted windows-2025
         shell: pwsh
         run: |

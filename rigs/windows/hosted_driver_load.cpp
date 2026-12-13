@@ -7,6 +7,8 @@
 #include <cfgmgr32.h>
 #include <devguid.h>
 #include <winioctl.h>
+#include <hidsdi.h>
+#include <hidpi.h>
 #include <initguid.h>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +19,7 @@
 
 #include "pl_contract/pl_contract_wire.h"
 #include "pl_contract/pl_contract_ioctl.h"
+#include "pl_vhid.h"
 
 // {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E02}
 DEFINE_GUID(GUID_DEVINTERFACE_PL_VSERIAL_CTL,
@@ -47,9 +50,6 @@ DEFINE_GUID(PL_GUID_DEVINTERFACE_HID,
 DEFINE_GUID(PL_GUID_DEVINTERFACE_NET,
             0xCAC88484u, 0x7515u, 0x4C03u,
             0x82u, 0xE6u, 0x71u, 0xA8u, 0x7Au, 0xBAu, 0xC3u, 0x61u);
-
-static const uint16_t kVHidFamilyId = 0x8000u;
-static const uint16_t kVHidOpSubmitInput = 0x0001u;
 
 struct DriverSpec {
     const char*    name;
@@ -261,21 +261,67 @@ static std::vector<std::wstring> find_all_present_interfaces_matching(const GUID
     return matches;
 }
 
-static bool send_contract_frame(HANDLE h,
-                                uint16_t familyId,
-                                uint16_t opCode,
-                                uint32_t reqId,
-                                const uint8_t* payload,
-                                size_t payloadLen,
-                                PlContractHeader* outRespHdr,
-                                std::vector<uint8_t>* outPayload,
-                                DWORD* outErr) {
+static bool send_ioctl_sync_ov(HANDLE h,
+                               DWORD ioctlCode,
+                               const void* inBuf,
+                               DWORD inSize,
+                               void* outBuf,
+                               DWORD outSize,
+                               DWORD* outBytes,
+                               DWORD* outErr,
+                               DWORD timeoutMs = 10000u) {
+    *outBytes = 0;
+    *outErr = 0;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) {
+        *outErr = GetLastError();
+        return false;
+    }
+    BOOL ok = DeviceIoControl(
+        h, ioctlCode, const_cast<void*>(inBuf), inSize, outBuf, outSize, outBytes, &ov);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            *outErr = err;
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+        DWORD w = WaitForSingleObject(ov.hEvent, timeoutMs);
+        if (w != WAIT_OBJECT_0) {
+            CancelIoEx(h, &ov);
+            GetOverlappedResult(h, &ov, outBytes, TRUE);
+            *outErr = (w == WAIT_TIMEOUT) ? ERROR_TIMEOUT : GetLastError();
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+        if (!GetOverlappedResult(h, &ov, outBytes, FALSE)) {
+            *outErr = GetLastError();
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    return true;
+}
+
+static bool send_contract_frame_ex(HANDLE h,
+                                   bool overlappedHandle,
+                                   uint64_t sessionId,
+                                   uint16_t familyId,
+                                   uint16_t opCode,
+                                   uint64_t reqId,
+                                   const uint8_t* payload,
+                                   size_t payloadLen,
+                                   PlContractHeader* outRespHdr,
+                                   std::vector<uint8_t>* outPayload,
+                                   DWORD* outErr) {
     *outErr = 0;
     if (outPayload) outPayload->clear();
 
     uint8_t reqBuf[512]{};
     PlContractHeader hdr{};
-    pl_contract_header_init(&hdr, familyId, opCode, reqId, 1u, 1u);
+    pl_contract_header_init(&hdr, familyId, opCode, reqId, sessionId, 1u);
     size_t reqWritten = 0;
     if (pl_contract_encode_frame(&hdr, payload, payloadLen, reqBuf, sizeof(reqBuf), &reqWritten) != PL_CSTATUS_OK) {
         *outErr = ERROR_INVALID_PARAMETER;
@@ -284,18 +330,28 @@ static bool send_contract_frame(HANDLE h,
 
     uint8_t respBuf[512]{};
     DWORD bytesReturned = 0;
-    BOOL ioOk = DeviceIoControl(
-        h,
-        IOCTL_PL_TRANSACT,
-        reqBuf,
-        static_cast<DWORD>(reqWritten),
-        respBuf,
-        sizeof(respBuf),
-        &bytesReturned,
-        nullptr);
-    if (!ioOk) {
-        *outErr = GetLastError();
-        return false;
+    BOOL ioOk = FALSE;
+    if (overlappedHandle) {
+        ioOk = send_ioctl_sync_ov(
+            h, IOCTL_PL_TRANSACT, reqBuf, static_cast<DWORD>(reqWritten),
+            respBuf, sizeof(respBuf), &bytesReturned, outErr) ? TRUE : FALSE;
+        if (!ioOk) {
+            return false;
+        }
+    } else {
+        ioOk = DeviceIoControl(
+            h,
+            IOCTL_PL_TRANSACT,
+            reqBuf,
+            static_cast<DWORD>(reqWritten),
+            respBuf,
+            sizeof(respBuf),
+            &bytesReturned,
+            nullptr);
+        if (!ioOk) {
+            *outErr = GetLastError();
+            return false;
+        }
     }
     if (bytesReturned < PL_CONTRACT_HEADER_SIZE) {
         *outErr = ERROR_INVALID_DATA;
@@ -317,6 +373,693 @@ static bool send_contract_frame(HANDLE h,
     if (outPayload && respPayloadLen > 0u) {
         outPayload->assign(respPayload, respPayload + respPayloadLen);
     }
+    return true;
+}
+
+static bool send_contract_frame(HANDLE h,
+                                uint16_t familyId,
+                                uint16_t opCode,
+                                uint32_t reqId,
+                                const uint8_t* payload,
+                                size_t payloadLen,
+                                PlContractHeader* outRespHdr,
+                                std::vector<uint8_t>* outPayload,
+                                DWORD* outErr) {
+    return send_contract_frame_ex(
+        h, false, 1u, familyId, opCode, reqId, payload, payloadLen, outRespHdr, outPayload, outErr);
+}
+
+static std::wstring find_hid_interface_for_ids(uint16_t vid, uint16_t pid, int timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    do {
+        auto ifaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
+        for (const auto& path : ifaces) {
+            HANDLE hq = CreateFileW(
+                path.c_str(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (hq != INVALID_HANDLE_VALUE) {
+                HIDD_ATTRIBUTES attrs{};
+                attrs.Size = sizeof(attrs);
+                BOOL ok = HidD_GetAttributes(hq, &attrs);
+                CloseHandle(hq);
+                if (ok && attrs.VendorID == vid && attrs.ProductID == pid) {
+                    return path;
+                }
+            }
+        }
+        Sleep(150);
+    } while (GetTickCount64() < deadline);
+    return {};
+}
+
+static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    bool toggledDisable = false;
+    while (GetTickCount64() < deadline) {
+        HDEVINFO hInfo = INVALID_HANDLE_VALUE;
+        SP_DEVINFO_DATA did{};
+        std::wstring inst;
+        if (find_existing_devnode(hwId, &hInfo, &did, &inst)) {
+            ULONG dnStatus = 0, dnProblem = 0;
+            CONFIGRET cr = CM_Get_DevNode_Status(&dnStatus, &dnProblem, did.DevInst, 0);
+            if (cr == CR_SUCCESS && (dnStatus & 0x0Au) == 0x0Au && dnProblem == 0u) {
+                SetupDiDestroyDeviceInfoList(hInfo);
+                return true;
+            }
+            if (!toggledDisable && (dnProblem != 0u || (dnStatus & 0x08u) == 0u)) {
+                SP_PROPCHANGE_PARAMS pcp{};
+                pcp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+                pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+                pcp.StateChange = DICS_DISABLE;
+                pcp.Scope = DICS_FLAG_GLOBAL;
+                if (SetupDiSetClassInstallParamsW(hInfo, &did, &pcp.ClassInstallHeader, sizeof(pcp))) {
+                    SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hInfo, &did);
+                }
+                pcp.StateChange = DICS_ENABLE;
+                if (SetupDiSetClassInstallParamsW(hInfo, &did, &pcp.ClassInstallHeader, sizeof(pcp))) {
+                    SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hInfo, &did);
+                }
+                toggledDisable = true;
+            }
+            SetupDiDestroyDeviceInfoList(hInfo);
+        }
+        Sleep(250);
+    }
+    return false;
+}
+
+static bool run_vhid_complete_suite(const DriverSpec& spec,
+                                    const std::wstring& instIdW,
+                                    HANDLE* ioHandle,
+                                    std::wstring* ctlPath,
+                                    std::wstring* classIfacePath,
+                                    std::string* outDetail) {
+    HANDLE hCtl = *ioHandle;
+    uint64_t nextReq = 10u;
+
+    /* 1. PING round-trip */
+    {
+        const uint8_t pingMsg[] = "pl-vhid-v3";
+        DWORD pingErr = 0;
+        PlContractHeader pingResp{};
+        std::vector<uint8_t> pingPay;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_PING, nextReq++,
+                pingMsg, sizeof(pingMsg) - 1u, &pingResp, &pingPay, &pingErr) ||
+            pingPay.size() != sizeof(pingMsg) - 1u ||
+            std::memcmp(pingPay.data(), pingMsg, sizeof(pingMsg) - 1u) != 0) {
+            *outDetail = "vhid_ping_failed_err=" + std::to_string(pingErr);
+            return false;
+        }
+    }
+
+    /* 2. Round-trip Input, Output, and Feature reports through hidclass.sys for all 3 personalities */
+    struct PersonalitySpec {
+        uint8_t     id;
+        uint16_t    pid;
+        uint8_t     reportId;
+        USHORT      inBytes;
+        USHORT      outBytes;
+        USHORT      featBytes;
+        const char* label;
+    };
+    const PersonalitySpec personalities[3] = {
+        { static_cast<uint8_t>(PL_VHID_PERSONALITY_VENDOR_8B),  PL_VHID_PID_VENDOR_8B,  1u, 9u,  9u,  9u,  "vendor8b" },
+        { static_cast<uint8_t>(PL_VHID_PERSONALITY_VENDOR_32B), PL_VHID_PID_VENDOR_32B, 2u, 33u, 33u, 33u, "vendor32b" },
+        { static_cast<uint8_t>(PL_VHID_PERSONALITY_GAMEPAD),    PL_VHID_PID_GAMEPAD,    3u, 9u,  5u,  5u,  "gamepad" }
+    };
+
+    std::string firstHidPath;
+    for (const auto& ps : personalities) {
+        DWORD opErr = 0;
+        PlContractHeader pResp{};
+        std::vector<uint8_t> pPay;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_SET_PERSONALITY, nextReq++,
+                &ps.id, 1u, &pResp, &pPay, &opErr) ||
+            pPay.size() != 6u || pl_le16_read(pPay.data() + 3u) != ps.pid) {
+            *outDetail = std::string("set_personality_failed_") + ps.label + "_err=" + std::to_string(opErr);
+            return false;
+        }
+
+        std::vector<uint8_t> descPay;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_DESC, nextReq++,
+                nullptr, 0u, &pResp, &descPay, &opErr) || descPay.size() < 6u) {
+            *outDetail = std::string("get_desc_failed_") + ps.label;
+            return false;
+        }
+
+        std::wstring hidPath = find_hid_interface_for_ids(PL_VHID_VID_SYNTHETIC, ps.pid, 10000);
+        if (hidPath.empty()) {
+            *outDetail = std::string("hid_interface_missing_") + ps.label;
+            return false;
+        }
+        if (classIfacePath->empty()) {
+            *classIfacePath = hidPath;
+        }
+
+        HANDLE hHidAsync = CreateFileW(
+            hidPath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        HANDLE hHidSync = CreateFileW(
+            hidPath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hHidAsync == INVALID_HANDLE_VALUE || hHidSync == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            if (hHidAsync != INVALID_HANDLE_VALUE) CloseHandle(hHidAsync);
+            if (hHidSync != INVALID_HANDLE_VALUE) CloseHandle(hHidSync);
+            *outDetail = std::string("open_hidclass_failed_") + ps.label + "_err=" + std::to_string(e);
+            return false;
+        }
+
+        PHIDP_PREPARSED_DATA ppd = nullptr;
+        HIDP_CAPS caps{};
+        bool capsOk = HidD_GetPreparsedData(hHidSync, &ppd) &&
+                      (HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS);
+        if (ppd) HidD_FreePreparsedData(ppd);
+        if (!capsOk ||
+            caps.InputReportByteLength != ps.inBytes ||
+            caps.OutputReportByteLength != ps.outBytes ||
+            caps.FeatureReportByteLength != ps.featBytes) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hid_caps_mismatch_") + ps.label +
+                         "_got=" + std::to_string(caps.InputReportByteLength) + "/" +
+                         std::to_string(caps.OutputReportByteLength) + "/" +
+                         std::to_string(caps.FeatureReportByteLength);
+            return false;
+        }
+        HidD_FlushQueue(hHidSync);
+
+        /* 2a. Input report round-trip: OVERLAPPED ReadFile + PL_VHID_OP_SUBMIT_INPUT + HidD_GetInputReport */
+        std::vector<uint8_t> inExpected(ps.inBytes, 0u);
+        inExpected[0] = ps.reportId;
+        for (size_t i = 1; i < inExpected.size(); ++i) {
+            inExpected[i] = static_cast<uint8_t>(0xA0u + ps.id * 16u + i);
+        }
+        std::vector<uint8_t> inGot(ps.inBytes, 0u);
+        OVERLAPPED ovIn{};
+        ovIn.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD inBytesRead = 0;
+        BOOL rfOk = ReadFile(hHidAsync, inGot.data(), static_cast<DWORD>(inGot.size()), &inBytesRead, &ovIn);
+        DWORD rfErr = rfOk ? ERROR_SUCCESS : GetLastError();
+        if (!rfOk && rfErr != ERROR_IO_PENDING) {
+            CloseHandle(ovIn.hEvent);
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hid_readfile_start_failed_") + ps.label + "_err=" + std::to_string(rfErr);
+            return false;
+        }
+        Sleep(40);
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_SUBMIT_INPUT, nextReq++,
+                inExpected.data(), inExpected.size(), &pResp, nullptr, &opErr)) {
+            CancelIoEx(hHidAsync, &ovIn);
+            WaitForSingleObject(ovIn.hEvent, 1000);
+            CloseHandle(ovIn.hEvent);
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("submit_input_failed_") + ps.label + "_err=" + std::to_string(opErr);
+            return false;
+        }
+        DWORD waitIn = WaitForSingleObject(ovIn.hEvent, 5000);
+        BOOL resIn = (waitIn == WAIT_OBJECT_0) && GetOverlappedResult(hHidAsync, &ovIn, &inBytesRead, FALSE);
+        CloseHandle(ovIn.hEvent);
+        if (!resIn || inBytesRead != ps.inBytes || inGot != inExpected) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hid_input_roundtrip_mismatch_") + ps.label;
+            return false;
+        }
+
+        std::vector<uint8_t> getInBuf(ps.inBytes, 0u);
+        getInBuf[0] = ps.reportId;
+        if (!HidD_GetInputReport(hHidSync, getInBuf.data(), static_cast<ULONG>(getInBuf.size())) ||
+            getInBuf != inExpected) {
+            DWORD e = GetLastError();
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hidd_get_input_failed_") + ps.label + "_err=" + std::to_string(e);
+            return false;
+        }
+
+        /* 2b. Output report round-trip: OVERLAPPED IOCTL_PL_POLL_EVENT + WriteFile + HidD_SetOutputReport + READ_OUTPUT */
+        uint64_t pollReqId = nextReq++;
+        uint8_t pollReqFrame[PL_CONTRACT_HEADER_SIZE]{};
+        size_t pollReqLen = 0;
+        PlContractHeader pollHdr{};
+        pl_contract_header_init(&pollHdr, PL_FAMILY_CONTROL, PL_OP_QUERY_CAPS, pollReqId, 1u, 1u);
+        pl_contract_encode_frame(&pollHdr, nullptr, 0u, pollReqFrame, sizeof(pollReqFrame), &pollReqLen);
+
+        uint8_t pollOutFrame[256]{};
+        DWORD pollBytes = 0;
+        OVERLAPPED ovPoll{};
+        ovPoll.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        BOOL pollStarted = DeviceIoControl(
+            hCtl, IOCTL_PL_POLL_EVENT, pollReqFrame, static_cast<DWORD>(pollReqLen),
+            pollOutFrame, sizeof(pollOutFrame), &pollBytes, &ovPoll);
+        DWORD pollStartErr = pollStarted ? ERROR_SUCCESS : GetLastError();
+        if (!pollStarted && pollStartErr != ERROR_IO_PENDING) {
+            CloseHandle(ovPoll.hEvent);
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("poll_start_output_failed_") + ps.label + "_err=" + std::to_string(pollStartErr);
+            return false;
+        }
+        Sleep(40);
+
+        std::vector<uint8_t> outExpected1(ps.outBytes, 0u);
+        outExpected1[0] = ps.reportId;
+        for (size_t i = 1; i < outExpected1.size(); ++i) {
+            outExpected1[i] = static_cast<uint8_t>(0x30u + ps.id * 11u + i);
+        }
+        OVERLAPPED ovOut{};
+        ovOut.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD outWritten = 0;
+        BOOL wfOk = WriteFile(hHidAsync, outExpected1.data(), static_cast<DWORD>(outExpected1.size()), &outWritten, &ovOut);
+        if (!wfOk && GetLastError() == ERROR_IO_PENDING) {
+            wfOk = (WaitForSingleObject(ovOut.hEvent, 5000) == WAIT_OBJECT_0) &&
+                   GetOverlappedResult(hHidAsync, &ovOut, &outWritten, FALSE);
+        }
+        CloseHandle(ovOut.hEvent);
+        if (!wfOk || outWritten != ps.outBytes) {
+            CancelIoEx(hCtl, &ovPoll);
+            WaitForSingleObject(ovPoll.hEvent, 1000);
+            CloseHandle(ovPoll.hEvent);
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hid_writefile_failed_") + ps.label;
+            return false;
+        }
+
+        DWORD waitPollOut = WaitForSingleObject(ovPoll.hEvent, 5000);
+        BOOL resPollOut = (waitPollOut == WAIT_OBJECT_0) &&
+                          GetOverlappedResult(hCtl, &ovPoll, &pollBytes, FALSE);
+        CloseHandle(ovPoll.hEvent);
+        PlContractHeader evHdr{};
+        const uint8_t* evPay = nullptr;
+        size_t evPayLen = 0;
+        if (!resPollOut ||
+            pl_contract_validate_frame(pollOutFrame, pollBytes, &evHdr, &evPay, &evPayLen) != PL_CSTATUS_OK ||
+            (evHdr.flags & PL_CFLAG_EVENT) == 0u ||
+            evHdr.family_id != PL_VHID_FAMILY_ID ||
+            evHdr.op_code != PL_VHID_OP_WRITE_OUTPUT ||
+            evPayLen != outExpected1.size() ||
+            std::memcmp(evPay, outExpected1.data(), outExpected1.size()) != 0) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("poll_output_event_mismatch_") + ps.label;
+            return false;
+        }
+
+        std::vector<uint8_t> readOutPay;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_READ_OUTPUT, nextReq++,
+                nullptr, 0u, &pResp, &readOutPay, &opErr) ||
+            readOutPay != outExpected1) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("read_output_mismatch_1_") + ps.label;
+            return false;
+        }
+
+        std::vector<uint8_t> outExpected2(ps.outBytes, 0u);
+        outExpected2[0] = ps.reportId;
+        for (size_t i = 1; i < outExpected2.size(); ++i) {
+            outExpected2[i] = static_cast<uint8_t>(0x55u ^ static_cast<uint8_t>(i + ps.id));
+        }
+        if (!HidD_SetOutputReport(hHidSync, outExpected2.data(), static_cast<ULONG>(outExpected2.size()))) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hidd_set_output_failed_") + ps.label;
+            return false;
+        }
+        /* Pop event generated by HidD_SetOutputReport */
+        DWORD ev2Bytes = 0, ev2Err = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0u, pollOutFrame, sizeof(pollOutFrame), &ev2Bytes, &ev2Err)) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("poll_set_output_event_failed_") + ps.label;
+            return false;
+        }
+        readOutPay.clear();
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_READ_OUTPUT, nextReq++,
+                nullptr, 0u, &pResp, &readOutPay, &opErr) ||
+            readOutPay != outExpected2) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("read_output_mismatch_2_") + ps.label;
+            return false;
+        }
+
+        /* 2c. Feature report round-trip (both directions) */
+        std::vector<uint8_t> featExpected1(ps.featBytes, 0u);
+        featExpected1[0] = ps.reportId;
+        for (size_t i = 1; i < featExpected1.size(); ++i) {
+            featExpected1[i] = static_cast<uint8_t>(0x70u + ps.id * 9u + i);
+        }
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_SET_FEATURE, nextReq++,
+                featExpected1.data(), featExpected1.size(), &pResp, nullptr, &opErr)) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("ctl_set_feature_failed_") + ps.label;
+            return false;
+        }
+        std::vector<uint8_t> featGot(ps.featBytes, 0u);
+        featGot[0] = ps.reportId;
+        if (!HidD_GetFeature(hHidSync, featGot.data(), static_cast<ULONG>(featGot.size())) ||
+            featGot != featExpected1) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hidd_get_feature_mismatch_") + ps.label;
+            return false;
+        }
+
+        std::vector<uint8_t> featExpected2(ps.featBytes, 0u);
+        featExpected2[0] = ps.reportId;
+        for (size_t i = 1; i < featExpected2.size(); ++i) {
+            featExpected2[i] = static_cast<uint8_t>(0x91u ^ static_cast<uint8_t>(i * 3u));
+        }
+        if (!HidD_SetFeature(hHidSync, featExpected2.data(), static_cast<ULONG>(featExpected2.size()))) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("hidd_set_feature_failed_") + ps.label;
+            return false;
+        }
+        DWORD featEvBytes = 0, featEvErr = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0u, pollOutFrame, sizeof(pollOutFrame), &featEvBytes, &featEvErr) ||
+            pl_contract_validate_frame(pollOutFrame, featEvBytes, &evHdr, &evPay, &evPayLen) != PL_CSTATUS_OK ||
+            evHdr.op_code != PL_VHID_OP_SET_FEATURE ||
+            evPayLen != featExpected2.size() ||
+            std::memcmp(evPay, featExpected2.data(), featExpected2.size()) != 0) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("poll_set_feature_mismatch_") + ps.label;
+            return false;
+        }
+        std::vector<uint8_t> featGetPay;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_FEATURE, nextReq++,
+                &ps.reportId, 1u, &pResp, &featGetPay, &opErr) ||
+            featGetPay != featExpected2) {
+            CloseHandle(hHidAsync);
+            CloseHandle(hHidSync);
+            *outDetail = std::string("ctl_get_feature_mismatch_") + ps.label;
+            return false;
+        }
+
+        CloseHandle(hHidAsync);
+        CloseHandle(hHidSync);
+    }
+
+    /* Restore default personality 1 (0x1209:0x0006) */
+    {
+        uint8_t defId = static_cast<uint8_t>(PL_VHID_PERSONALITY_VENDOR_8B);
+        PlContractHeader pResp{};
+        DWORD opErr = 0;
+        send_contract_frame_ex(
+            hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_SET_PERSONALITY, nextReq++,
+            &defId, 1u, &pResp, nullptr, &opErr);
+        std::wstring defHid = find_hid_interface_for_ids(PL_VHID_VID_SYNTHETIC, PL_VHID_PID_VENDOR_8B, 5000);
+        if (!defHid.empty()) {
+            *classIfacePath = defHid;
+        }
+    }
+
+    /* 3. Fault injection one-shot check */
+    {
+        PlFaultInjectPayload fi{1u, 1000000u, 0u, 0u, 1u, 1u};
+        uint8_t fiRaw[PL_FAULT_INJECT_SIZE]{};
+        pl_fault_inject_encode(&fi, fiRaw, sizeof(fiRaw));
+        PlContractHeader pResp{};
+        DWORD opErr = 0;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_FAULT_INJECT, nextReq++,
+                fiRaw, sizeof(fiRaw), &pResp, nullptr, &opErr)) {
+            *outDetail = "fault_inject_set_failed";
+            return false;
+        }
+        std::vector<uint8_t> dummy;
+        bool injOk = !send_contract_frame_ex(
+            hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_DESC, nextReq++,
+            nullptr, 0u, &pResp, &dummy, &opErr) && (pResp.status == PL_CSTATUS_IO_ERROR);
+        if (!injOk || !send_contract_frame_ex(
+                hCtl, true, 1u, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_DESC, nextReq++,
+                nullptr, 0u, &pResp, &dummy, &opErr)) {
+            *outDetail = "fault_inject_verify_failed";
+            return false;
+        }
+    }
+
+    /* 4. Cancellation tests: CancelIoEx, IOCTL_PL_CANCEL_ALL, PL_OP_CANCEL, and EvtFileCleanup */
+    auto pend_poll = [&](HANDLE targetH, uint64_t sess, uint64_t rId, uint8_t* outBuf, OVERLAPPED* ov) -> bool {
+        uint8_t rf[PL_CONTRACT_HEADER_SIZE]{};
+        size_t rfLen = 0;
+        PlContractHeader hReq{};
+        pl_contract_header_init(&hReq, PL_FAMILY_CONTROL, PL_OP_QUERY_CAPS, rId, sess, 1u);
+        pl_contract_encode_frame(&hReq, nullptr, 0u, rf, sizeof(rf), &rfLen);
+        DWORD br = 0;
+        BOOL ok = DeviceIoControl(
+            targetH, IOCTL_PL_POLL_EVENT, rf, static_cast<DWORD>(rfLen),
+            outBuf, 256u, &br, ov);
+        return (!ok && GetLastError() == ERROR_IO_PENDING);
+    };
+
+    /* 4a. CancelIoEx */
+    {
+        uint8_t buf[256]{};
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!pend_poll(hCtl, 1u, 5001u, buf, &ov)) {
+            CloseHandle(ov.hEvent);
+            *outDetail = "cancelioex_pend_failed";
+            return false;
+        }
+        Sleep(50);
+        CancelIoEx(hCtl, &ov);
+        DWORD br = 0;
+        BOOL gok = GetOverlappedResult(hCtl, &ov, &br, TRUE);
+        DWORD gerr = gok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(ov.hEvent);
+        if (gok || gerr != ERROR_OPERATION_ABORTED) {
+            *outDetail = "cancelioex_unexpected_status=" + std::to_string(gerr);
+            return false;
+        }
+    }
+
+    /* 4b. IOCTL_PL_CANCEL_ALL */
+    {
+        uint8_t buf[256]{};
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!pend_poll(hCtl, 1u, 5002u, buf, &ov)) {
+            CloseHandle(ov.hEvent);
+            *outDetail = "cancel_all_pend_failed";
+            return false;
+        }
+        Sleep(50);
+        uint8_t caIn[PL_CONTRACT_HEADER_SIZE]{}, caOut[256]{};
+        size_t caInLen = 0;
+        PlContractHeader caHdr{};
+        pl_contract_header_init(&caHdr, PL_FAMILY_CONTROL, PL_OP_CANCEL, nextReq++, 1u, 1u);
+        pl_contract_encode_frame(&caHdr, nullptr, 0u, caIn, sizeof(caIn), &caInLen);
+        DWORD caOutBytes = 0, caErr = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_CANCEL_ALL, caIn, static_cast<DWORD>(caInLen), caOut, sizeof(caOut), &caOutBytes, &caErr)) {
+            CancelIoEx(hCtl, &ov);
+            CloseHandle(ov.hEvent);
+            *outDetail = "cancel_all_ioctl_failed_err=" + std::to_string(caErr);
+            return false;
+        }
+        PlContractHeader caResp{};
+        const uint8_t* caPay = nullptr;
+        size_t caPayLen = 0;
+        if (pl_contract_validate_frame(caOut, caOutBytes, &caResp, &caPay, &caPayLen) != PL_CSTATUS_OK ||
+            caPayLen != 4u || pl_le32_read(caPay) < 1u) {
+            CancelIoEx(hCtl, &ov);
+            CloseHandle(ov.hEvent);
+            *outDetail = "cancel_all_count_mismatch";
+            return false;
+        }
+        DWORD br = 0;
+        BOOL gok = GetOverlappedResult(hCtl, &ov, &br, TRUE);
+        DWORD gerr = gok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(ov.hEvent);
+        if (gok || gerr != ERROR_OPERATION_ABORTED) {
+            *outDetail = "cancel_all_poll_unexpected_status=" + std::to_string(gerr);
+            return false;
+        }
+    }
+
+    /* 4c. PL_OP_CANCEL targeted request_id */
+    {
+        uint8_t buf[256]{};
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!pend_poll(hCtl, 1u, 5003u, buf, &ov)) {
+            CloseHandle(ov.hEvent);
+            *outDetail = "pl_op_cancel_pend_failed";
+            return false;
+        }
+        Sleep(50);
+        PlCancelPayload cp{5003u};
+        uint8_t cpRaw[PL_CANCEL_PAYLOAD_SIZE]{};
+        pl_cancel_encode(&cp, cpRaw, sizeof(cpRaw));
+        PlContractHeader cResp{};
+        DWORD cErr = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_CANCEL, nextReq++, cpRaw, sizeof(cpRaw), &cResp, nullptr, &cErr)) {
+            CancelIoEx(hCtl, &ov);
+            CloseHandle(ov.hEvent);
+            *outDetail = "pl_op_cancel_failed_err=" + std::to_string(cErr);
+            return false;
+        }
+        DWORD br = 0;
+        BOOL gok = GetOverlappedResult(hCtl, &ov, &br, TRUE);
+        DWORD gerr = gok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(ov.hEvent);
+        if (gok || gerr != ERROR_OPERATION_ABORTED) {
+            *outDetail = "pl_op_cancel_poll_unexpected=" + std::to_string(gerr);
+            return false;
+        }
+    }
+
+    /* 4d. EvtFileCleanup session purge on secondary handle close */
+    {
+        HANDLE hCtl2 = CreateFileW(
+            ctlPath->c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (hCtl2 == INVALID_HANDLE_VALUE) {
+            *outDetail = "open_ctl2_failed_err=" + std::to_string(GetLastError());
+            return false;
+        }
+        uint8_t buf[256]{};
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        bool pended2 = pend_poll(hCtl2, 2u, 5004u, buf, &ov);
+        if (pended2) {
+            Sleep(50);
+        }
+        CloseHandle(hCtl2);
+        if (pended2) {
+            WaitForSingleObject(ov.hEvent, 3000);
+        }
+        CloseHandle(ov.hEvent);
+
+        PlContractHeader pingResp{};
+        DWORD pErr = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_PING, nextReq++, nullptr, 0u, &pingResp, nullptr, &pErr)) {
+            *outDetail = "post_cleanup_ping_failed_err=" + std::to_string(pErr);
+            return false;
+        }
+    }
+
+    /* 5. Real PnP surprise removal via PL_OP_DEVICE_REMOVE (PL_DEVICE_REMOVE_FLAG_SURPRISE) + clean recovery */
+    {
+        uint8_t buf[256]{};
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        bool pendedRem = pend_poll(hCtl, 1u, 5005u, buf, &ov);
+        if (!pendedRem) {
+            CloseHandle(ov.hEvent);
+            *outDetail = "surprise_poll_pend_failed";
+            return false;
+        }
+        Sleep(50);
+
+        PlDeviceRemoveReq remReq{1u, PL_DEVICE_REMOVE_FLAG_SURPRISE, 0u};
+        uint8_t remRaw[PL_DEVICE_REMOVE_SIZE]{};
+        pl_device_remove_encode(&remReq, remRaw, sizeof(remRaw));
+        PlContractHeader remResp{};
+        DWORD remErr = 0;
+        if (!send_contract_frame_ex(
+                hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, nextReq++,
+                remRaw, sizeof(remRaw), &remResp, nullptr, &remErr)) {
+            CancelIoEx(hCtl, &ov);
+            CloseHandle(ov.hEvent);
+            *outDetail = "device_remove_ioctl_failed_err=" + std::to_string(remErr);
+            return false;
+        }
+        DWORD waitRem = WaitForSingleObject(ov.hEvent, 5000);
+        CloseHandle(ov.hEvent);
+        CloseHandle(hCtl);
+        *ioHandle = INVALID_HANDLE_VALUE;
+        if (waitRem != WAIT_OBJECT_0) {
+            *outDetail = "surprise_poll_did_not_complete";
+            return false;
+        }
+
+        if (!restart_devnode_if_needed(spec.hwId, 15000)) {
+            *outDetail = "post_surprise_restart_failed";
+            return false;
+        }
+
+        std::wstring newCtlPath;
+        for (int attempt = 0; attempt < 20 && newCtlPath.empty(); ++attempt) {
+            newCtlPath = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+            if (newCtlPath.empty()) Sleep(200);
+        }
+        if (newCtlPath.empty()) {
+            *outDetail = "post_surprise_ctl_missing";
+            return false;
+        }
+        *ctlPath = newCtlPath;
+
+        HANDLE hNew = CreateFileW(
+            ctlPath->c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (hNew == INVALID_HANDLE_VALUE) {
+            *outDetail = "post_surprise_open_ctl_failed_err=" + std::to_string(GetLastError());
+            return false;
+        }
+        *ioHandle = hNew;
+
+        PlHelloPayload hp{};
+        hp.min_major = PL_CONTRACT_VERSION_MAJOR;
+        hp.max_major = PL_CONTRACT_VERSION_MAJOR;
+        hp.preferred_minor = PL_CONTRACT_VERSION_MINOR;
+        hp.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
+        hp.fidelity_level = spec.expectedFidelity;
+        hp.capability_mask = PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT;
+        uint8_t helloBody[PL_HELLO_PAYLOAD_SIZE]{};
+        pl_hello_encode(&hp, helloBody, sizeof(helloBody));
+        PlContractHeader h2Resp{};
+        DWORD h2Err = 0;
+        if (!send_contract_frame_ex(
+                hNew, true, 3u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+                helloBody, sizeof(helloBody), &h2Resp, nullptr, &h2Err)) {
+            *outDetail = "post_surprise_hello_failed_err=" + std::to_string(h2Err);
+            return false;
+        }
+    }
+
+    *outDetail = "all_3_personalities_hid_roundtrip_poll_cancel_cleanup_surprise_remove_ok";
     return true;
 }
 
@@ -363,17 +1106,7 @@ static bool run_driver_tests(const DriverSpec& spec,
             if (outClassIfacePath->empty()) Sleep(250);
         }
     } else if (std::strcmp(spec.name, "pl_vhid") == 0) {
-        for (int attempt = 0; attempt < 20 && outClassIfacePath->empty(); ++attempt) {
-            auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"HID_DEVICE_SYSTEM_VHF");
-            if (hidIfaces.empty()) {
-                hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
-            }
-            if (!hidIfaces.empty()) {
-                *outClassIfacePath = hidIfaces[0];
-                break;
-            }
-            Sleep(250);
-        }
+        *outClassIfacePath = find_hid_interface_for_ids(PL_VHID_VID_SYNTHETIC, PL_VHID_PID_VENDOR_8B, 5000);
     }
 
     if (outCtlPath->empty()) {
@@ -382,13 +1115,14 @@ static bool run_driver_tests(const DriverSpec& spec,
         return false;
     }
 
+    const bool isVHid = (std::strcmp(spec.name, "pl_vhid") == 0);
     HANDLE h = CreateFileW(
         outCtlPath->c_str(),
         GENERIC_READ | GENERIC_WRITE,
-        0,
+        isVHid ? (FILE_SHARE_READ | FILE_SHARE_WRITE) : 0u,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        isVHid ? FILE_FLAG_OVERLAPPED : FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         *outHelloErr = GetLastError();
@@ -402,15 +1136,17 @@ static bool run_driver_tests(const DriverSpec& spec,
     hp.preferred_minor = PL_CONTRACT_VERSION_MINOR;
     hp.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
     hp.fidelity_level = spec.expectedFidelity;
-    hp.capability_mask = PL_CCAP_EXTENSIONS;
+    hp.capability_mask = isVHid
+        ? (PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
+        : PL_CCAP_EXTENSIONS;
 
     uint8_t helloBody[PL_HELLO_PAYLOAD_SIZE]{};
     pl_hello_encode(&hp, helloBody, sizeof(helloBody));
 
     PlContractHeader respHdr{};
     std::vector<uint8_t> respPayload;
-    *outHelloOk = send_contract_frame(
-        h, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+    *outHelloOk = send_contract_frame_ex(
+        h, isVHid, 1u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
         helloBody, sizeof(helloBody), &respHdr, &respPayload, outHelloErr);
     if (*outHelloOk) {
         PlHelloPayload neg{};
@@ -419,24 +1155,12 @@ static bool run_driver_tests(const DriverSpec& spec,
         }
     }
 
-    if (std::strcmp(spec.name, "pl_vhid") == 0) {
-        uint8_t reportPayload[9] = { 0x01u, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u };
-        DWORD subErr = 0;
-        PlContractHeader subResp{};
-        bool subOk = send_contract_frame(
-            h, kVHidFamilyId, kVHidOpSubmitInput, 2u,
-            reportPayload, sizeof(reportPayload), &subResp, nullptr, &subErr);
-        // Refresh HID interface search once after submitting input report
-        if (outClassIfacePath->empty()) {
-            Sleep(300);
-            auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"HID_DEVICE_SYSTEM_VHF");
-            if (hidIfaces.empty()) {
-                hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"VID_1209");
-            }
-            if (!hidIfaces.empty()) *outClassIfacePath = hidIfaces[0];
+    if (isVHid) {
+        if (*outHelloOk) {
+            *outExtraOk = run_vhid_complete_suite(spec, instIdW, &h, outCtlPath, outClassIfacePath, outExtraDetail);
+        } else {
+            *outExtraDetail = "hello_failed_before_vhid_suite";
         }
-        *outExtraOk = subOk;
-        *outExtraDetail = subOk ? "submit_input_ok" : ("submit_input_err=" + std::to_string(subErr));
     } else if (std::strcmp(spec.name, "pl_vserial") == 0) {
         const uint8_t pingMsg[] = "pl-vserial";
         DWORD pingErr = 0;
@@ -476,7 +1200,9 @@ static bool run_driver_tests(const DriverSpec& spec,
         *outExtraDetail = "none";
     }
 
-    CloseHandle(h);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
     return *outHelloOk && *outExtraOk;
 }
 

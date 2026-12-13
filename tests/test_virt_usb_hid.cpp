@@ -473,8 +473,9 @@ void test_vhid_core_and_contract() {
     const uint8_t* rpay = nullptr;
     size_t rlen = 0u;
 
-    /* 1. HELLO reports fidelity_level == 3 (V3 VHF, distinct from V4 UdeCx) */
-    PlHelloPayload ch{1u, 1u, 0u, 0u, 4096u, 4u, PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+    /* 1. HELLO reports fidelity_level == 3 (V3 VHF, distinct from V4 UdeCx) with CANCEL/EVENTS/FAULT_INJECT */
+    PlHelloPayload ch{1u, 1u, 0u, 0u, 4096u, 4u,
+                      PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT};
     uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
     CHECK(pl_hello_encode(&ch, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
     pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u, 1u, 301u);
@@ -483,7 +484,16 @@ void test_vhid_core_and_contract() {
     CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
     PlHelloPayload neg{};
     CHECK(pl_hello_decode(rpay, rlen, &neg) == PL_CSTATUS_OK && neg.fidelity_level == 3u);
-    CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
+    CHECK((neg.capability_mask & (PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)) ==
+          (PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT));
+
+    /* 1b. PING round-trip */
+    const uint8_t ping_msg[7] = {'p', 'l', '-', 'v', 'h', 'i', 'd'};
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_PING, 10u, 1u, 301u);
+    CHECK(pl_contract_encode_frame(&req, ping_msg, sizeof(ping_msg), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
+    CHECK(resp.status == PL_CSTATUS_OK && rlen == sizeof(ping_msg) && std::memcmp(rpay, ping_msg, sizeof(ping_msg)) == 0);
 
     /* 2. Input report submission via PLK1 frame: undersized output buffer preserves queued report */
     const uint8_t input_msg[9] = {0x01u, 0xDEu, 0xADu, 0xBEu, 0xEFu, 0x01u, 0x02u, 0x03u, 0x04u};
@@ -555,6 +565,87 @@ void test_vhid_core_and_contract() {
     /* 5. Corrupted CRC rejected */
     in_frame[22] ^= 0x3Cu;
     CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_BAD_CHECKSUM);
+
+    /* 5b. Last input report cache, personalities (VENDOR_8B, VENDOR_32B, GAMEPAD), events, cancel, fault inject, session close */
+    uint8_t last_in[16] = {};
+    size_t last_in_len = 0u;
+    CHECK(pl_vhid_core_get_last_input_report(&st, 0x01u, last_in, sizeof(last_in), &last_in_len) == PL_CSTATUS_OK);
+    CHECK(last_in_len == 8u);
+
+    const uint8_t p_ids[3] = {
+        PL_VHID_PERSONALITY_VENDOR_32B,
+        PL_VHID_PERSONALITY_GAMEPAD,
+        PL_VHID_PERSONALITY_VENDOR_8B
+    };
+    const uint16_t p_pids[3] = {
+        PL_VHID_PID_VENDOR_32B,
+        PL_VHID_PID_GAMEPAD,
+        PL_VHID_PID_VENDOR_8B
+    };
+    const uint8_t p_rids[3] = {2u, 3u, 1u};
+    const size_t p_desc_lens[3] = {31u, 41u, 31u};
+    for (size_t idx = 0u; idx < 3u; ++idx) {
+        pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_SET_PERSONALITY, 70u + idx, 1u, 301u);
+        CHECK(pl_contract_encode_frame(&req, &p_ids[idx], 1u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
+        CHECK(resp.status == PL_CSTATUS_OK && rlen == 6u);
+        CHECK(rpay[0] == p_ids[idx] && pl_le16_read(rpay + 3u) == p_pids[idx] && rpay[5] == p_rids[idx]);
+
+        pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_PERSONALITY, 80u + idx, 1u, 301u);
+        CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
+        CHECK(resp.status == PL_CSTATUS_OK && rlen == 6u && pl_le16_read(rpay + 3u) == p_pids[idx]);
+
+        pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_DESC, 90u + idx, 1u, 301u);
+        CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
+        CHECK(resp.status == PL_CSTATUS_OK && rlen == p_desc_lens[idx] && rpay[rlen - 1u] == 0xC0u);
+    }
+
+    /* Event ring: push -> undersized pop preserves event -> full pop validates PL_CFLAG_EVENT */
+    const uint8_t ev_bytes[5] = {0x01u, 0xCAu, 0xFEu, 0xBAu, 0xBEu};
+    CHECK(pl_vhid_core_push_event(&st, PL_VHID_FAMILY_ID, PL_VHID_OP_WRITE_OUTPUT, ev_bytes, sizeof(ev_bytes)) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_pop_event_frame(&st, 1u, 100u, tiny_hid, sizeof(tiny_hid), &out_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+    CHECK(st.event_count == 1u);
+    CHECK(pl_vhid_core_pop_event_frame(&st, 1u, 100u, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK);
+    CHECK((resp.flags & PL_CFLAG_EVENT) != 0u && resp.op_code == PL_VHID_OP_WRITE_OUTPUT &&
+          rlen == sizeof(ev_bytes) && std::memcmp(rpay, ev_bytes, sizeof(ev_bytes)) == 0);
+
+    /* PL_OP_CANCEL, PL_OP_FAULT_INJECT one-shot error, PL_OP_SESSION_CLOSE */
+    PlCancelPayload cp{100u};
+    uint8_t cp_raw[PL_CANCEL_PAYLOAD_SIZE];
+    CHECK(pl_cancel_encode(&cp, cp_raw, sizeof(cp_raw)) == PL_CSTATUS_OK);
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_CANCEL, 101u, 1u, 301u);
+    CHECK(pl_contract_encode_frame(&req, cp_raw, sizeof(cp_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_OK);
+
+    PlFaultInjectPayload fi{1u, 1000000u, 0u, 0u, 1u, 1u};
+    uint8_t fi_raw[PL_FAULT_INJECT_SIZE];
+    CHECK(pl_fault_inject_encode(&fi, fi_raw, sizeof(fi_raw)) == PL_CSTATUS_OK);
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_FAULT_INJECT, 102u, 1u, 301u);
+    CHECK(pl_contract_encode_frame(&req, fi_raw, sizeof(fi_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_OK);
+
+    pl_contract_header_init(&req, PL_VHID_FAMILY_ID, PL_VHID_OP_GET_DESC, 103u, 1u, 301u);
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_IO_ERROR);
+
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &rpay, &rlen) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_OK);
+
+    CHECK(pl_vhid_core_push_event(&st, PL_VHID_FAMILY_ID, PL_VHID_OP_WRITE_OUTPUT, ev_bytes, sizeof(ev_bytes)) == PL_CSTATUS_OK);
+    pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_SESSION_CLOSE, 104u, 1u, 301u);
+    CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+    CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+    CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_OK);
+    CHECK(st.event_count == 0u && st.input_count == 0u && st.output_count == 0u);
 
     /* 6. Surprise removal increments generation & rejects stale-gen frames */
     pl_vhid_core_surprise_remove(&st);
