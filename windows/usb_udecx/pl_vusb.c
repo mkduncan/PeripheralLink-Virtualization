@@ -1579,10 +1579,12 @@ DEFINE_GUID(GUID_DEVINTERFACE_PL_VUSB_CTL,
             0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
             0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x03u);
 
+#define PL_VUSB_POOL_TAG 0x62737556UL /* 'Vusb' */
+
 typedef struct _PL_VUSB_CONTROLLER_WDF_CTX {
-    WDFSPINLOCK           Lock;
-    UDECXUSBDEVICE        PortDevices[PL_VUSB_MAX_PORTS];
-    PlVUsbControllerState Core;
+    WDFSPINLOCK            Lock;
+    PlVUsbControllerState* Core;
+    UDECXUSBDEVICE         PortDevices[PL_VUSB_MAX_PORTS];
 } PL_VUSB_CONTROLLER_WDF_CTX, *PPL_VUSB_CONTROLLER_WDF_CTX;
 
 typedef struct _PL_VUSB_EP_WDF_CTX {
@@ -1628,8 +1630,8 @@ static VOID EvtUdecxUsbEndpointReset(UDECXUSBENDPOINT UdecxUsbEndpoint, WDFREQUE
     PPL_VUSB_CONTROLLER_WDF_CTX ctrlCtx = PlVUsbGetControllerCtx(epCtx->ControllerDevice);
 
     WdfSpinLockAcquire(ctrlCtx->Lock);
-    if (epCtx->PortIndex >= 1u && epCtx->PortIndex <= PL_VUSB_MAX_PORTS) {
-        (void)pl_vusb_port_set_stall(&ctrlCtx->Core.ports[epCtx->PortIndex - 1u],
+    if (ctrlCtx->Core != NULL && epCtx->PortIndex >= 1u && epCtx->PortIndex <= PL_VUSB_MAX_PORTS) {
+        (void)pl_vusb_port_set_stall(&ctrlCtx->Core->ports[epCtx->PortIndex - 1u],
                                      epCtx->EndpointAddress, false);
     }
     WdfSpinLockRelease(ctrlCtx->Lock);
@@ -1675,11 +1677,15 @@ static VOID PlVUsbEvtEndpointIoInternalDeviceControl(WDFQUEUE Queue, WDFREQUEST 
 
     if (NT_SUCCESS(ntStatus) && qCtx->PortIndex >= 1u && qCtx->PortIndex <= PL_VUSB_MAX_PORTS) {
         WdfSpinLockAcquire(ctrlCtx->Lock);
-        cst = pl_vusb_port_submit_urb(&ctrlCtx->Core.ports[qCtx->PortIndex - 1u],
-                                      &reqUrb,
-                                      transferBuf, (size_t)reqUrb.transfer_length,
-                                      &outUrb,
-                                      transferBuf, (size_t)reqUrb.transfer_length);
+        if (ctrlCtx->Core != NULL) {
+            cst = pl_vusb_port_submit_urb(&ctrlCtx->Core->ports[qCtx->PortIndex - 1u],
+                                          &reqUrb,
+                                          transferBuf, (size_t)reqUrb.transfer_length,
+                                          &outUrb,
+                                          transferBuf, (size_t)reqUrb.transfer_length);
+        } else {
+            cst = PL_CSTATUS_DEVICE_REMOVED;
+        }
         WdfSpinLockRelease(ctrlCtx->Lock);
     }
 
@@ -1813,8 +1819,8 @@ static VOID EvtUsbDeviceEndpointsConfigure(UDECXUSBDEVICE UdecxUsbDevice,
         }
 
         WdfSpinLockAcquire(ctrlCtx->Lock);
-        if (devCtx->PortIndex >= 1u && devCtx->PortIndex <= PL_VUSB_MAX_PORTS) {
-            PlVUsbPortState* port = &ctrlCtx->Core.ports[devCtx->PortIndex - 1u];
+        if (ctrlCtx->Core != NULL && devCtx->PortIndex >= 1u && devCtx->PortIndex <= PL_VUSB_MAX_PORTS) {
+            PlVUsbPortState* port = &ctrlCtx->Core->ports[devCtx->PortIndex - 1u];
             if (Params->ConfigureType == UdecxEndpointsConfigureTypeDeviceConfigurationChange) {
                 port->configuration_value = Params->NewConfigurationValue;
             } else if (Params->ConfigureType == UdecxEndpointsConfigureTypeInterfaceSettingChange) {
@@ -1841,16 +1847,17 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     NTSTATUS status;
 
     WdfSpinLockAcquire(ctrlCtx->Lock);
-    if (PortIndex < 1u || PortIndex > PL_VUSB_MAX_PORTS || !ctrlCtx->Core.ports[PortIndex - 1u].attached) {
+    if (ctrlCtx->Core == NULL || PortIndex < 1u || PortIndex > PL_VUSB_MAX_PORTS ||
+        !ctrlCtx->Core->ports[PortIndex - 1u].attached) {
         WdfSpinLockRelease(ctrlCtx->Lock);
         return STATUS_INVALID_PARAMETER;
     }
-    memcpy(devDescCopy, ctrlCtx->Core.ports[PortIndex - 1u].device_desc, sizeof(devDescCopy));
-    cfgDescLen = ctrlCtx->Core.ports[PortIndex - 1u].config_desc_len;
+    memcpy(devDescCopy, ctrlCtx->Core->ports[PortIndex - 1u].device_desc, sizeof(devDescCopy));
+    cfgDescLen = ctrlCtx->Core->ports[PortIndex - 1u].config_desc_len;
     if (cfgDescLen > sizeof(cfgDescCopy)) {
         cfgDescLen = sizeof(cfgDescCopy);
     }
-    memcpy(cfgDescCopy, ctrlCtx->Core.ports[PortIndex - 1u].config_desc, cfgDescLen);
+    memcpy(cfgDescCopy, ctrlCtx->Core->ports[PortIndex - 1u].config_desc, cfgDescLen);
     WdfSpinLockRelease(ctrlCtx->Lock);
 
     devInit = UdecxUsbDeviceInitAllocate(ControllerDevice);
@@ -1902,7 +1909,7 @@ static VOID PlVUsbWdfPlugOutPort(WDFDEVICE ControllerDevice, uint8_t PortIndex) 
     PPL_VUSB_CONTROLLER_WDF_CTX ctrlCtx = PlVUsbGetControllerCtx(ControllerDevice);
     UDECXUSBDEVICE udeDevice = NULL;
 
-    if (PortIndex < 1u || PortIndex > PL_VUSB_MAX_PORTS) {
+    if (ctrlCtx->Lock == NULL || PortIndex < 1u || PortIndex > PL_VUSB_MAX_PORTS) {
         return;
     }
 
@@ -1920,9 +1927,23 @@ static VOID PlVUsbWdfPlugOutPort(WDFDEVICE ControllerDevice, uint8_t PortIndex) 
 _Use_decl_annotations_
 static VOID EvtControllerCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(device);
+    PlVUsbControllerState* coreToFree = NULL;
     uint8_t portIdx;
     for (portIdx = 1u; portIdx <= PL_VUSB_MAX_PORTS; ++portIdx) {
         PlVUsbWdfPlugOutPort(device, portIdx);
+    }
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        coreToFree = ctx->Core;
+        ctx->Core = NULL;
+        WdfSpinLockRelease(ctx->Lock);
+    } else {
+        coreToFree = ctx->Core;
+        ctx->Core = NULL;
+    }
+    if (coreToFree != NULL) {
+        ExFreePoolWithTag(coreToFree, PL_VUSB_POOL_TAG);
     }
 }
 
@@ -1945,9 +1966,11 @@ static VOID EvtUdecxWdfDeviceReset(WDFDEVICE UdecxWdfDevice) {
     PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(UdecxWdfDevice);
     size_t i;
     WdfSpinLockAcquire(ctx->Lock);
-    for (i = 0u; i < PL_VUSB_MAX_PORTS; ++i) {
-        if (ctx->Core.ports[i].attached) {
-            (void)pl_vusb_port_bus_reset(&ctx->Core, &ctx->Core.ports[i]);
+    if (ctx->Core != NULL) {
+        for (i = 0u; i < PL_VUSB_MAX_PORTS; ++i) {
+            if (ctx->Core->ports[i].attached) {
+                (void)pl_vusb_port_bus_reset(ctx->Core, &ctx->Core->ports[i]);
+            }
         }
     }
     WdfSpinLockRelease(ctx->Lock);
@@ -1992,27 +2015,31 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                  (reqHdr.family_id == PL_FAMILY_CONTROL && reqHdr.op_code == PL_OP_DEVICE_REMOVE));
 
             WdfSpinLockAcquire(ctx->Lock);
-            if (isDetachOp && reqHdr.device_id != 0u) {
-                PlVUsbPortState* target = pl_vusb_controller_find_port_by_device(&ctx->Core, reqHdr.device_id);
-                if (target && target->attached) {
-                    preDetachPort = target->port_index;
+            if (ctx->Core == NULL) {
+                cst = PL_CSTATUS_DEVICE_REMOVED;
+            } else {
+                if (isDetachOp && reqHdr.device_id != 0u) {
+                    PlVUsbPortState* target = pl_vusb_controller_find_port_by_device(ctx->Core, reqHdr.device_id);
+                    if (target && target->attached) {
+                        preDetachPort = target->port_index;
+                    }
                 }
-            }
 
-            cst = pl_vusb_controller_handle_frame(&ctx->Core,
-                                                  (const uint8_t*)inBuf, InputBufferLength,
-                                                  (uint8_t*)outBuf, OutputBufferLength,
-                                                  &bytesReturned);
+                cst = pl_vusb_controller_handle_frame(ctx->Core,
+                                                      (const uint8_t*)inBuf, InputBufferLength,
+                                                      (uint8_t*)outBuf, OutputBufferLength,
+                                                      &bytesReturned);
 
-            if (cst == PL_CSTATUS_OK && reqHdrOk &&
-                pl_contract_decode_header((const uint8_t*)outBuf, bytesReturned, &respHdr) == PL_CSTATUS_OK &&
-                respHdr.status == PL_CSTATUS_OK) {
-                if (reqHdr.family_id == PL_FAMILY_USB &&
-                    reqHdr.op_code == PL_USB_OP_ATTACH_DEVICE &&
-                    bytesReturned >= PL_CONTRACT_HEADER_SIZE + 1u) {
-                    plugPort = ((const uint8_t*)outBuf)[PL_CONTRACT_HEADER_SIZE];
-                } else if (isDetachOp && preDetachPort >= 1u && preDetachPort <= PL_VUSB_MAX_PORTS) {
-                    unplugPort = preDetachPort;
+                if (cst == PL_CSTATUS_OK && reqHdrOk &&
+                    pl_contract_decode_header((const uint8_t*)outBuf, bytesReturned, &respHdr) == PL_CSTATUS_OK &&
+                    respHdr.status == PL_CSTATUS_OK) {
+                    if (reqHdr.family_id == PL_FAMILY_USB &&
+                        reqHdr.op_code == PL_USB_OP_ATTACH_DEVICE &&
+                        bytesReturned >= PL_CONTRACT_HEADER_SIZE + 1u) {
+                        plugPort = ((const uint8_t*)outBuf)[PL_CONTRACT_HEADER_SIZE];
+                    } else if (isDetachOp && preDetachPort >= 1u && preDetachPort <= PL_VUSB_MAX_PORTS) {
+                        unplugPort = preDetachPort;
+                    }
                 }
             }
             WdfSpinLockRelease(ctx->Lock);
@@ -2025,6 +2052,8 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             }
             status = (cst == PL_CSTATUS_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
         }
+    } else if (UdecxWdfDeviceTryHandleUserIoctl(device, Request)) {
+        return;
     }
 
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -2059,7 +2088,15 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     ctx = PlVUsbGetControllerCtx(device);
-    pl_vusb_controller_init(&ctx->Core, 1u);
+    ctx->Lock = NULL;
+    ctx->Core = NULL;
+    memset(ctx->PortDevices, 0, sizeof(ctx->PortDevices));
+    ctx->Core = (PlVUsbControllerState*)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(PlVUsbControllerState), PL_VUSB_POOL_TAG);
+    if (ctx->Core == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    pl_vusb_controller_init(ctx->Core, 1u);
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
@@ -2072,7 +2109,8 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     UDECX_WDF_DEVICE_CONFIG_INIT(&udeCfg, EvtUdecxWdfDeviceQueryUsbCapability);
     udeCfg.NumberOfUsb20Ports = PL_VUSB_MAX_PORTS;
-    udeCfg.NumberOfUsb30Ports = 0u;
+    udeCfg.NumberOfUsb30Ports = 1u;
+    udeCfg.ResetAction = UdecxWdfDeviceResetActionResetWdfDevice;
     udeCfg.EvtUdecxWdfDeviceReset = EvtUdecxWdfDeviceReset;
     status = UdecxWdfDeviceAddUsbDeviceEmulation(device, &udeCfg);
     if (!NT_SUCCESS(status)) {
@@ -2085,6 +2123,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.PowerManaged = WdfFalse;
     qCfg.EvtIoDeviceControl = EvtCtlIoDeviceControl;
     return WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
 }

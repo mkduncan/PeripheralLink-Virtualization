@@ -166,11 +166,13 @@ DEFINE_GUID(GUID_DEVINTERFACE_PL_VNET_CTL,
             0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
             0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x04u);
 
+#define PL_VNET_POOL_TAG 0x74656E56UL /* 'Vnet' */
+
 typedef struct _PL_VNET_WDF_CTX {
-    WDFSPINLOCK     Lock;
-    NETADAPTER      Adapter;
-    WDFDEVICE       ControlDevice;
-    PlVNetCoreState Core;
+    WDFSPINLOCK      Lock;
+    NETADAPTER       Adapter;
+    WDFDEVICE        ControlDevice;
+    PlVNetCoreState* Core;
 } PL_VNET_WDF_CTX, *PPL_VNET_WDF_CTX;
 
 typedef struct _PL_VNET_CTL_CTX {
@@ -313,20 +315,24 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             reqHdrOk = (pl_contract_decode_header((const uint8_t*)inBuf, InputBufferLength, &reqHdr) == PL_CSTATUS_OK);
 
             WdfSpinLockAcquire(ctx->Lock);
-            cst = pl_vnet_core_handle_frame(&ctx->Core,
-                                            (const uint8_t*)inBuf, InputBufferLength,
-                                            (uint8_t*)outBuf, OutputBufferLength,
-                                            &bytesReturned);
-            if (cst == PL_CSTATUS_OK && reqHdrOk &&
-                pl_contract_decode_header((const uint8_t*)outBuf, bytesReturned, &respHdr) == PL_CSTATUS_OK &&
-                respHdr.status == PL_CSTATUS_OK &&
-                reqHdr.family_id == PL_FAMILY_NETWORK &&
-                reqHdr.op_code == PL_NET_OP_SET_LINK_STATE &&
-                ctx->Adapter != NULL) {
-                applyLink = true;
-                linkUp = ctx->Core.link_up;
-                speedMbps = ctx->Core.speed_mbps;
-                adapter = ctx->Adapter;
+            if (ctx->Core == NULL) {
+                cst = PL_CSTATUS_DEVICE_REMOVED;
+            } else {
+                cst = pl_vnet_core_handle_frame(ctx->Core,
+                                                (const uint8_t*)inBuf, InputBufferLength,
+                                                (uint8_t*)outBuf, OutputBufferLength,
+                                                &bytesReturned);
+                if (cst == PL_CSTATUS_OK && reqHdrOk &&
+                    pl_contract_decode_header((const uint8_t*)outBuf, bytesReturned, &respHdr) == PL_CSTATUS_OK &&
+                    respHdr.status == PL_CSTATUS_OK &&
+                    reqHdr.family_id == PL_FAMILY_NETWORK &&
+                    reqHdr.op_code == PL_NET_OP_SET_LINK_STATE &&
+                    ctx->Adapter != NULL) {
+                    applyLink = true;
+                    linkUp = ctx->Core->link_up;
+                    speedMbps = ctx->Core->speed_mbps;
+                    adapter = ctx->Adapter;
+                }
             }
             WdfSpinLockRelease(ctx->Lock);
 
@@ -356,10 +362,14 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     uint32_t speedMbps;
 
     WdfSpinLockAcquire(ctx->Lock);
-    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6u, ctx->Core.mac_addr);
-    mtu = ctx->Core.mtu;
-    linkUp = ctx->Core.link_up;
-    speedMbps = ctx->Core.speed_mbps;
+    if (ctx->Core == NULL) {
+        WdfSpinLockRelease(ctx->Lock);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6u, ctx->Core->mac_addr);
+    mtu = ctx->Core->mtu;
+    linkUp = ctx->Core->link_up;
+    speedMbps = ctx->Core->speed_mbps;
     WdfSpinLockRelease(ctx->Lock);
 
     NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&linkCaps, 1000000000ULL, 1000000000ULL);
@@ -381,7 +391,9 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     NETADAPTER adapter = NULL;
 
     WdfSpinLockAcquire(ctx->Lock);
-    pl_vnet_core_surprise_remove(&ctx->Core);
+    if (ctx->Core != NULL) {
+        pl_vnet_core_surprise_remove(ctx->Core);
+    }
     adapter = ctx->Adapter;
     WdfSpinLockRelease(ctx->Lock);
 
@@ -394,10 +406,23 @@ _Use_decl_annotations_
 static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
     PPL_VNET_WDF_CTX ctx = PlVNetGetContext(device);
+    PlVNetCoreState* coreToFree = NULL;
     if (ctx->ControlDevice != NULL) {
         WDFDEVICE ctlDevice = ctx->ControlDevice;
         ctx->ControlDevice = NULL;
         WdfObjectDelete(ctlDevice);
+    }
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        coreToFree = ctx->Core;
+        ctx->Core = NULL;
+        WdfSpinLockRelease(ctx->Lock);
+    } else {
+        coreToFree = ctx->Core;
+        ctx->Core = NULL;
+    }
+    if (coreToFree != NULL) {
+        ExFreePoolWithTag(coreToFree, PL_VNET_POOL_TAG);
     }
 }
 
@@ -481,9 +506,15 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     ctx = PlVNetGetContext(device);
+    ctx->Lock = NULL;
     ctx->Adapter = NULL;
     ctx->ControlDevice = NULL;
-    pl_vnet_core_init(&ctx->Core, 1u, 0x01u);
+    ctx->Core = (PlVNetCoreState*)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(PlVNetCoreState), PL_VNET_POOL_TAG);
+    if (ctx->Core == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    pl_vnet_core_init(ctx->Core, 1u, 0x01u);
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);

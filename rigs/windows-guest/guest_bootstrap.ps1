@@ -643,10 +643,15 @@ try {
         End-Step "stage3_remove_under_verifier"
 
         Begin-Step "stage3_verifier_query_unloaded"
-        Start-Sleep -Seconds 3
-        $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
+        $vqUnloaded = ""
+        $unloadedParsed = $null
+        for ($u = 0; $u -lt 15; $u++) {
+            $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
+            $unloadedParsed = Parse-VerifierQuery $vqUnloaded $script:sysFile
+            if ($unloadedParsed.unload_count -ge 1) { break }
+            Start-Sleep -Seconds 1
+        }
         Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
-        $unloadedParsed = Parse-VerifierQuery $vqUnloaded $script:sysFile
         Write-RigLog ("Parsed verifier unloaded: listed=$($unloadedParsed.driver_listed) load=$($unloadedParsed.load_count) unload=$($unloadedParsed.unload_count)")
         End-Step "stage3_verifier_query_unloaded"
 
