@@ -72,6 +72,56 @@ function Invoke-Native([string]$Exe, [string[]]$ArgList) {
     return [PSCustomObject]@{ ExitCode = $rc; Output = $out }
 }
 
+function Invoke-HarnessBounded([string]$Exe, [string[]]$ArgList, [int]$TimeoutSec = 120) {
+    $tracePath = Join-Path $resDir "harness-trace.txt"
+    $stdOutFile = Join-Path $resDir "harness-stdout.tmp"
+    $stdErrFile = Join-Path $resDir "harness-stderr.tmp"
+    foreach ($tf in @($stdOutFile, $stdErrFile)) {
+        if (Test-Path $tf) { Remove-Item -Force $tf -ErrorAction SilentlyContinue }
+    }
+    $fullArgs = @($ArgList) + @("--trace-file", $tracePath)
+    $argStr = ($fullArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+    $seenCount = if (Test-Path $tracePath) { @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue).Count } else { 0 }
+    $p = Start-Process -FilePath $Exe -ArgumentList $argStr -NoNewWindow -PassThru -RedirectStandardOutput $stdOutFile -RedirectStandardError $stdErrFile
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    while (-not $p.WaitForExit(1000)) {
+        if (Test-Path $tracePath) {
+            $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
+            while ($seenCount -lt $lines.Count) {
+                Write-RigLog ("HARNESS_TRACE " + $lines[$seenCount])
+                $seenCount++
+            }
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            if (Test-Path $tracePath) {
+                $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
+                while ($seenCount -lt $lines.Count) {
+                    Write-RigLog ("HARNESS_TRACE " + $lines[$seenCount])
+                    $seenCount++
+                }
+            }
+            Write-RigLog "HARNESS_TIMEOUT after ${TimeoutSec}s; attempting Stop-Process..."
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+            throw "hosted_driver_load timed out after ${TimeoutSec}s"
+        }
+    }
+    if (Test-Path $tracePath) {
+        $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
+        while ($seenCount -lt $lines.Count) {
+            Write-RigLog ("HARNESS_TRACE " + $lines[$seenCount])
+            $seenCount++
+        }
+    }
+    $outTxt = ""
+    if (Test-Path $stdOutFile) { $outTxt += (Get-Content -Raw $stdOutFile -ErrorAction SilentlyContinue) }
+    if (Test-Path $stdErrFile) {
+        $errTxt = Get-Content -Raw $stdErrFile -ErrorAction SilentlyContinue
+        if ($errTxt) { $outTxt += "`n" + $errTxt }
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $stdOutFile, $stdErrFile
+    return [PSCustomObject]@{ ExitCode = $p.ExitCode; Output = $outTxt }
+}
+
 function Schedule-NextRun {
     $wrapper = @'
 $ErrorActionPreference = 'Continue'
@@ -583,7 +633,7 @@ try {
         End-Step "stage2_pnputil_add_driver"
 
         Begin-Step "stage2_install_and_test_driver"
-        $installRes = Invoke-Native $testExe @("--install-and-test", "--driver", $script:driverName, "--inf", $infPath)
+        $installRes = Invoke-HarnessBounded $testExe @("--install-and-test", "--driver", $script:driverName, "--inf", $infPath) 120
         $installOut = $installRes.Output
         $installExit = $installRes.ExitCode
         Set-Content -Path (Join-Path $resDir "install-$($script:driverName).json") -Value $installOut.Trim() -Encoding UTF8
@@ -696,7 +746,7 @@ try {
         End-Step "stage3_verifier_query_pre"
 
         Begin-Step "stage3_test_under_verifier"
-        $testRes = Invoke-Native $testExe @("--test-only", "--driver", $script:driverName)
+        $testRes = Invoke-HarnessBounded $testExe @("--test-only", "--driver", $script:driverName) 120
         $testOut = $testRes.Output
         $testExit = $testRes.ExitCode
         Set-Content -Path (Join-Path $resDir "test-under-dv.json") -Value $testOut.Trim() -Encoding UTF8
@@ -711,7 +761,7 @@ try {
         End-Step "stage3_verifier_query_post"
 
         Begin-Step "stage3_remove_under_verifier"
-        $remRes = Invoke-Native $testExe @("--remove", "--driver", $script:driverName)
+        $remRes = Invoke-HarnessBounded $testExe @("--remove", "--driver", $script:driverName) 120
         $remOut = $remRes.Output
         $remExit = $remRes.ExitCode
         Set-Content -Path (Join-Path $resDir "remove-under-dv.json") -Value $remOut.Trim() -Encoding UTF8

@@ -110,6 +110,28 @@ static const DriverSpec kDriverSpecs[] = {
     }
 };
 
+static const wchar_t* g_traceFilePath = nullptr;
+static ULONGLONG g_traceStartTick = 0u;
+
+static void trace_log(const std::string& msg) {
+    if (!g_traceFilePath || !*g_traceFilePath) return;
+    HANDLE hf = CreateFileW(
+        g_traceFilePath,
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    ULONGLONG elapsed = GetTickCount64() - g_traceStartTick;
+    std::string line = "[+" + std::to_string(elapsed) + "ms] " + msg + "\r\n";
+    DWORD bw = 0;
+    WriteFile(hf, line.data(), static_cast<DWORD>(line.size()), &bw, nullptr);
+    FlushFileBuffers(hf);
+    CloseHandle(hf);
+}
+
 static std::string utf8_from_wide(const wchar_t* w) {
     if (!w || !*w) return {};
     int needed = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
@@ -593,6 +615,7 @@ static bool has_any_synthetic_hid_interface() {
 }
 
 static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
+    trace_log("restart_devnode_enter");
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
     bool toggledDisable = false;
     int attempt = 0;
@@ -604,10 +627,12 @@ static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
             ULONG dnStatus = 0, dnProblem = 0;
             CONFIGRET cr = CM_Get_DevNode_Status(&dnStatus, &dnProblem, did.DevInst, 0);
             if (cr == CR_SUCCESS && (dnStatus & 0x0Au) == 0x0Au && dnProblem == 0u) {
+                trace_log("restart_devnode_started_attempt=" + std::to_string(attempt));
                 SetupDiDestroyDeviceInfoList(hInfo);
                 return true;
             }
             if (!toggledDisable && (dnProblem != 0u || (attempt >= 6 && (dnStatus & 0x08u) == 0u))) {
+                trace_log("restart_devnode_disable_attempt=" + std::to_string(attempt) + " prob=" + std::to_string(dnProblem) + " st=" + std::to_string(dnStatus));
                 SP_PROPCHANGE_PARAMS pcp{};
                 pcp.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
                 pcp.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
@@ -617,6 +642,7 @@ static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
                     SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hInfo, &did);
                 }
                 Sleep(250);
+                trace_log("restart_devnode_enable");
                 pcp.StateChange = DICS_ENABLE;
                 if (SetupDiSetClassInstallParamsW(hInfo, &did, &pcp.ClassInstallHeader, sizeof(pcp))) {
                     SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, hInfo, &did);
@@ -628,6 +654,7 @@ static bool restart_devnode_if_needed(const wchar_t* hwId, int timeoutMs) {
         attempt++;
         Sleep(250);
     }
+    trace_log("restart_devnode_timeout");
     return false;
 }
 
@@ -643,8 +670,10 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
     auto mark = [&](const std::string& step) {
         if (!trail.empty()) trail += ">";
         trail += step;
+        trace_log("vhid:" + step);
     };
     auto fail_with = [&](const std::string& reason) -> bool {
+        trace_log("vhid:FAIL:" + reason);
         *outDetail = reason + ";trail=" + trail;
         return false;
     };
@@ -792,12 +821,14 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
 
         std::vector<uint8_t> getInBuf(ps.inBytes, 0u);
         getInBuf[0] = ps.reportId;
-        if (!HidD_GetInputReport(hHidSync, getInBuf.data(), static_cast<ULONG>(getInBuf.size())) ||
-            getInBuf != inExpected) {
-            DWORD e = GetLastError();
+        trace_log(std::string(ps.label) + ":hidd_get_in_enter");
+        BOOL getInOk = HidD_GetInputReport(hHidSync, getInBuf.data(), static_cast<ULONG>(getInBuf.size()));
+        DWORD getInErr = getInOk ? ERROR_SUCCESS : GetLastError();
+        trace_log(std::string(ps.label) + ":hidd_get_in_exit ok=" + std::to_string(getInOk ? 1 : 0) + " err=" + std::to_string(getInErr));
+        if (!getInOk || getInBuf != inExpected) {
             CloseHandle(hHidAsync);
             CloseHandle(hHidSync);
-            return fail_with(std::string("hidd_get_input_failed_") + ps.label + "_err=" + std::to_string(e));
+            return fail_with(std::string("hidd_get_input_failed_") + ps.label + "_err=" + std::to_string(getInErr));
         }
 
         /* 2b. Output report round-trip: OVERLAPPED IOCTL_PL_POLL_EVENT + OVERLAPPED WriteFile + synchronous WriteFile + READ_OUTPUT */
@@ -919,8 +950,11 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
         }
         std::vector<uint8_t> featGot(ps.featBytes, 0u);
         featGot[0] = ps.reportId;
-        if (!HidD_GetFeature(hHidSync, featGot.data(), static_cast<ULONG>(featGot.size())) ||
-            featGot != featExpected1) {
+        trace_log(std::string(ps.label) + ":hidd_get_feat_enter");
+        BOOL getFeatOk = HidD_GetFeature(hHidSync, featGot.data(), static_cast<ULONG>(featGot.size()));
+        DWORD getFeatErr = getFeatOk ? ERROR_SUCCESS : GetLastError();
+        trace_log(std::string(ps.label) + ":hidd_get_feat_exit ok=" + std::to_string(getFeatOk ? 1 : 0) + " err=" + std::to_string(getFeatErr));
+        if (!getFeatOk || featGot != featExpected1) {
             CloseHandle(hHidAsync);
             CloseHandle(hHidSync);
             return fail_with(std::string("hidd_get_feature_mismatch_") + ps.label);
@@ -931,7 +965,11 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
         for (size_t i = 1; i < featExpected2.size(); ++i) {
             featExpected2[i] = static_cast<uint8_t>(0x91u ^ static_cast<uint8_t>(i * 3u));
         }
-        if (!HidD_SetFeature(hHidSync, featExpected2.data(), static_cast<ULONG>(featExpected2.size()))) {
+        trace_log(std::string(ps.label) + ":hidd_set_feat_enter");
+        BOOL setFeatOk = HidD_SetFeature(hHidSync, featExpected2.data(), static_cast<ULONG>(featExpected2.size()));
+        DWORD setFeatErr = setFeatOk ? ERROR_SUCCESS : GetLastError();
+        trace_log(std::string(ps.label) + ":hidd_set_feat_exit ok=" + std::to_string(setFeatOk ? 1 : 0) + " err=" + std::to_string(setFeatErr));
+        if (!setFeatOk) {
             CloseHandle(hHidAsync);
             CloseHandle(hHidSync);
             return fail_with(std::string("hidd_set_feature_failed_") + ps.label);
@@ -957,8 +995,12 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
         }
 
         mark(std::string(ps.label) + ":close");
+        trace_log(std::string(ps.label) + ":close_async_enter");
         CloseHandle(hHidAsync);
+        trace_log(std::string(ps.label) + ":close_async_exit");
+        trace_log(std::string(ps.label) + ":close_sync_enter");
         CloseHandle(hHidSync);
+        trace_log(std::string(ps.label) + ":close_sync_exit");
     }
 
     /* Restore default personality 1 (0x1209:0x0006) */
@@ -1103,7 +1145,9 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
         if (pSt2) {
             Sleep(50);
         }
+        trace_log("4d_close_ctl2_enter");
         CloseHandle(hCtl2);
+        trace_log("4d_close_ctl2_exit");
         if (pSt2) {
             BOOL dg = FALSE; DWORD dbr = 0, de = 0;
             pend_poll_wait_and_free(hCtl2, pSt2, 3000u, &dg, &dbr, &de);
@@ -1184,7 +1228,9 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
             }
             Sleep(150);
         }
+        trace_log("5_close_ctl_enter");
         CloseHandle(hCtl);
+        trace_log("5_close_ctl_exit");
         *ioHandle = INVALID_HANDLE_VALUE;
         if (!hidGone) {
             return fail_with("hid_interface_still_present_after_surprise_removal");
@@ -1387,12 +1433,15 @@ static bool run_driver_tests(const DriverSpec& spec,
     }
 
     if (h != INVALID_HANDLE_VALUE) {
+        trace_log("final_close_ctl_enter");
         CloseHandle(h);
+        trace_log("final_close_ctl_exit");
     }
     return *outHelloOk && *outExtraOk;
 }
 
 static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath) {
+    trace_log(std::string("install_and_test_enter:") + spec.name);
     HDEVINFO hInfo = INVALID_HANDLE_VALUE;
     SP_DEVINFO_DATA did{};
     std::wstring instIdW;
@@ -1482,6 +1531,7 @@ static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath) 
     run_driver_tests(
         spec, instIdW, started,
         &ctlPath, &classIfacePath, &helloOk, &helloErr, &negFidelity, &extraOk, &extraDetail);
+    trace_log("install_and_test_after_tests:" + extraDetail);
 
     std::printf(
         "{\"mode\":\"install-and-test\",\"driver\":\"%s\",\"created\":%s,\"create_err\":%lu,"
@@ -1513,6 +1563,7 @@ static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath) 
 }
 
 static int cmd_test_only(const DriverSpec& spec) {
+    trace_log(std::string("test_only_enter:") + spec.name);
     HDEVINFO hInfo = INVALID_HANDLE_VALUE;
     SP_DEVINFO_DATA did{};
     std::wstring instIdW;
@@ -1563,6 +1614,7 @@ static int cmd_test_only(const DriverSpec& spec) {
 }
 
 static int cmd_remove(const DriverSpec& spec) {
+    trace_log(std::string("remove_enter:") + spec.name);
     int removedCount = 0;
     bool allRemoved = true;
     for (int iter = 0; iter < 16; ++iter) {
@@ -1570,11 +1622,14 @@ static int cmd_remove(const DriverSpec& spec) {
         SP_DEVINFO_DATA did{};
         std::wstring instIdW;
         if (!find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW)) {
+            trace_log("remove_no_more_devnode");
             break;
         }
+        trace_log("remove_di_uninstall_call:" + utf8_from_wide(instIdW.c_str()));
         BOOL needReboot = FALSE;
         bool removed = DiUninstallDevice(nullptr, hInfo, &did, 0, &needReboot) ||
                        SetupDiCallClassInstaller(DIF_REMOVE, hInfo, &did);
+        trace_log(std::string("remove_di_uninstall_ret=") + (removed ? "true" : "false"));
         SetupDiDestroyDeviceInfoList(hInfo);
         if (removed) {
             removedCount++;
@@ -1583,12 +1638,14 @@ static int cmd_remove(const DriverSpec& spec) {
             break;
         }
     }
+    trace_log("remove_exit");
     std::printf("{\"mode\":\"remove\",\"driver\":\"%s\",\"removed_count\":%d,\"ok\":%s}\n",
                 spec.name, removedCount, allRemoved ? "true" : "false");
     return allRemoved ? 0 : 1;
 }
 
 int wmain(int argc, wchar_t** argv) {
+    g_traceStartTick = GetTickCount64();
     const wchar_t* mode = nullptr;
     const wchar_t* driverName = nullptr;
     const wchar_t* infPath = nullptr;
@@ -1601,6 +1658,8 @@ int wmain(int argc, wchar_t** argv) {
             driverName = argv[++i];
         } else if (iequals_w(argv[i], L"--inf") && i + 1 < argc) {
             infPath = argv[++i];
+        } else if (iequals_w(argv[i], L"--trace-file") && i + 1 < argc) {
+            g_traceFilePath = argv[++i];
         }
     }
     if (!mode || !driverName) {
