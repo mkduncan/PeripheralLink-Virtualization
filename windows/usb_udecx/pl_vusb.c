@@ -2067,6 +2067,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     UDECX_WDF_DEVICE_CONFIG udeCfg;
     WDF_IO_QUEUE_CONFIG qCfg;
     PPL_VUSB_CONTROLLER_WDF_CTX ctx;
+    PlVUsbControllerState* core = NULL;
     NTSTATUS status;
 
     status = UdecxInitializeWdfDeviceInit(DeviceInit);
@@ -2091,12 +2092,14 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->Lock = NULL;
     ctx->Core = NULL;
     memset(ctx->PortDevices, 0, sizeof(ctx->PortDevices));
-    ctx->Core = (PlVUsbControllerState*)ExAllocatePool2(
+    core = (PlVUsbControllerState*)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(PlVUsbControllerState), PL_VUSB_POOL_TAG);
-    if (ctx->Core == NULL) {
+    if (core == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    pl_vusb_controller_init(ctx->Core, 1u);
+    memset(core, 0, sizeof(*core));
+    pl_vusb_controller_init(core, 1u);
+    ctx->Core = core;
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);

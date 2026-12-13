@@ -197,29 +197,28 @@ static EVT_PACKET_QUEUE_CANCEL EvtTxQueueCancel;
 static EVT_PACKET_QUEUE_CANCEL EvtRxQueueCancel;
 
 /*
- * NetAdapterCx datapath stub: currently drains and drops TX/RX packet rings
- * (setting `pkt->Ignore = 1` and advancing `BeginIndex = EndIndex`) pending
- * user-mode broker frame forwarding.
+ * NetAdapterCx datapath handlers (stub pending user-mode broker frame forwarding):
+ *   - TX queues: packet->Ignore is read-only to client drivers (modifying it
+ *     triggers BUGCODE_NETADAPTER_DRIVER 0x19E). Drain TX packets by advancing
+ *     NextIndex and BeginIndex to EndIndex on both packet and fragment rings.
+ *   - RX queues: leave rings untouched in EvtRxQueueAdvance while idle; mark
+ *     outstanding RX packets Ignore = 1 and advance NextIndex/BeginIndex to
+ *     EndIndex only in EvtRxQueueCancel.
  */
-static VOID PlVNetDrainRings(const NET_RING_COLLECTION* rings) {
+_Use_decl_annotations_
+static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
+    const NET_RING_COLLECTION* rings = NetTxQueueGetRingCollection(PacketQueue);
     NET_RING* pr = NetRingCollectionGetPacketRing(rings);
     NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
-    while (pr->BeginIndex != pr->EndIndex) {
-        NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
-        pkt->Ignore = 1;
-        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
-    }
+    pr->NextIndex = pr->EndIndex;
+    pr->BeginIndex = pr->EndIndex;
+    fr->NextIndex = fr->EndIndex;
     fr->BeginIndex = fr->EndIndex;
 }
 
 _Use_decl_annotations_
-static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
-}
-
-_Use_decl_annotations_
 static VOID EvtRxQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
+    UNREFERENCED_PARAMETER(PacketQueue);
 }
 
 _Use_decl_annotations_
@@ -230,12 +229,36 @@ static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOO
 
 _Use_decl_annotations_
 static VOID EvtTxQueueCancel(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
+    const NET_RING_COLLECTION* rings = NetTxQueueGetRingCollection(PacketQueue);
+    NET_RING* pr = NetRingCollectionGetPacketRing(rings);
+    NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
+    UINT32 idx = pr->BeginIndex;
+    while (idx != pr->EndIndex) {
+        NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, idx);
+        pkt->Scratch = 1;
+        idx = NetRingIncrementIndex(pr, idx);
+    }
+    pr->NextIndex = pr->EndIndex;
+    pr->BeginIndex = pr->EndIndex;
+    fr->NextIndex = fr->EndIndex;
+    fr->BeginIndex = fr->EndIndex;
 }
 
 _Use_decl_annotations_
 static VOID EvtRxQueueCancel(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
+    const NET_RING_COLLECTION* rings = NetRxQueueGetRingCollection(PacketQueue);
+    NET_RING* pr = NetRingCollectionGetPacketRing(rings);
+    NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
+    UINT32 idx = pr->BeginIndex;
+    while (idx != pr->EndIndex) {
+        NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, idx);
+        pkt->Ignore = 1;
+        idx = NetRingIncrementIndex(pr, idx);
+    }
+    pr->NextIndex = pr->EndIndex;
+    pr->BeginIndex = pr->EndIndex;
+    fr->NextIndex = fr->EndIndex;
+    fr->BeginIndex = fr->EndIndex;
 }
 
 _Use_decl_annotations_
@@ -484,6 +507,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device = NULL;
     PPL_VNET_WDF_CTX ctx;
+    PlVNetCoreState* core = NULL;
     NETADAPTER_INIT* adapterInit = NULL;
     NET_ADAPTER_DATAPATH_CALLBACKS datapathCbs;
     NTSTATUS status;
@@ -509,12 +533,15 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->Lock = NULL;
     ctx->Adapter = NULL;
     ctx->ControlDevice = NULL;
-    ctx->Core = (PlVNetCoreState*)ExAllocatePool2(
+    ctx->Core = NULL;
+    core = (PlVNetCoreState*)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(PlVNetCoreState), PL_VNET_POOL_TAG);
-    if (ctx->Core == NULL) {
+    if (core == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    pl_vnet_core_init(ctx->Core, 1u, 0x01u);
+    memset(core, 0, sizeof(*core));
+    pl_vnet_core_init(core, 1u, 0x01u);
+    ctx->Core = core;
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
