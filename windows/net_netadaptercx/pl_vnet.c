@@ -348,6 +348,8 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PPL_VNET_WDF_CTX ctx = PlVNetGetContext(Device);
     NET_ADAPTER_LINK_LAYER_CAPABILITIES linkCaps;
+    NET_ADAPTER_TX_CAPABILITIES txCaps;
+    NET_ADAPTER_RX_CAPABILITIES rxCaps;
     NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
     uint32_t mtu;
     bool linkUp;
@@ -365,6 +367,9 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     NetAdapterSetLinkLayerMtuSize(ctx->Adapter, mtu);
     NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &macAddr);
     NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &macAddr);
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1u);
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, (SIZE_T)(mtu + 22u), 1u);
+    NetAdapterSetDataPathCapabilities(ctx->Adapter, &txCaps, &rxCaps);
     PlVNetApplyLinkState(ctx->Adapter, linkUp, speedMbps);
 
     return NetAdapterStart(ctx->Adapter);

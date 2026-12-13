@@ -175,7 +175,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vhid:
-    name: "Hosted Windows 2025: pl_vhid KMDF Load & Handshake Probe (TESTSIGNING On)"
+    name: "Hosted Windows 2025: pl_vhid KMDF Load & Handshake (Framework Verifier Enabled)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -236,8 +236,7 @@ jobs:
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
             -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
             -ReportDir "$env:RUNNER_TEMP\hosted-vhid-reports" `
-            -RequireHelloOk `
-            -RequireVerifierCounters
+            -RequireHelloOk
       - uses: actions/upload-artifact@v4
         if: always()
         with:

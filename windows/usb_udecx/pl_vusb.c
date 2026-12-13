@@ -2033,7 +2033,6 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 _Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     UNREFERENCED_PARAMETER(Driver);
-    static const UNICODE_STRING sddlControl = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device = NULL;
     UDECX_WDF_DEVICE_CONFIG udeCfg;
@@ -2046,10 +2045,11 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddlControl);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    /*
+     * Unnamed UdeCx PnP FDO inherits HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+     * from [PlVUsb_Security_AddReg] in pl_vusb.inf; calling WdfDeviceInitAssignSDDLString
+     * on an unnamed FDO fails PnP add with CM_PROB_FAILED_ADD (STATUS_INVALID_SECURITY_DESCR).
+     */
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, PL_VUSB_CONTROLLER_WDF_CTX);
     attrs.EvtCleanupCallback = EvtControllerCleanup;

@@ -24,6 +24,7 @@ $stateFile = "C:\pl_rig_state.txt"
 $oemInfsFile = "C:\pl_oem_infs.txt"
 $certThumbFile = "C:\pl_cert_thumb.txt"
 $wrapperScript = "C:\pl_run_bootstrap.ps1"
+$taskName = "PlGuestRig"
 $script:driverName = "pl_vhid"
 $script:sysFile = "pl_vhid.sys"
 

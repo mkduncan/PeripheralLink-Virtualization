@@ -69,6 +69,7 @@ $wdfReadbackMap = [ordered]@{}
 $wdfReadbackOk = $false
 $certRemovedRoot = $false
 $certRemovedTrustedPublisher = $false
+$umdfRestartedForVerifier = $false
 
 function Begin-Step([string]$name) {
     Write-Host ("[{0}] PL_STEP_BEGIN {1}" -f ([DateTime]::UtcNow.ToString("o")), $name)
@@ -223,6 +224,45 @@ try {
     $wdfReadbackOk = ($null -ne $rb -and ($wdfReadbackMap["VerifierOn"] -eq 1))
     Write-Host ("WDF Verifier registry readback ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
     End-Step "readback_wdf_verifier_registry"
+
+    if ($Kind -eq "umdf" -and $installObj -and $installObj.started -and -not $wdfReadbackOk) {
+        Begin-Step "umdf_reapply_verifier_and_restart"
+        Write-Host "UMDF service creation cleared $wdfRegPath; re-applying WDF Framework Verifier and restarting devnode..."
+        New-Item -Path $wdfRegPath -Force | Out-Null
+        Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $wdfRegPath -Name "VerifyDownLevel" -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $wdfRegPath -Name "DbgBreakOnError" -Value 0 -Type DWord -Force
+        $instId = $installObj.instance_id
+        $rstOut = (& pnputil.exe /restart-device "$instId" 2>&1 | Out-String)
+        $rstExit = $LASTEXITCODE
+        Write-Host "pnputil /restart-device $instId exit=$rstExit out=$($rstOut.Trim())"
+        if ($rstExit -ne 0) {
+            Disable-PnpDevice -InstanceId $instId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            Start-Sleep -Seconds 1
+            Enable-PnpDevice -InstanceId $instId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+        }
+        Start-Sleep -Seconds 2
+        $wdfReadbackMap = [ordered]@{}
+        $rb = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+        foreach ($pn in $wdfPropNames) {
+            if ($rb -and ($rb.PSObject.Properties.Name -contains $pn)) {
+                $wdfReadbackMap[$pn] = $rb.$pn
+            }
+        }
+        $wdfReadbackOk = ($null -ne $rb -and ($wdfReadbackMap["VerifierOn"] -eq 1))
+        Write-Host ("WDF Verifier registry readback after UMDF restart ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
+        $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
+        $retestExit = $LASTEXITCODE
+        Write-Host "hosted_driver_load (--test-only after UMDF verifier restart) exit=$retestExit output=$retestOut"
+        $retestTrim = $retestOut.Trim()
+        if ($retestTrim.StartsWith("{")) {
+            $retestJson = $retestTrim
+            $retestObj = $retestJson | ConvertFrom-Json
+        }
+        $umdfRestartedForVerifier = $true
+        End-Step "umdf_reapply_verifier_and_restart"
+    }
 
     # 6. While loaded: inspect service state, PnP devices, retest, and query Driver Verifier
     Begin-Step "inspect_pnp_and_service"
@@ -401,6 +441,7 @@ $report = [PSCustomObject]@{
     system_start_options            = "$startOpts"
     testsigning_enabled             = $testSigningOn
     wdf_verifier_registry_set       = $true
+    umdf_restarted_for_verifier     = $umdfRestartedForVerifier
     wdf_verifier_readback_ok        = $wdfReadbackOk
     wdf_verifier_readback           = $wdfReadbackMap
     cert_removed_root               = $certRemovedRoot
@@ -457,13 +498,19 @@ if (-not $deviceStarted) {
 if (-not $wdfReadbackOk) {
     throw "Hosted load FAILED: WDF Framework Verifier registry readback did not confirm VerifierOn=1 at $wdfRegPath"
 }
+if (-not ($certRemovedRoot -and $certRemovedTrustedPublisher)) {
+    throw "Hosted load FAILED: throwaway certificate $thumb was not removed from both LocalMachine\Root ($certRemovedRoot) and TrustedPublisher ($certRemovedTrustedPublisher)"
+}
+if ($umdfRestartedForVerifier -and (-not $retestObj -or -not $retestObj.started)) {
+    throw "Hosted load FAILED: $DriverName did not restart cleanly after UMDF Framework Verifier re-apply (json=$retestJson)"
+}
 if ($RequireHelloOk -and -not $helloOk) {
     throw "Hosted load FAILED: $DriverName IOCTL HELLO failed (hello_err=$helloErr)"
 }
 if ($RequireHelloOk -and -not $extraOk) {
     throw "Hosted load FAILED: $DriverName extra functional check failed (json=$installJson)"
 }
-if ($RequireHelloOk -and $Kind -eq "kmdf" -and $retestObj) {
+if ($RequireHelloOk -and $retestObj) {
     if (-not $retestObj.hello_ok) {
         throw "Hosted load FAILED: $DriverName --test-only HELLO failed under active verifier (json=$retestJson)"
     }
