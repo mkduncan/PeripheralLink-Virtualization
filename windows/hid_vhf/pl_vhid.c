@@ -1544,7 +1544,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 
             WdfSpinLockAcquire(ctx->Lock);
             if (ctx->Core != NULL) {
-                uint8_t prevPers = ctx->Core->active_personality;
+                PlVHidPersonality prevPers = ctx->Core->personality;
                 uint16_t prevPid = ctx->Core->pid;
                 cst = pl_vhid_core_handle_frame(
                     ctx->Core,
@@ -1560,7 +1560,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                         } else if (reqHdr.op_code == PL_VHID_OP_SET_DESC) {
                             rebuildVhf = true;
                         } else if (reqHdr.op_code == PL_VHID_OP_SET_PERSONALITY &&
-                                   (ctx->Core->active_personality != prevPers ||
+                                   (ctx->Core->personality != prevPers ||
                                     ctx->Core->pid != prevPid ||
                                     ctx->VhfHandle == NULL)) {
                             rebuildVhf = true;
