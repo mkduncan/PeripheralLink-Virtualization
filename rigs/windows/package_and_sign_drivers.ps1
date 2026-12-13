@@ -8,7 +8,7 @@ param(
     [string]$PackageOutDir,
     [Parameter(Mandatory = $true)]
     [string]$ReportDir,
-    [string]$DriverVersion = "0.2.0.0",
+    [string]$DriverVersion = "",
     [switch]$KeepSignedPackages = $false,
     [switch]$SkipSigning = $false,
     [string[]]$OnlyDrivers = @()
@@ -18,6 +18,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $virtRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if ([string]::IsNullOrWhiteSpace($DriverVersion)) {
+    $cmakePath = Join-Path $virtRoot "CMakeLists.txt"
+    if (-not (Test-Path $cmakePath)) {
+        throw "Missing $cmakePath; cannot derive driver package version."
+    }
+    $cmakeContent = Get-Content -Raw $cmakePath
+    if ($cmakeContent -notmatch '(?m)^\s*project\s*\(\s*PeripheralLinkVirtualization\s+VERSION\s+(\d+\.\d+\.\d+)\b') {
+        throw "Failed to parse PeripheralLinkVirtualization VERSION from $cmakePath."
+    }
+    $DriverVersion = "$($Matches[1]).0"
+}
 $toolsJsonPath = Join-Path $PackagesDir "wdk-tools.json"
 if (-not (Test-Path $toolsJsonPath)) {
     throw "Missing $toolsJsonPath; run restore_wdk_nuget.ps1 first."
@@ -120,6 +131,10 @@ try {
             Write-Host $stampOut.Trim()
 
             $stampedContent = Get-Content -Raw $dstInf
+            if ($stampedContent -notmatch "(?m)^\s*DriverVer\s*=\s*[0-9/]+,$([regex]::Escape($DriverVersion))\s*$") {
+                $stampStatus = "fail (expected DriverVer=*,${DriverVersion})"
+                throw "Staged INF $dstInf does not declare DriverVer with version $DriverVersion"
+            }
             $verKey = if ($drv.kind -eq "umdf") { "UmdfLibraryVersion" } else { "KmdfLibraryVersion" }
             if ($stampedContent -notmatch "(?m)^\s*$verKey\s*=\s*$([regex]::Escape($drv.libver))\b") {
                 $verMatchStatus = "fail (expected $verKey=$($drv.libver))"

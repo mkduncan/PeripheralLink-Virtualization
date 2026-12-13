@@ -1,4 +1,4 @@
-name: PeripheralLink-Virtualization Weekly Fuzz (10m Fatal ASan + UBSan)
+name: PeripheralLink-Virtualization Scheduled Fuzz (10m Fatal ASan + UBSan)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   weekly-fuzz-virt:
-    name: Weekly libFuzzer (10m, Fatal ASan + UBSan, Driver Cores)
+    name: Scheduled libFuzzer (10m, Fatal ASan + UBSan, Driver Cores)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:

@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   runner-probe-and-virtme:
-    name: Runner Probe & virtme-ng Generic Kernel (KVM, UHID/BT/Wi-Fi V4 Scripts & Project Checks)
+    name: Runner Probe & virtme-ng Generic Kernel (KVM, V3 UHID/BT & V4 Wi-Fi Scripts + Project Checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -48,7 +48,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
-      - name: Install Build, QEMU, virtme-ng, V4 Daemons & Ubuntu Generic Kernel
+      - name: Install Build, QEMU, virtme-ng, Virtual Device Daemons & Ubuntu Generic Kernel
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build qemu-system-x86 virtiofsd busybox-static kmod linux-image-generic python3-pip \
@@ -76,7 +76,7 @@ jobs:
           retention-days: 14
 
   ubuntu-cloud-guest-kvm:
-    name: Ubuntu 24.04 Cloud Guest over QEMU/KVM + SSH (UHID/BT/Wi-Fi V4 Scripts & Project Checks)
+    name: Ubuntu 24.04 Cloud Guest over QEMU/KVM + SSH (V3 UHID/BT & V4 Wi-Fi Scripts + Project Checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -114,7 +114,7 @@ jobs:
           retention-days: 14
 
   kasan-ubsan-lockdep-kernel:
-    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep, All V4 USB/HID/BT/Wi-Fi Scripts & Project Checks)
+    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep, V4 USB/Wi-Fi & V3 UHID/BT Scripts + Project Checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -131,7 +131,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
-      - name: Install Kernel Build, PGP, V4 Daemons & virtme-ng Dependencies
+      - name: Install Kernel Build, PGP, Virtual Device Daemons & virtme-ng Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl qemu-system-x86 virtiofsd busybox-static python3-pip \

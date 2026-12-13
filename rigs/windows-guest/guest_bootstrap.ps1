@@ -789,8 +789,9 @@ try {
         $testUnderDvOk = ($testExit -eq 0) -and $testObj -and ($testObj.ok -eq $true)
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
         $verifierDriverLoaded = $postParsed.driver_listed -and ($postParsed.load_count -ge 1)
+        $verifierCleanUnload = ($unloadedParsed.unload_count -ge 1)
 
-        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $postParsed.summary_nonzero -and $testUnderDvOk -and $removeUnderDvOk
+        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk
 
         $summary = [PSCustomObject]@{
             status                          = if ($overallPass) { "pass" } else { "fail" }
