@@ -681,7 +681,7 @@ try {
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
         $verifierDriverLoaded = $postParsed.driver_listed -and ($postParsed.load_count -ge 1)
 
-        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $testUnderDvOk -and $removeUnderDvOk
+        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $postParsed.summary_nonzero -and $testUnderDvOk -and $removeUnderDvOk
 
         $summary = [PSCustomObject]@{
             status                  = if ($overallPass) { "pass" } else { "fail" }

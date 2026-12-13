@@ -5,8 +5,8 @@ set -euo pipefail
 # - Expects unsigned pl_vhid package + hosted_driver_load.exe (zero Microsoft binaries staged)
 # - Downloads official Microsoft Root CAs + Windows Server 2025 Eval ISO inside job
 # - Verifies Microsoft Root CA SHA-256 hashes & ISO Authenticode signatures (osslsigncode) before boot
-# - Uses QEMU Q35 ICH9-AHCI & e1000e (in-box drivers; no external VirtIO ISO)
-# - Enforces 45-minute job budget (2100s QEMU timeout), streams COM1 steps live, deletes all media on exit
+# - Uses QEMU Q35 ICH9-AHCI with -nic none (air-gapped; in-box storage drivers, no external VirtIO ISO)
+# - Enforces 45-minute job budget (1500s QEMU timeout), streams COM1 steps live, deletes all media on exit
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -544,6 +544,7 @@ assert d.get("status") == "pass", f"Guest rig failed: {d}"
 assert d.get("testsigning_enabled") is True, f"Test-signing off: {d}"
 assert d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"pl_vhid not loaded under Driver Verifier: {d}"
 assert d.get("verifier_flags_nonzero") is True, f"Verifier flags zero: {d}"
+assert d.get("summary_nonzero") is True, f"Driver Verifier summary counters all zero: {d}"
 assert d.get("test_under_dv_ok") is True, f"Driver test under Driver Verifier failed: {d}"
 assert d.get("remove_under_dv_ok") is True, f"Driver remove under Driver Verifier failed: {d}"
 assert d.get("bugcheck_detected") is False, f"Bugcheck detected: {d}"
