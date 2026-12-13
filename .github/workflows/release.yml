@@ -24,6 +24,9 @@ jobs:
       contract_tag: ${{ steps.lock.outputs.contract_tag }}
       contract_sha: ${{ steps.lock.outputs.contract_sha }}
       ci_url: ${{ steps.gate.outputs.ci_url }}
+      linux_rig_url: ${{ steps.gate.outputs.linux_rig_url }}
+      win_hosted_rig_url: ${{ steps.gate.outputs.win_hosted_rig_url }}
+      win_guest_rig_url: ${{ steps.gate.outputs.win_guest_rig_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,13 +49,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          CI_URL=$(gh run list -R "${{ github.repository }}" --workflow ci.yml --commit "${{ github.sha }}" --status completed --json conclusion,url --jq '[.[] | select(.conclusion=="success")][0].url // empty')
-          if [ -z "$CI_URL" ]; then
-            echo "::error::Release gate blocked: no green ci.yml run found for commit ${{ github.sha }}"
-            exit 1
-          fi
-          echo "ci_url=${CI_URL}" >> "$GITHUB_OUTPUT"
-          echo "Verified green CI run: ${CI_URL}"
+          check_workflow_green() {
+            local wf="$1"
+            local out_key="$2"
+            local res
+            res=$(gh run list -R "${{ github.repository }}" --workflow "$wf" --commit "${{ github.sha }}" --status completed --json conclusion,url,event --jq '[.[] | select(.event != "pull_request")] | .[0] | "\(.conclusion // "")|\(.url // "")"')
+            local conc="${res%%|*}"
+            local url="${res#*|}"
+            if [ "$conc" != "success" ] || [ -z "$url" ]; then
+              echo "::error::Release gate blocked: latest push/manual ${wf} run for commit ${{ github.sha }} is '${conc:-missing}' (expected 'success')"
+              exit 1
+            fi
+            echo "${out_key}=${url}" >> "$GITHUB_OUTPUT"
+            echo "Verified green ${wf} run: ${url}"
+          }
+          check_workflow_green "ci.yml" "ci_url"
+          check_workflow_green "linux-guest-rig.yml" "linux_rig_url"
+          check_workflow_green "windows-driver-rig.yml" "win_hosted_rig_url"
+          check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url"
 
   build:
     name: Build & Package ${{ matrix.platform }}
@@ -173,7 +187,10 @@ jobs:
             --deps-dir meta \
             --tag "${{ github.ref_name }}" \
             --commit "${{ github.sha }}" \
-            --ci-run-url "${{ needs.resolve-siblings.outputs.ci_url }}"
+            --ci-run-url "${{ needs.resolve-siblings.outputs.ci_url }}" \
+            --linux-rig-url "${{ needs.resolve-siblings.outputs.linux_rig_url }}" \
+            --win-hosted-rig-url "${{ needs.resolve-siblings.outputs.win_hosted_rig_url }}" \
+            --win-guest-rig-url "${{ needs.resolve-siblings.outputs.win_guest_rig_url }}"
           (cd dist && sha256sum -c SHA256SUMS.txt)
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
@@ -189,6 +206,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_URL: ${{ needs.resolve-siblings.outputs.ci_url }}
+          LINUX_RIG_URL: ${{ needs.resolve-siblings.outputs.linux_rig_url }}
+          WIN_HOSTED_RIG_URL: ${{ needs.resolve-siblings.outputs.win_hosted_rig_url }}
+          WIN_GUEST_RIG_URL: ${{ needs.resolve-siblings.outputs.win_guest_rig_url }}
           CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
           CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
         run: |
@@ -198,15 +218,21 @@ jobs:
           tag = os.environ["GITHUB_REF_NAME"]
           sha = os.environ["GITHUB_SHA"]
           ci_url = os.environ["CI_URL"]
+          linux_rig_url = os.environ["LINUX_RIG_URL"]
+          win_hosted_rig_url = os.environ["WIN_HOSTED_RIG_URL"]
+          win_guest_rig_url = os.environ["WIN_GUEST_RIG_URL"]
           ct_tag = os.environ["CT_TAG"]
           ct_sha = os.environ["CT_SHA"]
           notes = (
               f"## PeripheralLink-Virtualization `{tag}` (Pre-1.0 Engineering Preview)\n\n"
-              "Virtual peripheral C11 driver-core state machines, WDF driver sources/INFs, Linux V3 PTY/`netns`/`veth` tooling, preflighted Linux V4 scripts, and QEMU QMP orchestrator.\n\n"
+              "Virtual peripheral C11 driver-core state machines, WDF driver sources/INFs, Linux virtual device tooling, and QEMU QMP orchestrator.\n\n"
               "### Verified Release Gate & WDK Status\n"
-              f"- **CI Run (exact commit `{sha}`):** {ci_url}\n"
+              f"- **CI Run (`ci.yml`, exact commit `{sha}`):** {ci_url}\n"
+              f"- **Linux Guest Rig (`linux-guest-rig.yml`, exact commit `{sha}`):** {linux_rig_url}\n"
+              f"- **Windows Hosted Rig (`windows-driver-rig.yml`, exact commit `{sha}`):** {win_hosted_rig_url}\n"
+              f"- **Windows KVM Guest Rig (`windows-guest-rig.yml`, exact commit `{sha}`):** {win_guest_rig_url}\n"
               f"- **Pinned Sibling (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`)\n"
-              "- **Windows WDF Build, Packaging & Analysis:** All 4 WDF drivers (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` KMDF `1.33`; `pl_vserial.dll` UMDF `2.33`) build via MSBuild `.vcxproj` (`/W4 /WX`, NuGet WDK `10.0.26100.6584`) with `0` `/analyze` warnings, `InfVerif /v /u` + `Inf2Cat` passing, and `0` CodeQL (`mustfix`/`recommended`) findings; release archives contain **unsigned** binaries only (see release notes / `docs/VERIFICATION.md` for live load status).\n"
+              "- **Windows WDF Build, Packaging & Analysis:** All 4 WDF drivers (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` KMDF `1.33`; `pl_vserial.dll` UMDF `2.33`) build via MSBuild `.vcxproj` (`/W4 /WX`, NuGet WDK `10.0.26100.6584`) with `0` `/analyze` warnings, `InfVerif /v /u` + `Inf2Cat` passing, and `0` CodeQL (`mustfix`/`recommended`) findings; release archives contain **unsigned** binaries only (see `docs/VERIFICATION.md` for per-driver load & functional status).\n"
               "- **Included Packages:** `linux-x64` (`pl_pty_bridge`, `pl_virt_cores`, driver sources/scripts) and `windows-x64` (`pl_virt_cores`, QMP lib, driver sources/scripts).\n"
               "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
