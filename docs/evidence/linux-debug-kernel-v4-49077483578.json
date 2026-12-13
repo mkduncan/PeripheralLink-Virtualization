@@ -1,0 +1,28 @@
+{
+  "status": "pass",
+  "kernel": "6.12.121",
+  "uhid_v3_roundtrip_ok": true,
+  "usb_dummy_hcd_status": "passed_all_5_gadgets",
+  "usb_gadgets": {
+    "printer_usblp": true,
+    "acm_cdc": true,
+    "hid_usbhid": true,
+    "composite_printer_acm": true,
+    "source_sink_loopback": true
+  },
+  "bluetooth_vhci_v4": {
+    "passed": true,
+    "controllers_created": 2,
+    "btsnoop_verified": true,
+    "cleaned_up": true
+  },
+  "wifi_hwsim_v4": {
+    "passed": true,
+    "wpa2_associated": true,
+    "scan_verified": true,
+    "udp_roundtrip_ok": true,
+    "auth_reject_verified": true,
+    "host_route_isolated": true,
+    "cleaned_up": true
+  }
+}

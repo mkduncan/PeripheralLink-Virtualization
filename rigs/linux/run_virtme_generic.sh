@@ -12,6 +12,9 @@ for bin in pl_pty_bridge test_virt_serial_net test_virt_usb_hid test_virt_qemu_q
     test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
     cp "$BUILD_DIR/$bin" "$IO_DIR/project/bin/"
 done
+rm -rf "$IO_DIR/project/linux"
+cp -R "$VIRT_ROOT/linux" "$IO_DIR/project/linux"
+cp "$VIRT_ROOT/rigs/linux/verify_linux_v4_devices.sh" "$IO_DIR/project/verify_linux_v4_devices.sh"
 
 if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     echo "ERROR: /dev/kvm is missing or inaccessible" >&2
@@ -126,6 +129,9 @@ for idx in $(seq $((${#LOADED[@]} - 1)) -1 0); do
     echo "Unloaded module: $mod"
 done
 
+echo "=== Executing Linux V3/V4 device scripts inside generic KVM guest ==="
+bash "$IO_ROOT/project/verify_linux_v4_devices.sh" "$IO_ROOT/project" "$GUEST_OUT/v4-devices-summary.json" | tee -a "$GUEST_OUT/project-tests.log"
+
 dmesg > "$GUEST_OUT/virtme-generic-dmesg.txt"
 FAULT_RE='(^|[] ])(BUG:|Oops:|KASAN:|UBSAN:|Call Trace:|WARNING: CPU:|general protection fault|possible circular locking dependency|---\[ end trace)'
 if grep -E -q "$FAULT_RE" "$GUEST_OUT/virtme-generic-dmesg.txt"; then
@@ -145,6 +151,7 @@ with open(out_path, "w", encoding="utf-8") as f:
         "kernel": krel,
         "kvm_verified": True,
         "project_tests_passed": True,
+        "v4_scripts_passed": True,
         "dummy_hcd_present": dummy_loaded,
         "modules_verified": mods,
         "dmesg_clean": True
@@ -156,7 +163,7 @@ echo "VIRTME_GENERIC_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_check.sh"
 
-timeout 180s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
+timeout 300s vng --verbose --force-9p --run "/boot/vmlinuz-${KVER}" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" -- bash "$IO_DIR/guest_check.sh" "$IO_DIR/out"
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/virtme-generic-result.json"

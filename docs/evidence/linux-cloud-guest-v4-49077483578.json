@@ -1,0 +1,28 @@
+{
+  "status": "pass",
+  "kernel": "6.8.0-147-generic",
+  "uhid_v3_roundtrip_ok": true,
+  "usb_dummy_hcd_status": "skipped_absent_in_ubuntu_generic",
+  "usb_gadgets": {
+    "printer_usblp": false,
+    "acm_cdc": false,
+    "hid_usbhid": false,
+    "composite_printer_acm": false,
+    "source_sink_loopback": false
+  },
+  "bluetooth_vhci_v4": {
+    "passed": true,
+    "controllers_created": 2,
+    "btsnoop_verified": true,
+    "cleaned_up": true
+  },
+  "wifi_hwsim_v4": {
+    "passed": true,
+    "wpa2_associated": true,
+    "scan_verified": true,
+    "udp_roundtrip_ok": true,
+    "auth_reject_verified": true,
+    "host_route_isolated": true,
+    "cleaned_up": true
+  }
+}

@@ -18,6 +18,9 @@ for bin in pl_pty_bridge test_virt_serial_net test_virt_usb_hid test_virt_qemu_q
     test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
     cp "$BUILD_DIR/$bin" "$IO_DIR/project/bin/"
 done
+rm -rf "$IO_DIR/project/linux"
+cp -R "$VIRT_ROOT/linux" "$IO_DIR/project/linux"
+cp "$VIRT_ROOT/rigs/linux/verify_linux_v4_devices.sh" "$IO_DIR/project/verify_linux_v4_devices.sh"
 
 if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     echo "ERROR: /dev/kvm is missing or inaccessible" >&2
@@ -104,7 +107,9 @@ else
     for opt in \
         CONFIG_KASAN=y CONFIG_UBSAN=y CONFIG_PROVE_LOCKING=y CONFIG_KUNIT=y CONFIG_MODULES=y \
         CONFIG_USB_DUMMY_HCD=m CONFIG_USB_CONFIGFS=m CONFIG_USB_CONFIGFS_F_LB_SS=y \
-        CONFIG_USB_CONFIGFS_F_PRINTER=y CONFIG_UHID=m CONFIG_BT_HCIVHCI=m CONFIG_MAC80211_HWSIM=m; do
+        CONFIG_USB_CONFIGFS_ACM=y CONFIG_USB_CONFIGFS_F_PRINTER=y CONFIG_UHID=m \
+        CONFIG_BT_HCIVHCI=m CONFIG_MAC80211_HWSIM=m \
+        CONFIG_CRYPTO_USER_API_HASH=y CONFIG_CRYPTO_USER_API_SKCIPHER=y; do
         grep -q "^${opt}$" "$SRC/.config" || { echo "ERROR: Missing $opt in merged .config" >&2; exit 1; }
     done
 
@@ -215,6 +220,9 @@ for idx in $(seq $((${#MODULES[@]} - 1)) -1 0); do
     echo "Unloaded debug-kernel module: $mod"
 done
 
+echo "=== Executing all Linux V3/V4 device scripts inside 6.12 KASAN+UBSAN+lockdep KVM guest ==="
+bash "$IO_ROOT/project/verify_linux_v4_devices.sh" "$IO_ROOT/project" "$GUEST_OUT/v4-devices-summary.json" --require-dummy-hcd | tee -a "$GUEST_OUT/project-tests.log"
+
 dmesg > "$GUEST_OUT/debug-kernel-dmesg.txt"
 grep -E -q '(KASAN|KernelAddressSanitizer)' "$GUEST_OUT/debug-kernel-dmesg.txt" || { echo "ERROR: KASAN init not found in dmesg" >&2; exit 1; }
 grep -E -q '(Lock dependency validator|lockdep)' "$GUEST_OUT/debug-kernel-dmesg.txt" || { echo "ERROR: lockdep init not found in dmesg" >&2; exit 1; }
@@ -239,6 +247,7 @@ with open(out_path, "w", encoding="utf-8") as f:
         "pgp_verified": True,
         "project_tests_passed": True,
         "features": ["KASAN", "UBSAN", "PROVE_LOCKING", "KUNIT", "MODULES"],
+        "v4_scripts_passed": True,
         "modules_verified": mods,
         "dmesg_clean": True
     }, f, indent=2)
@@ -249,7 +258,7 @@ echo "DEBUG_KERNEL_BOOT_CHECK_PASS"
 EOF
 chmod +x "$IO_DIR/guest_debug_check.sh"
 
-timeout 180s vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"
+timeout 300s vng --force-9p --run "$CACHE_DIR/bzImage" --memory 2G --cpus 2 --user root --rwdir="$IO_DIR" --rodir="/lib/modules=$CACHE_DIR/mods/lib/modules" -- bash "$IO_DIR/guest_debug_check.sh" "$IO_DIR/out"
 
 cp -f "$IO_DIR/out/"* "$OUT_DIR/"
 test -f "$OUT_DIR/debug-kernel-result.json"

@@ -126,12 +126,27 @@ fi
 
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "uname -a"
 
-echo "=== Ensuring Ubuntu generic kernel extra modules (hci_vhci, hwsim, etc.) in guest ==="
+echo "=== Ensuring Ubuntu generic kernel extra modules & V4 daemons (btvirt, hostapd, wpa_supplicant, iw) in guest ==="
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
 set -euo pipefail
+PKGS=()
 if ! sudo modinfo hci_vhci >/dev/null 2>&1 || ! sudo modinfo mac80211_hwsim >/dev/null 2>&1; then
+    PKGS+=("linux-modules-extra-$(uname -r)")
+fi
+for bin_pkg in btvirt:bluez-test-tools bluetoothctl:bluez hostapd:hostapd wpa_supplicant:wpasupplicant iw:iw; do
+    bin="${bin_pkg%%:*}"
+    pkg="${bin_pkg##*:}"
+    if [ "$bin" = "btvirt" ]; then
+        if ! command -v btvirt >/dev/null 2>&1 && [ ! -x /usr/libexec/bluetooth/btvirt ] && [ ! -x /usr/lib/bluetooth/btvirt ]; then
+            PKGS+=("$pkg")
+        fi
+    elif ! command -v "$bin" >/dev/null 2>&1; then
+        PKGS+=("$pkg")
+    fi
+done
+if [ "${#PKGS[@]}" -gt 0 ]; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${PKGS[@]}"
 fi
 for m in libcomposite uhid hci_vhci mac80211_hwsim; do
     sudo modinfo "$m" >/dev/null
@@ -150,6 +165,7 @@ mkdir -p "$STAGE/bin"
 cp "$BUILD_DIR/pl_pty_bridge" "$BUILD_DIR/test_virt_serial_net" "$BUILD_DIR/test_virt_usb_hid" "$BUILD_DIR/test_virt_qemu_qmp" "$STAGE/bin/"
 cp -R "$VIRT_ROOT/linux" "$STAGE/linux"
 cp -R "$VIRT_ROOT/scripts" "$STAGE/scripts"
+cp "$VIRT_ROOT/rigs/linux/verify_linux_v4_devices.sh" "$STAGE/verify_linux_v4_devices.sh"
 
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "rm -rf /tmp/pl-guest-bundle /tmp/pl-guest-results && mkdir -p /tmp/pl-guest-bundle /tmp/pl-guest-results"
 tar -C "$STAGE" -czf - . | ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "tar -C /tmp/pl-guest-bundle -xzf -"
@@ -225,6 +241,9 @@ for idx in $(seq $((${#LOADED[@]} - 1)) -1 0); do
     sudo modprobe -r "${LOADED[$idx]}"
 done
 
+echo "=== Executing Linux V3/V4 device scripts inside Ubuntu cloud KVM guest ==="
+sudo bash /tmp/pl-guest-bundle/verify_linux_v4_devices.sh /tmp/pl-guest-bundle /tmp/pl-guest-results/v4-devices-summary.json
+
 sudo dmesg > /tmp/pl-guest-results/cloud-guest-dmesg.txt
 FAULT_RE='(^|[] ])(BUG:|Oops:|KASAN:|UBSAN:|Call Trace:|WARNING: CPU:|general protection fault|possible circular locking dependency|---\[ end trace)'
 if grep -E -q "$FAULT_RE" /tmp/pl-guest-results/cloud-guest-dmesg.txt; then
@@ -250,8 +269,10 @@ with open(out_path, "w", encoding="utf-8") as f:
             "test_virt_usb_hid",
             "test_virt_qemu_qmp",
             "pl_pty_bridge",
-            "pl_net_virt.sh demo"
+            "pl_net_virt.sh demo",
+            "verify_linux_v4_devices.sh"
         ],
+        "v4_scripts_passed": True,
         "dmesg_clean": True
     }, f, indent=2)
     f.write("\n")
