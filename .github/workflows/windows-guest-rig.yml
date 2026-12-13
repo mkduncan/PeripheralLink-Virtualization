@@ -11,6 +11,8 @@ on:
     branches: [ main ]
     paths:
       - 'rigs/windows-guest/**'
+      - 'rigs/windows/hosted_driver_load.cpp'
+      - 'windows/**'
       - '.github/workflows/windows-guest-rig.yml'
 
 concurrency:
@@ -22,7 +24,7 @@ permissions:
 
 jobs:
   build-unsigned-drivers:
-    name: Build & Stage Unsigned pl_vhid Package + Guest Harness (No MS Binaries)
+    name: Build & Stage Unsigned KMDF Packages (pl_vhid, pl_vnet, pl_vusb) + Guest Harness (No MS Binaries)
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
@@ -48,7 +50,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
-      - name: Stage Unsigned pl_vhid Package (stampinf, InfVerif, Inf2Cat; Zero Signing)
+      - name: Stage Unsigned KMDF Packages (stampinf, InfVerif, Inf2Cat; Zero Signing)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -60,7 +62,7 @@ jobs:
             -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
             -PackageOutDir "$stageRoot\drivers" `
             -ReportDir "$stageRoot\reports" `
-            -OnlyDrivers pl_vhid `
+            -OnlyDrivers "pl_vhid,pl_vnet,pl_vusb" `
             -SkipSigning
       - name: Compile hosted_driver_load.exe & Enforce Zero Microsoft/Cert Files Staged
         shell: pwsh
@@ -80,9 +82,17 @@ jobs:
             'drivers\pl_vhid\pl_vhid.cat',
             'drivers\pl_vhid\pl_vhid.inf',
             'drivers\pl_vhid\pl_vhid.sys',
+            'drivers\pl_vnet\pl_vnet.cat',
+            'drivers\pl_vnet\pl_vnet.inf',
+            'drivers\pl_vnet\pl_vnet.sys',
+            'drivers\pl_vusb\pl_vusb.cat',
+            'drivers\pl_vusb\pl_vusb.inf',
+            'drivers\pl_vusb\pl_vusb.sys',
             'tools\hosted_driver_load.exe',
             'reports\packaging-summary.json',
-            'reports\pl_vhid-packaging.log'
+            'reports\pl_vhid-packaging.log',
+            'reports\pl_vnet-packaging.log',
+            'reports\pl_vusb-packaging.log'
           )
           $actual = @(Get-ChildItem -Path $stageRoot -Recurse -File | ForEach-Object {
             $_.FullName.Substring($stageRoot.Length + 1).Replace('/', '\')
@@ -109,10 +119,14 @@ jobs:
           retention-days: 1
 
   windows-kvm-guest-verifier:
-    name: Windows Server 2025 Eval Unattended KVM + Persistent Driver Verifier
+    name: "Windows Server 2025 Eval KVM + Persistent Driver Verifier (${{ matrix.driver }})"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [ pl_vhid, pl_vnet, pl_vusb ]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -121,15 +135,16 @@ jobs:
         with:
           name: windows-guest-unsigned-stage
           path: ${{ runner.temp }}/win-guest-stage
-      - name: Run Windows Server 2025 Eval Guest Rig under KVM + Persistent Driver Verifier
+      - name: Run Windows Server 2025 Eval Guest Rig under KVM + Persistent Driver Verifier (${{ matrix.driver }})
         run: |
           chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
           bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \
             "${{ runner.temp }}/win-guest-stage" \
-            "${{ runner.temp }}/win-guest-results"
+            "${{ runner.temp }}/win-guest-results" \
+            "${{ matrix.driver }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-guest-rig-reports
+          name: windows-guest-rig-${{ matrix.driver }}-reports
           path: ${{ runner.temp }}/win-guest-results
           retention-days: 14

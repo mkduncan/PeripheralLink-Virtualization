@@ -43,6 +43,11 @@ DEFINE_GUID(PL_GUID_DEVINTERFACE_HID,
             0x4D1E55B2u, 0xF16Fu, 0x11CFu,
             0x88u, 0xCBu, 0x00u, 0x11u, 0x11u, 0x00u, 0x00u, 0x30u);
 
+// {CAC88484-7515-4C03-82E6-71A87ABAC361} GUID_DEVINTERFACE_NET
+DEFINE_GUID(PL_GUID_DEVINTERFACE_NET,
+            0xCAC88484u, 0x7515u, 0x4C03u,
+            0x82u, 0xE6u, 0x71u, 0xA8u, 0x7Au, 0xBAu, 0xC3u, 0x61u);
+
 static const uint16_t kVHidFamilyId = 0x8000u;
 static const uint16_t kVHidOpSubmitInput = 0x0001u;
 
@@ -352,6 +357,11 @@ static bool run_driver_tests(const DriverSpec& spec,
 
     if (std::strcmp(spec.name, "pl_vserial") == 0) {
         *outClassIfacePath = find_interface_for_instance(PL_GUID_DEVINTERFACE_COMPORT, instIdW.c_str());
+    } else if (std::strcmp(spec.name, "pl_vnet") == 0) {
+        for (int attempt = 0; attempt < 20 && outClassIfacePath->empty(); ++attempt) {
+            *outClassIfacePath = find_interface_for_instance(PL_GUID_DEVINTERFACE_NET, instIdW.c_str());
+            if (outClassIfacePath->empty()) Sleep(250);
+        }
     } else if (std::strcmp(spec.name, "pl_vhid") == 0) {
         for (int attempt = 0; attempt < 20 && outClassIfacePath->empty(); ++attempt) {
             auto hidIfaces = find_all_present_interfaces_matching(PL_GUID_DEVINTERFACE_HID, L"HID_DEVICE_SYSTEM_VHF");
@@ -427,6 +437,40 @@ static bool run_driver_tests(const DriverSpec& spec,
         }
         *outExtraOk = subOk;
         *outExtraDetail = subOk ? "submit_input_ok" : ("submit_input_err=" + std::to_string(subErr));
+    } else if (std::strcmp(spec.name, "pl_vserial") == 0) {
+        const uint8_t pingMsg[] = "pl-vserial";
+        DWORD pingErr = 0;
+        PlContractHeader pingResp{};
+        std::vector<uint8_t> pingPay;
+        bool pingOk = send_contract_frame(
+            h, PL_FAMILY_CONTROL, PL_OP_PING, 2u,
+            pingMsg, 10u, &pingResp, &pingPay, &pingErr);
+        bool echoMatch = pingOk && pingPay.size() == 10u && std::memcmp(pingPay.data(), pingMsg, 10u) == 0;
+        *outExtraOk = echoMatch;
+        *outExtraDetail = echoMatch ? "ping_ok" : ("ping_err=" + std::to_string(pingErr));
+    } else if (std::strcmp(spec.name, "pl_vnet") == 0) {
+        uint8_t linkUp[12]{};
+        linkUp[0] = 1u;
+        pl_le32_write(linkUp + 4u, 1500u);
+        pl_le32_write(linkUp + 8u, 1000u);
+        DWORD netErr = 0;
+        PlContractHeader netResp{};
+        bool netOk = send_contract_frame(
+            h, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, 2u,
+            linkUp, sizeof(linkUp), &netResp, nullptr, &netErr);
+        *outExtraOk = netOk;
+        *outExtraDetail = netOk ? "set_link_state_ok" : ("set_link_state_err=" + std::to_string(netErr));
+    } else if (std::strcmp(spec.name, "pl_vusb") == 0) {
+        const uint8_t pingMsg[] = "pl-vusb";
+        DWORD pingErr = 0;
+        PlContractHeader pingResp{};
+        std::vector<uint8_t> pingPay;
+        bool pingOk = send_contract_frame(
+            h, PL_FAMILY_CONTROL, PL_OP_PING, 2u,
+            pingMsg, 7u, &pingResp, &pingPay, &pingErr);
+        bool echoMatch = pingOk && pingPay.size() == 7u && std::memcmp(pingPay.data(), pingMsg, 7u) == 0;
+        *outExtraOk = echoMatch;
+        *outExtraDetail = echoMatch ? "ping_ok" : ("ping_err=" + std::to_string(pingErr));
     } else {
         *outExtraOk = true;
         *outExtraDetail = "none";

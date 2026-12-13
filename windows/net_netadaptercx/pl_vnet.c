@@ -166,25 +166,34 @@ DEFINE_GUID(GUID_DEVINTERFACE_PL_VNET_CTL,
             0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
             0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x04u);
 
+#define PL_VNET_POOL_TAG 0x74656E56UL /* 'Vnet' */
+
 typedef struct _PL_VNET_WDF_CTX {
-    WDFSPINLOCK     Lock;
-    NETADAPTER      Adapter;
-    WDFDEVICE       ControlDevice;
-    PlVNetCoreState Core;
+    WDFSPINLOCK      Lock;
+    NETADAPTER       Adapter;
+    WDFDEVICE        ControlDevice;
+    PlVNetCoreState* Core;
 } PL_VNET_WDF_CTX, *PPL_VNET_WDF_CTX;
 
 typedef struct _PL_VNET_CTL_CTX {
     WDFDEVICE AdapterDevice;
 } PL_VNET_CTL_CTX, *PPL_VNET_CTL_CTX;
 
+typedef struct _PL_VNET_QUEUE_CTX {
+    const NET_RING_COLLECTION* Rings;
+} PL_VNET_QUEUE_CTX, *PPL_VNET_QUEUE_CTX;
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_WDF_CTX, PlVNetGetContext)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_CTL_CTX, PlVNetGetCtlContext)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_QUEUE_CTX, PlVNetGetQueueContext)
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
 static EVT_WDF_DEVICE_SURPRISE_REMOVAL EvtDeviceSurpriseRemoval;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtDeviceCleanup;
+static EVT_WDF_OBJECT_CONTEXT_DESTROY EvtDeviceDestroy;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtCtlDeviceCleanup;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtCtlIoDeviceControl;
 static EVT_NET_ADAPTER_CREATE_TXQUEUE EvtAdapterCreateTxQueue;
 static EVT_NET_ADAPTER_CREATE_RXQUEUE EvtAdapterCreateRxQueue;
@@ -195,29 +204,42 @@ static EVT_PACKET_QUEUE_CANCEL EvtTxQueueCancel;
 static EVT_PACKET_QUEUE_CANCEL EvtRxQueueCancel;
 
 /*
- * NetAdapterCx datapath stub: currently drains and drops TX/RX packet rings
- * (setting `pkt->Ignore = 1` and advancing `BeginIndex = EndIndex`) pending
- * user-mode broker frame forwarding.
+ * NetAdapterCx datapath handlers matching RtEthSample and NxQueueVerifier:
+ *   - TX queues: packet/fragment fields (including Ignore) are read-only except
+ *     Scratch. Walk pending TX packets, advance FragmentRing BeginIndex for
+ *     non-ignored packets with fragments, and advance PacketRing BeginIndex/NextIndex
+ *     to EndIndex. EvtTxQueueCancel is a no-op so NetAdapterCx drains via Advance.
+ *   - RX queues: leave rings untouched while idle in EvtRxQueueAdvance; in
+ *     EvtRxQueueCancel, mark remaining packets Ignore = 1 and advance BeginIndex
+ *     to EndIndex on both packet and fragment rings.
  */
-static VOID PlVNetDrainRings(const NET_RING_COLLECTION* rings) {
-    NET_RING* pr = NetRingCollectionGetPacketRing(rings);
-    NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
-    while (pr->BeginIndex != pr->EndIndex) {
-        NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
-        pkt->Ignore = 1;
-        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
-    }
-    fr->BeginIndex = fr->EndIndex;
-}
-
 _Use_decl_annotations_
 static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
+    const NET_RING_COLLECTION* rings = PlVNetGetQueueContext(PacketQueue)->Rings;
+    NET_RING* pr;
+    NET_RING* fr;
+    UINT32 idx;
+    if (rings == NULL) {
+        return;
+    }
+    pr = NetRingCollectionGetPacketRing(rings);
+    fr = NetRingCollectionGetFragmentRing(rings);
+    idx = pr->BeginIndex;
+    while (idx != pr->EndIndex) {
+        const NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, idx);
+        if (!pkt->Ignore && pkt->FragmentCount > 0u) {
+            fr->BeginIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+        }
+        idx = NetRingIncrementIndex(pr, idx);
+    }
+    pr->BeginIndex = pr->EndIndex;
+    pr->NextIndex = pr->EndIndex;
+    fr->NextIndex = fr->BeginIndex;
 }
 
 _Use_decl_annotations_
 static VOID EvtRxQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
+    UNREFERENCED_PARAMETER(PacketQueue);
 }
 
 _Use_decl_annotations_
@@ -228,38 +250,65 @@ static VOID EvtPacketQueueSetNotificationEnabled(NETPACKETQUEUE PacketQueue, BOO
 
 _Use_decl_annotations_
 static VOID EvtTxQueueCancel(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetTxQueueGetRingCollection(PacketQueue));
+    UNREFERENCED_PARAMETER(PacketQueue);
 }
 
 _Use_decl_annotations_
 static VOID EvtRxQueueCancel(NETPACKETQUEUE PacketQueue) {
-    PlVNetDrainRings(NetRxQueueGetRingCollection(PacketQueue));
+    const NET_RING_COLLECTION* rings = PlVNetGetQueueContext(PacketQueue)->Rings;
+    NET_RING* pr;
+    NET_RING* fr;
+    if (rings == NULL) {
+        return;
+    }
+    pr = NetRingCollectionGetPacketRing(rings);
+    fr = NetRingCollectionGetFragmentRing(rings);
+    while (pr->BeginIndex != pr->EndIndex) {
+        NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
+        pkt->Ignore = 1;
+        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+    }
+    fr->BeginIndex = fr->EndIndex;
 }
 
 _Use_decl_annotations_
 static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQueueInit) {
     UNREFERENCED_PARAMETER(Adapter);
     NET_PACKET_QUEUE_CONFIG qCfg;
+    WDF_OBJECT_ATTRIBUTES qAttrs;
     NETPACKETQUEUE txQueue = NULL;
+    NTSTATUS status;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&qCfg,
                                  EvtTxQueueAdvance,
                                  EvtPacketQueueSetNotificationEnabled,
                                  EvtTxQueueCancel);
-    return NetTxQueueCreate(TxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &txQueue);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, PL_VNET_QUEUE_CTX);
+    status = NetTxQueueCreate(TxQueueInit, &qAttrs, &qCfg, &txQueue);
+    if (NT_SUCCESS(status)) {
+        PlVNetGetQueueContext(txQueue)->Rings = NetTxQueueGetRingCollection(txQueue);
+    }
+    return status;
 }
 
 _Use_decl_annotations_
 static NTSTATUS EvtAdapterCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT* RxQueueInit) {
     UNREFERENCED_PARAMETER(Adapter);
     NET_PACKET_QUEUE_CONFIG qCfg;
+    WDF_OBJECT_ATTRIBUTES qAttrs;
     NETPACKETQUEUE rxQueue = NULL;
+    NTSTATUS status;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&qCfg,
                                  EvtRxQueueAdvance,
                                  EvtPacketQueueSetNotificationEnabled,
                                  EvtRxQueueCancel);
-    return NetRxQueueCreate(RxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &rxQueue);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, PL_VNET_QUEUE_CTX);
+    status = NetRxQueueCreate(RxQueueInit, &qAttrs, &qCfg, &rxQueue);
+    if (NT_SUCCESS(status)) {
+        PlVNetGetQueueContext(rxQueue)->Rings = NetRxQueueGetRingCollection(rxQueue);
+    }
+    return status;
 }
 
 static VOID PlVNetApplyLinkState(NETADAPTER Adapter, bool LinkUp, uint32_t SpeedMbps) {
@@ -313,20 +362,24 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             reqHdrOk = (pl_contract_decode_header((const uint8_t*)inBuf, InputBufferLength, &reqHdr) == PL_CSTATUS_OK);
 
             WdfSpinLockAcquire(ctx->Lock);
-            cst = pl_vnet_core_handle_frame(&ctx->Core,
-                                            (const uint8_t*)inBuf, InputBufferLength,
-                                            (uint8_t*)outBuf, OutputBufferLength,
-                                            &bytesReturned);
-            if (cst == PL_CSTATUS_OK && reqHdrOk &&
-                pl_contract_decode_header((const uint8_t*)outBuf, bytesReturned, &respHdr) == PL_CSTATUS_OK &&
-                respHdr.status == PL_CSTATUS_OK &&
-                reqHdr.family_id == PL_FAMILY_NETWORK &&
-                reqHdr.op_code == PL_NET_OP_SET_LINK_STATE &&
-                ctx->Adapter != NULL) {
-                applyLink = true;
-                linkUp = ctx->Core.link_up;
-                speedMbps = ctx->Core.speed_mbps;
-                adapter = ctx->Adapter;
+            if (ctx->Core == NULL) {
+                cst = PL_CSTATUS_DEVICE_REMOVED;
+            } else {
+                cst = pl_vnet_core_handle_frame(ctx->Core,
+                                                (const uint8_t*)inBuf, InputBufferLength,
+                                                (uint8_t*)outBuf, OutputBufferLength,
+                                                &bytesReturned);
+                if (cst == PL_CSTATUS_OK && reqHdrOk &&
+                    pl_contract_decode_header((const uint8_t*)outBuf, bytesReturned, &respHdr) == PL_CSTATUS_OK &&
+                    respHdr.status == PL_CSTATUS_OK &&
+                    reqHdr.family_id == PL_FAMILY_NETWORK &&
+                    reqHdr.op_code == PL_NET_OP_SET_LINK_STATE &&
+                    ctx->Adapter != NULL) {
+                    applyLink = true;
+                    linkUp = ctx->Core->link_up;
+                    speedMbps = ctx->Core->speed_mbps;
+                    adapter = ctx->Adapter;
+                }
             }
             WdfSpinLockRelease(ctx->Lock);
 
@@ -348,16 +401,22 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PPL_VNET_WDF_CTX ctx = PlVNetGetContext(Device);
     NET_ADAPTER_LINK_LAYER_CAPABILITIES linkCaps;
+    NET_ADAPTER_TX_CAPABILITIES txCaps;
+    NET_ADAPTER_RX_CAPABILITIES rxCaps;
     NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
     uint32_t mtu;
     bool linkUp;
     uint32_t speedMbps;
 
     WdfSpinLockAcquire(ctx->Lock);
-    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6u, ctx->Core.mac_addr);
-    mtu = ctx->Core.mtu;
-    linkUp = ctx->Core.link_up;
-    speedMbps = ctx->Core.speed_mbps;
+    if (ctx->Core == NULL) {
+        WdfSpinLockRelease(ctx->Lock);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6u, ctx->Core->mac_addr);
+    mtu = ctx->Core->mtu;
+    linkUp = ctx->Core->link_up;
+    speedMbps = ctx->Core->speed_mbps;
     WdfSpinLockRelease(ctx->Lock);
 
     NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&linkCaps, 1000000000ULL, 1000000000ULL);
@@ -365,6 +424,9 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     NetAdapterSetLinkLayerMtuSize(ctx->Adapter, mtu);
     NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &macAddr);
     NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &macAddr);
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1u);
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, (SIZE_T)(mtu + 22u), 1u);
+    NetAdapterSetDataPathCapabilities(ctx->Adapter, &txCaps, &rxCaps);
     PlVNetApplyLinkState(ctx->Adapter, linkUp, speedMbps);
 
     return NetAdapterStart(ctx->Adapter);
@@ -376,12 +438,25 @@ static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     NETADAPTER adapter = NULL;
 
     WdfSpinLockAcquire(ctx->Lock);
-    pl_vnet_core_surprise_remove(&ctx->Core);
+    if (ctx->Core != NULL) {
+        pl_vnet_core_surprise_remove(ctx->Core);
+    }
     adapter = ctx->Adapter;
     WdfSpinLockRelease(ctx->Lock);
 
     if (adapter != NULL) {
         PlVNetApplyLinkState(adapter, false, 0u);
+    }
+}
+
+_Use_decl_annotations_
+static VOID EvtCtlDeviceCleanup(WDFOBJECT ControlDeviceObject) {
+    WDFDEVICE ctlDevice = (WDFDEVICE)ControlDeviceObject;
+    PPL_VNET_CTL_CTX ctlCtx = PlVNetGetCtlContext(ctlDevice);
+    WDFDEVICE adapterDevice =
+        (WDFDEVICE)InterlockedExchangePointer((PVOID volatile*)&ctlCtx->AdapterDevice, NULL);
+    if (adapterDevice != NULL) {
+        WdfObjectDereference(adapterDevice);
     }
 }
 
@@ -393,6 +468,17 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
         WDFDEVICE ctlDevice = ctx->ControlDevice;
         ctx->ControlDevice = NULL;
         WdfObjectDelete(ctlDevice);
+    }
+}
+
+_Use_decl_annotations_
+static VOID EvtDeviceDestroy(WDFOBJECT DeviceObject) {
+    WDFDEVICE device = (WDFDEVICE)DeviceObject;
+    PPL_VNET_WDF_CTX ctx = PlVNetGetContext(device);
+    PlVNetCoreState* coreToFree =
+        (PlVNetCoreState*)InterlockedExchangePointer((PVOID volatile*)&ctx->Core, NULL);
+    if (coreToFree != NULL) {
+        ExFreePoolWithTag(coreToFree, PL_VNET_POOL_TAG);
     }
 }
 
@@ -417,6 +503,7 @@ static NTSTATUS PlVNetCreateControlDevice(WDFDRIVER Driver, WDFDEVICE AdapterDev
     }
     if (NT_SUCCESS(status)) {
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&ctlAttrs, PL_VNET_CTL_CTX);
+        ctlAttrs.EvtCleanupCallback = EvtCtlDeviceCleanup;
         status = WdfDeviceCreate(&ctlInit, &ctlAttrs, &ctlDevice);
     }
     if (!NT_SUCCESS(status)) {
@@ -428,6 +515,7 @@ static NTSTATUS PlVNetCreateControlDevice(WDFDRIVER Driver, WDFDEVICE AdapterDev
 
     ctlCtx = PlVNetGetCtlContext(ctlDevice);
     ctlCtx->AdapterDevice = AdapterDevice;
+    WdfObjectReference(AdapterDevice);
 
     status = WdfDeviceCreateSymbolicLink(ctlDevice, &ctlSymLink);
     if (!NT_SUCCESS(status)) {
@@ -454,6 +542,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device = NULL;
     PPL_VNET_WDF_CTX ctx;
+    PlVNetCoreState* core = NULL;
     NETADAPTER_INIT* adapterInit = NULL;
     NET_ADAPTER_DATAPATH_CALLBACKS datapathCbs;
     NTSTATUS status;
@@ -470,15 +559,25 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, PL_VNET_WDF_CTX);
     attrs.EvtCleanupCallback = EvtDeviceCleanup;
+    attrs.EvtDestroyCallback = EvtDeviceDestroy;
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
     ctx = PlVNetGetContext(device);
+    ctx->Lock = NULL;
     ctx->Adapter = NULL;
     ctx->ControlDevice = NULL;
-    pl_vnet_core_init(&ctx->Core, 1u, 0x01u);
+    ctx->Core = NULL;
+    core = (PlVNetCoreState*)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(PlVNetCoreState), PL_VNET_POOL_TAG);
+    if (core == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(core, 0, sizeof(*core));
+    pl_vnet_core_init(core, 1u, 0x01u);
+    ctx->Core = core;
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);

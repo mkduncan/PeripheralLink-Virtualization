@@ -54,7 +54,6 @@ $pnpDevicesText = ""
 
 $verifierVolatilePreFlagsExit = -1
 $verifierVolatilePreAddExit = -1
-$verifierVolatilePostAddExit = -1
 $verifierQueryLoadedOut = ""
 $verifierQuerySettingsOut = ""
 $verifierListedLoaded = $false
@@ -62,16 +61,66 @@ $verifierMode = "none"
 $verifierActiveCommand = ""
 $verifierFlagsHex = "0x00000000"
 $verifierHasActiveChecks = $false
-$verifierUsedDifNow = $false
-$verifierDifStatusOk = $false
 $verifierNonzeroStats = $false
+$verifierCounters = [ordered]@{}
 $verifierHelpOut = ""
 $verifierVolatileText = New-Object System.Collections.Generic.List[string]
+$wdfReadbackMap = [ordered]@{}
+$wdfReadbackOk = $false
+$certRemovedRoot = $false
+$certRemovedTrustedPublisher = $false
+$umdfRestartedForVerifier = $false
+
+function Begin-Step([string]$name) {
+    Write-Host ("[{0}] PL_STEP_BEGIN {1}" -f ([DateTime]::UtcNow.ToString("o")), $name)
+}
+
+function End-Step([string]$name) {
+    Write-Host ("[{0}] PL_STEP_END {1}" -f ([DateTime]::UtcNow.ToString("o")), $name)
+}
+
+function Parse-VerifierCounters([string]$text) {
+    $counters = [ordered]@{}
+    $labels = @(
+        "Raise IRQLs",
+        "Acquire Spin Locks",
+        "Synchronize Executions",
+        "Trims",
+        "Pool Allocations Attempted",
+        "Pool Allocations Succeeded",
+        "Pool Allocations Succeeded SpecialPool",
+        "Pool Allocations With No Tag",
+        "Pool Allocations Not Tracked",
+        "Pool Allocations Failed",
+        "Pool Allocations Failed Deliberately",
+        "Peak Pool Allocations",
+        "Peak Pool Bytes"
+    )
+    $summaryNonzero = $false
+    foreach ($lbl in $labels) {
+        $escaped = [regex]::Escape($lbl)
+        if ($text -match "(?m)^\s*$escaped\s*:\s*\(\s*(\d+)\s*/\s*(\d+)\s*\)") {
+            $v1 = [int64]$Matches[1]
+            $v2 = [int64]$Matches[2]
+            $counters[$lbl] = @($v1, $v2)
+            if ($v1 -gt 0 -or $v2 -gt 0) { $summaryNonzero = $true }
+        } elseif ($text -match "(?m)^\s*$escaped\s*:\s*(\d+)") {
+            $v = [int64]$Matches[1]
+            $counters[$lbl] = $v
+            if ($v -gt 0) { $summaryNonzero = $true }
+        }
+    }
+    return [PSCustomObject]@{
+        summary_nonzero = $summaryNonzero
+        counters        = $counters
+    }
+}
 
 $PSNativeCommandUseErrorActionPreference = $false
 
 try {
     # 1. Pre-load Framework Verifier (KMDF or UMDF) via driver registry Parameters\Wdf key
+    Begin-Step "configure_wdf_verifier_registry"
     New-Item -Path $wdfRegPath -Force | Out-Null
     Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
     Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
@@ -81,18 +130,54 @@ try {
         Set-ItemProperty -Path $wdfRegPath -Name "EnhancedVerifierOptions" -Value 1 -Type DWord -Force
     }
     Write-Host "Configured WDF Framework Verifier at $wdfRegPath"
+    End-Step "configure_wdf_verifier_registry"
 
-    # 2. Capture verifier.exe /? before load; live Driver Verifier is attached once the driver is running
+    # 2. Pre-load Driver Verifier attempt BEFORE driver first loads (do not mask zero counters with post-load /dif /now)
     if ($Kind -eq "kmdf") {
+        Begin-Step "preload_driver_verifier_volatile"
         $verifierHelpOut = (& verifier.exe /? 2>&1 | Out-String)
         Set-Content -Path (Join-Path $ReportDir "verifier-help.txt") -Value $verifierHelpOut -Encoding UTF8
+
+        $vaPre = (& verifier.exe /volatile /adddriver $sysFileName 2>&1 | Out-String)
+        $verifierVolatilePreAddExit = $LASTEXITCODE
+        $verifierVolatileText.Add("=== pre-load verifier /volatile /adddriver $sysFileName (exit=$verifierVolatilePreAddExit) ===")
+        $verifierVolatileText.Add($vaPre.Trim())
+
+        $volSucceededFlag = ""
+        foreach ($vf in @("0x00000400", "0x00000200", "0x00000004")) {
+            $vfOut = (& verifier.exe /volatile /flags $vf 2>&1 | Out-String)
+            $verifierVolatilePreFlagsExit = $LASTEXITCODE
+            $verifierVolatileText.Add("=== pre-load verifier /volatile /flags $vf (exit=$verifierVolatilePreFlagsExit) ===")
+            $verifierVolatileText.Add($vfOut.Trim())
+            if ($verifierVolatilePreFlagsExit -eq 0) {
+                $volSucceededFlag = $vf
+                break
+            }
+        }
+        $vqsPre = (& verifier.exe /querysettings 2>&1 | Out-String)
+        $verifierVolatileText.Add("=== pre-load verifier /querysettings (exit=$LASTEXITCODE) ===")
+        $verifierVolatileText.Add($vqsPre.Trim())
+
+        if ($verifierVolatilePreAddExit -eq 0) {
+            $verifierMode = "volatile_preload"
+            $verifierActiveCommand = if ($volSucceededFlag) {
+                "verifier /volatile /adddriver $sysFileName && verifier /volatile /flags $volSucceededFlag"
+            } else {
+                "verifier /volatile /adddriver $sysFileName"
+            }
+        }
+        Write-Host ($verifierVolatileText -join "`n")
+        End-Step "preload_driver_verifier_volatile"
     }
 
     # 3. Trust ephemeral job-local throwaway cert
+    Begin-Step "trust_ephemeral_cert"
     Import-Certificate -FilePath $CertPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
     Import-Certificate -FilePath $CertPath -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" | Out-Null
+    End-Step "trust_ephemeral_cert"
 
     # 4. Install driver package into store
+    Begin-Step "pnputil_add_driver"
     $pnputilOut = (& pnputil.exe /add-driver $infPath /install 2>&1 | Out-String)
     $pnputilExit = $LASTEXITCODE
     Write-Host "pnputil /add-driver exit=$pnputilExit"
@@ -100,8 +185,10 @@ try {
     if ($pnputilOut -match '(oem\d+\.inf)') {
         $installedStoreInf = $Matches[1]
     }
+    End-Step "pnputil_add_driver"
 
     # 5. Create root devnode, bind driver, verify started, exercise IOCTLs
+    Begin-Step "install_and_test_driver"
     $installOut = (& $HarnessExe --install-and-test --driver $DriverName --inf $infPath 2>&1 | Out-String)
     $installExit = $LASTEXITCODE
     Write-Host "hosted_driver_load (--install-and-test) exit=$installExit output=$installOut"
@@ -110,76 +197,88 @@ try {
         $installJson = $trimmedInstall
         $installObj = $installJson | ConvertFrom-Json
     }
+    End-Step "install_and_test_driver"
 
-    # 6. While loaded: inspect service state, PnP devices, and Driver Verifier counters
+    # 5b. Read back WDF Framework Verifier registry values after driver starts
+    Begin-Step "readback_wdf_verifier_registry"
+    $rb = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+    $wdfPropNames = @("VerifierOn", "VerboseOn", "VerifyDownLevel", "DbgBreakOnError", "EnhancedVerifierOptions")
+    foreach ($pn in $wdfPropNames) {
+        if ($rb -and ($rb.PSObject.Properties.Name -contains $pn)) {
+            $wdfReadbackMap[$pn] = $rb.$pn
+        }
+    }
+    if ($Kind -eq "umdf") {
+        $umSvcReg = "HKLM:\SYSTEM\CurrentControlSet\Services\$DriverName\Parameters\Wdf"
+        if (Test-Path $umSvcReg) {
+            $rbSvc = Get-ItemProperty -Path $umSvcReg -ErrorAction SilentlyContinue
+            if ($rbSvc) {
+                $svcVals = @{}
+                foreach ($pn in $wdfPropNames) {
+                    if ($rbSvc.PSObject.Properties.Name -contains $pn) { $svcVals[$pn] = $rbSvc.$pn }
+                }
+                if ($svcVals.Count -gt 0) { $wdfReadbackMap["ServiceKey"] = $svcVals }
+            }
+        }
+    }
+    $wdfReadbackOk = ($null -ne $rb -and ($wdfReadbackMap["VerifierOn"] -eq 1))
+    Write-Host ("WDF Verifier registry readback ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
+    End-Step "readback_wdf_verifier_registry"
+
+    if ($Kind -eq "umdf" -and $installObj -and $installObj.started -and -not $wdfReadbackOk) {
+        Begin-Step "umdf_reapply_verifier_and_restart"
+        Write-Host "UMDF service creation cleared $wdfRegPath; re-applying WDF Framework Verifier and restarting devnode..."
+        New-Item -Path $wdfRegPath -Force | Out-Null
+        Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $wdfRegPath -Name "VerifyDownLevel" -Value 1 -Type DWord -Force
+        Set-ItemProperty -Path $wdfRegPath -Name "DbgBreakOnError" -Value 0 -Type DWord -Force
+        $instId = $installObj.instance_id
+        $rstOut = (& pnputil.exe /restart-device "$instId" 2>&1 | Out-String)
+        $rstExit = $LASTEXITCODE
+        Write-Host "pnputil /restart-device $instId exit=$rstExit out=$($rstOut.Trim())"
+        if ($rstExit -ne 0) {
+            Disable-PnpDevice -InstanceId $instId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            Start-Sleep -Seconds 1
+            Enable-PnpDevice -InstanceId $instId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+        }
+        Start-Sleep -Seconds 2
+        $wdfReadbackMap = [ordered]@{}
+        $rb = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+        foreach ($pn in $wdfPropNames) {
+            if ($rb -and ($rb.PSObject.Properties.Name -contains $pn)) {
+                $wdfReadbackMap[$pn] = $rb.$pn
+            }
+        }
+        $wdfReadbackOk = ($null -ne $rb -and ($wdfReadbackMap["VerifierOn"] -eq 1))
+        Write-Host ("WDF Verifier registry readback after UMDF restart ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
+        $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
+        $retestExit = $LASTEXITCODE
+        Write-Host "hosted_driver_load (--test-only after UMDF verifier restart) exit=$retestExit output=$retestOut"
+        $retestTrim = $retestOut.Trim()
+        if ($retestTrim.StartsWith("{")) {
+            $retestJson = $retestTrim
+            $retestObj = $retestJson | ConvertFrom-Json
+        }
+        $umdfRestartedForVerifier = $true
+        End-Step "umdf_reapply_verifier_and_restart"
+    }
+
+    # 6. While loaded: inspect service state, PnP devices, retest, and query Driver Verifier
+    Begin-Step "inspect_pnp_and_service"
     if ($Kind -eq "kmdf") {
         $scQueryOut = (& sc.exe query $DriverName 2>&1 | Out-String)
     }
     $pnpDevicesText = (Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
         Where-Object { $_.FriendlyName -like "*PeripheralLink*" -or $_.InstanceId -like "*PeripheralLink*" -or $_.InstanceId -like "*VID_1209*" } |
         Format-List | Out-String)
+    End-Step "inspect_pnp_and_service"
 
     if ($Kind -eq "kmdf") {
-        $difArgSets = @(
-            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "/driver", $sysFileName, "/now"),
-            @("/dif", "1", "2", "4", "5", "6", "8", "9", "12", "/now", "/driver", $sysFileName),
-            @("/dif", "1", "4", "5", "6", "/driver", $sysFileName, "/now"),
-            @("/dif", "1", "/driver", $sysFileName, "/now")
-        )
-        foreach ($difArgs in $difArgSets) {
-            $cmdLabel = "verifier $($difArgs -join ' ')"
-            $vdOut = (& verifier.exe @difArgs 2>&1 | Out-String)
-            $vdExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== post-load $cmdLabel (exit=$vdExit) ===")
-            $verifierVolatileText.Add($vdOut.Trim())
-            if ($vdExit -eq 0 -and ($vdOut -match '"StatusCode":\s*0x00000000') -and ($vdOut -match '"CurrentlyEnabled":\s*Yes')) {
-                $verifierMode = "dif_now"
-                $verifierUsedDifNow = $true
-                $verifierDifStatusOk = $true
-                $verifierActiveCommand = $cmdLabel
-                $verifierVolatilePreFlagsExit = 0
-                $verifierVolatilePreAddExit = 0
-                break
-            }
-            if ($vdExit -eq 0) {
-                $vClr = (& verifier.exe /reset 2>&1 | Out-String)
-                $verifierVolatileText.Add("=== clear partial /dif state verifier /reset (exit=$LASTEXITCODE) ===")
-                $verifierVolatileText.Add($vClr.Trim())
-            }
-        }
-
-        if (-not $verifierDifStatusOk) {
-            $vaPost = (& verifier.exe /volatile /adddriver $sysFileName 2>&1 | Out-String)
-            $verifierVolatilePostAddExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== fallback verifier /volatile /adddriver $sysFileName (exit=$verifierVolatilePostAddExit) ===")
-            $verifierVolatileText.Add($vaPost.Trim())
-
-            $volSucceededFlag = ""
-            foreach ($vf in @("0x00000400", "0x00000200")) {
-                $vfOut = (& verifier.exe /volatile /flags $vf 2>&1 | Out-String)
-                $verifierVolatilePreFlagsExit = $LASTEXITCODE
-                $verifierVolatileText.Add("=== fallback verifier /volatile /flags $vf (exit=$verifierVolatilePreFlagsExit) ===")
-                $verifierVolatileText.Add($vfOut.Trim())
-                if ($verifierVolatilePreFlagsExit -eq 0) {
-                    $volSucceededFlag = $vf
-                    break
-                }
-            }
-            if ($volSucceededFlag -or $verifierVolatilePostAddExit -eq 0) {
-                $verifierMode = "volatile"
-                $verifierActiveCommand = if ($volSucceededFlag) {
-                    "verifier /volatile /adddriver $sysFileName && verifier /volatile /flags $volSucceededFlag"
-                } else {
-                    "verifier /volatile /adddriver $sysFileName"
-                }
-            }
-        }
-
-        Write-Host ($verifierVolatileText -join "`n")
-
+        Begin-Step "retest_and_query_verifier"
         $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
         $retestExit = $LASTEXITCODE
-        Write-Host "hosted_driver_load (--test-only under active verifier) exit=$retestExit output=$retestOut"
+        Write-Host "hosted_driver_load (--test-only) exit=$retestExit output=$retestOut"
         $retestTrim = $retestOut.Trim()
         if ($retestTrim.StartsWith("{")) {
             $retestJson = $retestTrim
@@ -195,65 +294,78 @@ try {
         }
         $verifierHasActiveChecks = ($verifierFlagsHex -ne "0x00000000") -or
             ($verifierQuerySettingsOut -match 'Active Rule Classes:\s+(?!None\b)\S') -or
-            ($verifierQueryLoadedOut -match 'Active Rule Classes:\s+(?!None\b)\S') -or
-            $verifierDifStatusOk
-        $verifierNonzeroStats = [bool](
-            ($verifierQueryLoadedOut -match 'load:\s*[1-9]\d*') -or
-            ($verifierQueryLoadedOut -match '(Raise IRQLs|Acquire Spin Locks|Pool Allocations Attempted):\s*[1-9]\d*')
-        )
+            ($verifierQueryLoadedOut -match 'Active Rule Classes:\s+(?!None\b)\S')
 
-        Write-Host "=== verifier /query (while $DriverName loaded under verifier) ==="
+        $parsedCounters = Parse-VerifierCounters $verifierQueryLoadedOut
+        $verifierCounters = $parsedCounters.counters
+        $verifierNonzeroStats = $parsedCounters.summary_nonzero
+
+        Write-Host "=== verifier /query (while $DriverName loaded) ==="
         Write-Host $verifierQueryLoadedOut
-        Write-Host "=== verifier /querysettings (while $DriverName loaded under verifier) ==="
+        Write-Host "=== verifier /querysettings (while $DriverName loaded) ==="
         Write-Host $verifierQuerySettingsOut
+        Write-Host ("Parsed Driver Verifier summary: listed={0} flags={1} active_checks={2} nonzero_stats={3} counters={4}" -f $verifierListedLoaded, $verifierFlagsHex, $verifierHasActiveChecks, $verifierNonzeroStats, ($verifierCounters | ConvertTo-Json -Compress))
+        End-Step "retest_and_query_verifier"
     }
 }
 finally {
+    Begin-Step "remove_devnode"
     try {
         $rmOut = (& $HarnessExe --remove --driver $DriverName 2>&1 | Out-String)
         Write-Host "hosted_driver_load --remove: $($rmOut.Trim())"
     } catch {}
+    End-Step "remove_devnode"
 
     if ($Kind -eq "kmdf") {
+        Begin-Step "post_unload_verifier_query"
         try {
             $vqUnload = (& verifier.exe /query 2>&1 | Out-String)
             $verifierVolatileText.Add("=== post-unload verifier /query (exit=$LASTEXITCODE) ===")
             $verifierVolatileText.Add($vqUnload.Trim())
         } catch {}
+        End-Step "post_unload_verifier_query"
     }
 
     if ($installedStoreInf) {
+        Begin-Step "pnputil_delete_driver"
         $cleanupOut = (& pnputil.exe /delete-driver $installedStoreInf /uninstall /force 2>&1 | Out-String)
         Write-Host "pnputil /delete-driver $installedStoreInf exit=$LASTEXITCODE"
         Write-Host $cleanupOut
+        End-Step "pnputil_delete_driver"
     }
 
     if ($Kind -eq "kmdf") {
+        Begin-Step "cleanup_driver_verifier"
         Start-Sleep -Seconds 1
         try {
-            if ($verifierUsedDifNow) {
-                $vsOut = (& verifier.exe /stop 2>&1 | Out-String)
-                $verifierVolatileText.Add("=== cleanup verifier /stop (exit=$LASTEXITCODE) ===")
-                $verifierVolatileText.Add($vsOut.Trim())
-            } else {
-                $vrOut = (& verifier.exe /volatile /removedriver $sysFileName 2>&1 | Out-String)
-                $verifierVolatileText.Add("=== cleanup verifier /volatile /removedriver $sysFileName (exit=$LASTEXITCODE) ===")
-                $verifierVolatileText.Add($vrOut.Trim())
-            }
+            $vrOut = (& verifier.exe /volatile /removedriver $sysFileName 2>&1 | Out-String)
+            $verifierVolatileText.Add("=== cleanup verifier /volatile /removedriver $sysFileName (exit=$LASTEXITCODE) ===")
+            $verifierVolatileText.Add($vrOut.Trim())
             $vReset = (& verifier.exe /reset 2>&1 | Out-String)
             $verifierVolatileText.Add("=== cleanup verifier /reset (exit=$LASTEXITCODE) ===")
             $verifierVolatileText.Add($vReset.Trim())
         } catch {}
+        End-Step "cleanup_driver_verifier"
     }
 
+    Begin-Step "remove_ephemeral_certs"
     Remove-Item "Cert:\LocalMachine\Root\$thumb" -Force -ErrorAction SilentlyContinue
     Remove-Item "Cert:\LocalMachine\TrustedPublisher\$thumb" -Force -ErrorAction SilentlyContinue
+    $rootRem = Test-Path "Cert:\LocalMachine\Root\$thumb"
+    $tpRem = Test-Path "Cert:\LocalMachine\TrustedPublisher\$thumb"
+    $certRemovedRoot = (-not $rootRem)
+    $certRemovedTrustedPublisher = (-not $tpRem)
+    Write-Host "Certificate $thumb removed: LocalMachine\Root remaining=$rootRem, LocalMachine\TrustedPublisher remaining=$tpRem"
+    End-Step "remove_ephemeral_certs"
+
+    Begin-Step "cleanup_temp_files"
     if (Test-Path $wdfRegPath) {
         Remove-Item -Recurse -Force $wdfRegPath -ErrorAction SilentlyContinue
     }
     if (Test-Path $PackageDir) { Remove-Item -Recurse -Force $PackageDir -ErrorAction SilentlyContinue }
     $certParent = Split-Path -Parent $CertPath
     if (Test-Path $certParent) { Remove-Item -Recurse -Force $certParent -ErrorAction SilentlyContinue }
+    End-Step "cleanup_temp_files"
 }
 
 if ($Kind -eq "kmdf") {
@@ -321,34 +433,39 @@ $ctlPath = if ($installObj) { $installObj.ctl_path } else { "" }
 $classIfacePath = if ($installObj) { $installObj.class_iface_path } else { "" }
 
 $report = [PSCustomObject]@{
-    driver                        = $DriverName
-    kind                          = $Kind
-    os_caption                    = $os.Caption
-    os_version                    = $os.Version
-    os_build                      = $os.BuildNumber
-    system_start_options          = "$startOpts"
-    testsigning_enabled           = $testSigningOn
-    wdf_verifier_registry_set     = $true
-    verifier_mode                 = $verifierMode
-    verifier_active_command       = $verifierActiveCommand
-    verifier_flags_hex            = $verifierFlagsHex
-    verifier_has_active_checks    = $verifierHasActiveChecks
-    verifier_query_nonzero_stats  = $verifierNonzeroStats
-    verifier_volatile_pre_flags   = $verifierVolatilePreFlagsExit
-    verifier_volatile_pre_add     = $verifierVolatilePreAddExit
-    verifier_volatile_post_add    = $verifierVolatilePostAddExit
-    verifier_listed_while_loaded  = $verifierListedLoaded
-    pnputil_exit                  = $pnputilExit
-    installed_to_store            = $installedToStore
-    oem_inf_name                  = $installedStoreInf
-    device_started                = $deviceStarted
-    ctl_path                      = $ctlPath
-    class_iface_path              = $classIfacePath
-    hello_ok                      = $helloOk
-    hello_err                     = $helloErr
-    extra_ok                      = $extraOk
-    install_and_test              = $installObj
-    retest                        = $retestObj
+    driver                          = $DriverName
+    kind                            = $Kind
+    os_caption                      = $os.Caption
+    os_version                      = $os.Version
+    os_build                        = $os.BuildNumber
+    system_start_options            = "$startOpts"
+    testsigning_enabled             = $testSigningOn
+    wdf_verifier_registry_set       = $true
+    umdf_restarted_for_verifier     = $umdfRestartedForVerifier
+    wdf_verifier_readback_ok        = $wdfReadbackOk
+    wdf_verifier_readback           = $wdfReadbackMap
+    cert_removed_root               = $certRemovedRoot
+    cert_removed_trusted_publisher  = $certRemovedTrustedPublisher
+    verifier_mode                   = $verifierMode
+    verifier_active_command         = $verifierActiveCommand
+    verifier_flags_hex              = $verifierFlagsHex
+    verifier_has_active_checks      = $verifierHasActiveChecks
+    verifier_query_nonzero_stats    = $verifierNonzeroStats
+    verifier_counters               = $verifierCounters
+    verifier_volatile_pre_flags     = $verifierVolatilePreFlagsExit
+    verifier_volatile_pre_add       = $verifierVolatilePreAddExit
+    verifier_listed_while_loaded    = $verifierListedLoaded
+    pnputil_exit                    = $pnputilExit
+    installed_to_store              = $installedToStore
+    oem_inf_name                    = $installedStoreInf
+    device_started                  = $deviceStarted
+    ctl_path                        = $ctlPath
+    class_iface_path                = $classIfacePath
+    hello_ok                        = $helloOk
+    hello_err                       = $helloErr
+    extra_ok                        = $extraOk
+    install_and_test                = $installObj
+    retest                          = $retestObj
 }
 
 $jsonPath = Join-Path $ReportDir "hosted-load-$DriverName.json"
@@ -360,11 +477,12 @@ Driver: $DriverName ($Kind)
 OS: $($os.Caption) ($($os.Version) build $($os.BuildNumber))
 SystemStartOptions: $startOpts
 Test-signing active: $testSigningOn
-WDF Framework Verifier enabled via registry before load: True
+WDF Framework Verifier enabled via registry before load: True (readback_ok=$wdfReadbackOk)
+Throwaway cert removed: Root=$certRemovedRoot, TrustedPublisher=$certRemovedTrustedPublisher
 pnputil /add-driver exit: $pnputilExit (store INF: $installedStoreInf)
 Device started: $deviceStarted (class_iface: $classIfacePath)
 Control HELLO ok: $helloOk (err=$helloErr), Extra check ok: $extraOk
-Driver Verifier mode=$verifierMode cmd="$verifierActiveCommand" flags=$verifierFlagsHex active_checks=$verifierHasActiveChecks nonzero_stats=$verifierNonzeroStats listed_in_query=$verifierListedLoaded pre_add=$verifierVolatilePreAddExit post_add=$verifierVolatilePostAddExit
+Driver Verifier mode=$verifierMode cmd="$verifierActiveCommand" flags=$verifierFlagsHex active_checks=$verifierHasActiveChecks nonzero_stats=$verifierNonzeroStats listed_in_query=$verifierListedLoaded pre_add=$verifierVolatilePreAddExit pre_flags=$verifierVolatilePreFlagsExit
 
 --- hosted_driver_load JSON ---
 $installJson
@@ -377,13 +495,22 @@ Write-Host $summaryTxt
 if (-not $deviceStarted) {
     throw "Hosted load FAILED: $DriverName device did not start (pnputil_exit=$pnputilExit, json=$installJson)"
 }
+if (-not $wdfReadbackOk) {
+    throw "Hosted load FAILED: WDF Framework Verifier registry readback did not confirm VerifierOn=1 at $wdfRegPath"
+}
+if (-not ($certRemovedRoot -and $certRemovedTrustedPublisher)) {
+    throw "Hosted load FAILED: throwaway certificate $thumb was not removed from both LocalMachine\Root ($certRemovedRoot) and TrustedPublisher ($certRemovedTrustedPublisher)"
+}
+if ($umdfRestartedForVerifier -and (-not $retestObj -or -not $retestObj.started)) {
+    throw "Hosted load FAILED: $DriverName did not restart cleanly after UMDF Framework Verifier re-apply (json=$retestJson)"
+}
 if ($RequireHelloOk -and -not $helloOk) {
     throw "Hosted load FAILED: $DriverName IOCTL HELLO failed (hello_err=$helloErr)"
 }
 if ($RequireHelloOk -and -not $extraOk) {
     throw "Hosted load FAILED: $DriverName extra functional check failed (json=$installJson)"
 }
-if ($RequireHelloOk -and $Kind -eq "kmdf" -and $retestObj) {
+if ($RequireHelloOk -and $retestObj) {
     if (-not $retestObj.hello_ok) {
         throw "Hosted load FAILED: $DriverName --test-only HELLO failed under active verifier (json=$retestJson)"
     }
@@ -396,4 +523,7 @@ if ($RequireVerifierCounters -and -not $verifierListedLoaded) {
 }
 if ($RequireVerifierCounters -and -not $verifierHasActiveChecks) {
     throw "Hosted load FAILED: Driver Verifier reported Verifier Flags $verifierFlagsHex and no active rule classes for $sysFileName"
+}
+if ($RequireVerifierCounters -and -not $verifierNonzeroStats) {
+    throw "Hosted load FAILED: Driver Verifier reported all verification counters as zero for $sysFileName (nonzero_stats=$verifierNonzeroStats)"
 }

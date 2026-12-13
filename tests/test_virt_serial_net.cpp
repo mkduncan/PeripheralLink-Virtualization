@@ -15,6 +15,37 @@ void test_windows_vserial_driver_core() {
     PlVSerialCoreState st;
     pl_vserial_core_init(&st, 101u);
 
+    /* 0. Control HELLO & PING handshake + aliased METHOD_BUFFERED buffer */
+    {
+        PlContractHeader hreq;
+        PlContractHeader hresp;
+        PlHelloPayload ch{1u, 1u, 0u, 0u, 65536u, 3u, PL_CCAP_SERIAL | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+        uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
+        CHECK(pl_hello_encode(&ch, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
+        pl_contract_header_init(&hreq, PL_FAMILY_CONTROL, PL_OP_HELLO, 901u, 1u, 101u);
+        uint8_t hbuf[256];
+        size_t h_in_len = 0u, h_out_len = 0u;
+        CHECK(pl_contract_encode_frame(&hreq, hraw, sizeof(hraw), hbuf, sizeof(hbuf), &h_in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vserial_core_handle_frame(&st, hbuf, h_in_len, hbuf, sizeof(hbuf), &h_out_len) == PL_CSTATUS_OK);
+        const uint8_t* hpay = nullptr;
+        size_t hpay_len = 0u;
+        CHECK(pl_contract_validate_frame(hbuf, h_out_len, &hresp, &hpay, &hpay_len) == PL_CSTATUS_OK);
+        PlHelloPayload neg{};
+        CHECK(hresp.status == PL_CSTATUS_OK && pl_hello_decode(hpay, hpay_len, &neg) == PL_CSTATUS_OK);
+        CHECK(neg.fidelity_level == 3u && (neg.capability_mask & PL_CCAP_SERIAL) != 0u);
+        CHECK((neg.capability_mask & PL_CCAP_FAULT_INJECT) != 0u);
+        CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
+
+        const uint8_t ping_msg[] = "pl-vserial";
+        pl_contract_header_init(&hreq, PL_FAMILY_CONTROL, PL_OP_PING, 902u, 1u, 101u);
+        CHECK(pl_contract_encode_frame(&hreq, ping_msg, 10u, hbuf, sizeof(hbuf), &h_in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vserial_core_handle_frame(&st, hbuf, h_in_len, hbuf, sizeof(hbuf), &h_out_len) == PL_CSTATUS_OK);
+        const uint8_t* ppay = nullptr;
+        size_t ppay_len = 0u;
+        CHECK(pl_contract_validate_frame(hbuf, h_out_len, &hresp, &ppay, &ppay_len) == PL_CSTATUS_OK);
+        CHECK(hresp.status == PL_CSTATUS_OK && ppay_len == 10u && std::memcmp(ppay, ping_msg, 10u) == 0);
+    }
+
     /* 1. Configure 19200 8N1 RTS/CTS via canonical PLK1 frame */
     PlSerialLineCoding lc{19200u, 8u, 0u, 0u, 1u, 0u, 0u};
     uint8_t lc_raw[PL_SERIAL_LINE_CODING_SIZE];

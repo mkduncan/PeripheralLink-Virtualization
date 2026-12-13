@@ -25,6 +25,8 @@ $oemInfsFile = "C:\pl_oem_infs.txt"
 $certThumbFile = "C:\pl_cert_thumb.txt"
 $wrapperScript = "C:\pl_run_bootstrap.ps1"
 $taskName = "PlGuestRig"
+$script:driverName = "pl_vhid"
+$script:sysFile = "pl_vhid.sys"
 
 function Write-RigLog([string]$msg) {
     $line = ("[{0}] {1}" -f ([DateTime]::UtcNow.ToString("o")), $msg)
@@ -244,6 +246,41 @@ function Collect-GuestDiagnostics([string]$outDir) {
     } catch {}
 }
 
+function Get-GuestBugcheckInfo {
+    $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
+    $bugcheckEvents = @()
+    try {
+        $sysEv = Get-WinEvent -LogName System -MaxEvents 150 -ErrorAction SilentlyContinue
+        foreach ($ev in $sysEv) {
+            if ($ev.Id -eq 1001 -and $ev.Message -match '(?i)bugcheck|reboot from a bugcheck') {
+                $bugcheckEvents += ("{0:o} Id={1} {2}: {3}" -f $ev.TimeCreated, $ev.Id, $ev.ProviderName, ($ev.Message -replace '\r?\n', ' '))
+            } elseif ($ev.Id -eq 41 -and $ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power') {
+                $bcDetail = ""
+                if ($ev.Properties -and $ev.Properties.Count -ge 5) {
+                    $codeVal = [uint64]$ev.Properties[0].Value
+                    if ($codeVal -ne 0) {
+                        $p1 = [uint64]$ev.Properties[1].Value
+                        $p2 = [uint64]$ev.Properties[2].Value
+                        $p3 = [uint64]$ev.Properties[3].Value
+                        $p4 = [uint64]$ev.Properties[4].Value
+                        $bcDetail = ("BugcheckCode=0x{0:X} P1=0x{1:X} P2=0x{2:X} P3=0x{3:X} P4=0x{4:X}" -f $codeVal, $p1, $p2, $p3, $p4)
+                    }
+                } elseif ($ev.Message -match '(?i)BugcheckCode\s*[1-9]') {
+                    $bcDetail = ($ev.Message -replace '\r?\n', ' ')
+                }
+                if ($bcDetail) {
+                    $bugcheckEvents += ("{0:o} Id={1} {2}: {3} | {4}" -f $ev.TimeCreated, $ev.Id, $ev.ProviderName, $bcDetail, ($ev.Message -replace '\r?\n', ' '))
+                }
+            }
+        }
+    } catch {}
+    return [PSCustomObject]@{
+        minidumps         = $minidumps
+        bugcheck_events   = $bugcheckEvents
+        bugcheck_detected = ($minidumps.Count -gt 0) -or ($bugcheckEvents.Count -gt 0)
+    }
+}
+
 function Flush-PlioVolume {
     try {
         Get-Volume -FileSystemLabel "PLIO" -ErrorAction SilentlyContinue | Write-VolumeCache -ErrorAction SilentlyContinue
@@ -252,7 +289,7 @@ function Flush-PlioVolume {
     Start-Sleep -Seconds 3
 }
 
-function Parse-VerifierQuery([string]$text) {
+function Parse-VerifierQuery([string]$text, [string]$sysName) {
     $flagsHex = "0x00000000"
     if ($text -match 'Verifier Flags:\s*(0x[0-9a-fA-F]+)') {
         $flagsHex = $Matches[1]
@@ -260,11 +297,12 @@ function Parse-VerifierQuery([string]$text) {
     $driverListed = $false
     $loadCount = 0
     $unloadCount = 0
-    if ($text -match 'MODULE:\s*pl_vhid\.sys\s*\(load:\s*(\d+)\s*/\s*unload:\s*(\d+)\)') {
+    $escSys = [regex]::Escape($sysName)
+    if ($text -match "MODULE:\s*${escSys}\s*\(load:\s*(\d+)\s*/\s*unload:\s*(\d+)\)") {
         $driverListed = $true
         $loadCount = [int]$Matches[1]
         $unloadCount = [int]$Matches[2]
-    } elseif ($text -match 'MODULE:\s*pl_vhid\.sys') {
+    } elseif ($text -match "MODULE:\s*${escSys}") {
         $driverListed = $true
     }
     $counters = [ordered]@{}
@@ -343,7 +381,17 @@ try {
     $resDir = Join-Path $ioRoot "results"
     New-Item -ItemType Directory -Force -Path $resDir | Out-Null
     $script:logPath = Join-Path $resDir "guest.log"
-    End-Step "locate_plio ioRoot=$ioRoot"
+    $targetDrvFile = Join-Path $ioRoot "scripts\target_driver.txt"
+    if (Test-Path $targetDrvFile) {
+        $candDrv = (Get-Content -Raw $targetDrvFile).Trim()
+        if ($candDrv -in @("pl_vhid", "pl_vnet", "pl_vusb")) {
+            $script:driverName = $candDrv
+        } elseif ($candDrv) {
+            throw "Unsupported target_driver.txt value: $candDrv"
+        }
+    }
+    $script:sysFile = "$($script:driverName).sys"
+    End-Step "locate_plio ioRoot=$ioRoot driver=$($script:driverName)"
 
     Begin-Step "read_stage_and_os"
     if (Test-Path $stateFile) {
@@ -365,6 +413,12 @@ try {
         End-Step "stage1_crashcontrol"
 
         Begin-Step "stage1_check_inbox_drivers"
+        $requiredMap = @{
+            "pl_vhid" = @("vhf.sys", "Wdf01000.sys")
+            "pl_vnet" = @("NetAdapterCx.sys", "Wdf01000.sys")
+            "pl_vusb" = @("udecx.sys", "Wdf01000.sys")
+        }
+        $reqSet = $requiredMap[$script:driverName]
         $missingRequired = New-Object System.Collections.Generic.List[string]
         foreach ($sysName in @("vhf.sys", "udecx.sys", "NetAdapterCx.sys", "Wdf01000.sys")) {
             $p = Join-Path $env:SystemRoot "System32\drivers\$sysName"
@@ -374,12 +428,12 @@ try {
                 try { $ver = (Get-Item $p).VersionInfo.ProductVersion } catch {}
             }
             Write-RigLog "Driver framework check $sysName exists=$exists ver=[$ver]"
-            if (-not $exists -and ($sysName -in @("vhf.sys", "Wdf01000.sys"))) {
+            if (-not $exists -and ($sysName -in $reqSet)) {
                 $missingRequired.Add($p)
             }
         }
         if ($missingRequired.Count -gt 0) {
-            throw "Required in-box driver missing: $($missingRequired -join ', ')"
+            throw "Required in-box driver missing for $($script:driverName): $($missingRequired -join ', ')"
         }
         End-Step "stage1_check_inbox_drivers"
 
@@ -426,9 +480,9 @@ try {
             Set-Content -Path (Join-Path $resDir "cert-verify.txt") -Value $cvRes.Output -Encoding UTF8
             Write-RigLog ("certutil -verify exit=$($cvRes.ExitCode) summary=" + (($cvRes.Output -replace '\r?\n', ' | ').Trim()))
 
-            $dDir = Join-Path $drvDstRoot "pl_vhid"
-            $sysPath = Join-Path $dDir "pl_vhid.sys"
-            $catPath = Join-Path $dDir "pl_vhid.cat"
+            $dDir = Join-Path $drvDstRoot $script:driverName
+            $sysPath = Join-Path $dDir $script:sysFile
+            $catPath = Join-Path $dDir "$($script:driverName).cat"
             foreach ($t in @($sysPath, $catPath)) {
                 $sigRes = Set-AuthenticodeSignature -FilePath $t -Certificate $cert -HashAlgorithm SHA256
                 Write-RigLog "Set-AuthenticodeSignature $t Status=$($sigRes.Status) Message=$($sigRes.StatusMessage)"
@@ -485,10 +539,10 @@ try {
         Begin-Step "stage2_verify_staged_binaries"
         $drvDstRoot = "C:\pl_drivers"
         $testExe = "C:\pl_tools\hosted_driver_load.exe"
-        $dDir = Join-Path $drvDstRoot "pl_vhid"
-        $infCheck = Join-Path $dDir "pl_vhid.inf"
-        $sysPath = Join-Path $dDir "pl_vhid.sys"
-        $catPath = Join-Path $dDir "pl_vhid.cat"
+        $dDir = Join-Path $drvDstRoot $script:driverName
+        $infCheck = Join-Path $dDir "$($script:driverName).inf"
+        $sysPath = Join-Path $dDir $script:sysFile
+        $catPath = Join-Path $dDir "$($script:driverName).cat"
         foreach ($reqFile in @($testExe, $infCheck, $sysPath, $catPath)) {
             if (-not (Test-Path $reqFile)) {
                 throw "Missing staged file in Stage 2: $reqFile"
@@ -505,7 +559,7 @@ try {
         End-Step "stage2_verify_staged_binaries"
 
         Begin-Step "stage2_framework_verifier_reg"
-        $wdfRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\pl_vhid\Parameters\Wdf"
+        $wdfRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:driverName)\Parameters\Wdf"
         New-Item -Path $wdfRegPath -Force | Out-Null
         Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
         Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
@@ -515,47 +569,47 @@ try {
         End-Step "stage2_framework_verifier_reg"
 
         Begin-Step "stage2_pnputil_add_driver"
-        $infPath = Join-Path $drvDstRoot "pl_vhid\pl_vhid.inf"
+        $infPath = Join-Path $drvDstRoot "$($script:driverName)\$($script:driverName).inf"
         $pnpRes = Invoke-Native "pnputil.exe" @("/add-driver", $infPath, "/install")
         $pnpOut = $pnpRes.Output
         $pnpExit = $pnpRes.ExitCode
-        Write-RigLog "pnputil pl_vhid exit=$pnpExit out=$($pnpOut.Trim())"
+        Write-RigLog "pnputil $($script:driverName) exit=$pnpExit out=$($pnpOut.Trim())"
         if ($pnpExit -ne 0 -and $pnpExit -ne 3010) {
-            throw "pnputil /add-driver failed for pl_vhid (exit=$pnpExit): $pnpOut"
+            throw "pnputil /add-driver failed for $($script:driverName) (exit=$pnpExit): $pnpOut"
         }
         if ($pnpOut -match '(oem\d+\.inf)') {
             Set-Content -Path $oemInfsFile -Value $Matches[1] -Encoding ASCII
         }
         End-Step "stage2_pnputil_add_driver"
 
-        Begin-Step "stage2_install_and_test_pl_vhid"
-        $installRes = Invoke-Native $testExe @("--install-and-test", "--driver", "pl_vhid", "--inf", $infPath)
+        Begin-Step "stage2_install_and_test_driver"
+        $installRes = Invoke-Native $testExe @("--install-and-test", "--driver", $script:driverName, "--inf", $infPath)
         $installOut = $installRes.Output
         $installExit = $installRes.ExitCode
-        Set-Content -Path (Join-Path $resDir "install-pl_vhid.json") -Value $installOut.Trim() -Encoding UTF8
+        Set-Content -Path (Join-Path $resDir "install-$($script:driverName).json") -Value $installOut.Trim() -Encoding UTF8
         Write-RigLog "hosted_driver_load --install-and-test exit=$installExit out=$($installOut.Trim())"
         if ($installExit -ne 0) {
             throw "hosted_driver_load --install-and-test failed (exit=$installExit): $installOut"
         }
         $instObj = $installOut.Trim() | ConvertFrom-Json
         if (-not ($instObj.started -and $instObj.hello_ok -and $instObj.extra_ok -and ($instObj.problem_number -eq 0))) {
-            throw "Stage 2 pl_vhid install/test JSON gate failed: $installOut"
+            throw "Stage 2 $($script:driverName) install/test JSON gate failed: $installOut"
         }
-        End-Step "stage2_install_and_test_pl_vhid"
+        End-Step "stage2_install_and_test_driver"
 
         Begin-Step "stage2_enable_persistent_verifier"
-        $verRes = Invoke-Native "verifier.exe" @("/standard", "/driver", "pl_vhid.sys")
+        $verRes = Invoke-Native "verifier.exe" @("/standard", "/driver", $script:sysFile)
         $verOut = $verRes.Output
         $verExit = $verRes.ExitCode
-        Write-RigLog "verifier /standard /driver pl_vhid.sys exit=$verExit out=$($verOut.Trim())"
+        Write-RigLog "verifier /standard /driver $($script:sysFile) exit=$verExit out=$($verOut.Trim())"
         if ($verExit -ne 0 -and $verExit -ne 2) {
             throw "verifier.exe /standard failed (exit=$verExit): $verOut"
         }
         $vqsPreRes = Invoke-Native "verifier.exe" @("/querysettings")
         $vqsPre = $vqsPreRes.Output
         Set-Content -Path (Join-Path $resDir "verifier-settings-stage2.txt") -Value $vqsPre -Encoding UTF8
-        if ($vqsPre -notmatch 'pl_vhid\.sys') {
-            throw "verifier /querysettings does not list pl_vhid.sys after Stage 2 configuration"
+        if ($vqsPre -notmatch [regex]::Escape($script:sysFile)) {
+            throw "verifier /querysettings does not list $($script:sysFile) after Stage 2 configuration"
         }
         End-Step "stage2_enable_persistent_verifier"
 
@@ -573,15 +627,66 @@ try {
         $testExe = "C:\pl_tools\hosted_driver_load.exe"
         if (-not (Test-Path $testExe)) { $testExe = Join-Path $ioRoot "tools\hosted_driver_load.exe" }
 
+        Begin-Step "stage3_check_prior_bugcheck"
+        $priorBc = Get-GuestBugcheckInfo
+        if ($priorBc.bugcheck_detected) {
+            foreach ($be in $priorBc.bugcheck_events) {
+                Write-RigLog "PL_PRIOR_BUGCHECK $be"
+            }
+            if ($priorBc.minidumps.Count -gt 0) {
+                $dumpDst = Join-Path $resDir "dumps"
+                New-Item -ItemType Directory -Force -Path $dumpDst | Out-Null
+                foreach ($d in $priorBc.minidumps) {
+                    Write-RigLog "PL_PRIOR_MINIDUMP name=$($d.Name) bytes=$($d.Length)"
+                    Copy-Item -Path $d.FullName -Destination $dumpDst -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Collect-GuestDiagnostics $resDir
+            $priorSummary = [PSCustomObject]@{
+                status                 = "fail"
+                driver                 = $script:driverName
+                failed_stage           = 3
+                os_caption             = $os.Caption
+                os_build               = $os.BuildNumber
+                system_start_opts      = $startOpts
+                testsigning_enabled    = $testSigningOn
+                verifier_driver_loaded = $false
+                verifier_flags_nonzero = $false
+                bugcheck_detected      = $true
+                minidump_count         = $priorBc.minidumps.Count
+                bugcheck_events        = $priorBc.bugcheck_events
+                error                  = "Guest bugchecked in Stage 3 before completion"
+            }
+            $priorSummary | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $resDir "guest-summary.json") -Encoding UTF8
+            Remove-NextRun
+            End-Step "stage3_check_prior_bugcheck bugcheck=True"
+            Write-RigLog "PL_GUEST_RIG_COMPLETE status=fail bugcheck=True"
+            Flush-PlioVolume
+            shutdown.exe /s /t 0
+            Start-Sleep -Seconds 60
+            exit 1
+        }
+        End-Step "stage3_check_prior_bugcheck bugcheck=False"
+
         Begin-Step "stage3_wait_driver_running"
         $scState = ""
         for ($w = 0; $w -lt 60; $w++) {
-            $scOut = (Invoke-Native "sc.exe" @("query", "pl_vhid")).Output
+            $scOut = (Invoke-Native "sc.exe" @("query", $script:driverName)).Output
             $scState = ($scOut -replace '\r?\n', ' ')
             if ($scOut -match 'RUNNING') { break }
             Start-Sleep -Seconds 1
         }
-        Write-RigLog "sc query pl_vhid: $scState"
+        Write-RigLog "sc query $($script:driverName): $scState"
+        $wdfRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:driverName)\Parameters\Wdf"
+        $rbWdf = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+        $wdfReadbackMap = [ordered]@{}
+        foreach ($pn in @("VerifierOn", "VerboseOn", "VerifyDownLevel", "DbgBreakOnError", "EnhancedVerifierOptions")) {
+            if ($rbWdf -and ($rbWdf.PSObject.Properties.Name -contains $pn)) {
+                $wdfReadbackMap[$pn] = $rbWdf.$pn
+            }
+        }
+        $wdfReadbackOk = ($null -ne $rbWdf -and ($wdfReadbackMap["VerifierOn"] -eq 1))
+        Write-RigLog ("WDF Verifier registry readback ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
         End-Step "stage3_wait_driver_running"
 
         Begin-Step "stage3_verifier_query_pre"
@@ -591,7 +696,7 @@ try {
         End-Step "stage3_verifier_query_pre"
 
         Begin-Step "stage3_test_under_verifier"
-        $testRes = Invoke-Native $testExe @("--test-only", "--driver", "pl_vhid")
+        $testRes = Invoke-Native $testExe @("--test-only", "--driver", $script:driverName)
         $testOut = $testRes.Output
         $testExit = $testRes.ExitCode
         Set-Content -Path (Join-Path $resDir "test-under-dv.json") -Value $testOut.Trim() -Encoding UTF8
@@ -601,12 +706,12 @@ try {
         Begin-Step "stage3_verifier_query_post"
         $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
         Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value ("=== verifier /query (post-test, loaded) ===`r`n$vqPost") -Encoding UTF8
-        $postParsed = Parse-VerifierQuery $vqPost
+        $postParsed = Parse-VerifierQuery $vqPost $script:sysFile
         Write-RigLog ("Parsed verifier post: flags=$($postParsed.flags_hex) listed=$($postParsed.driver_listed) load=$($postParsed.load_count) unload=$($postParsed.unload_count) summary_nonzero=$($postParsed.summary_nonzero)")
         End-Step "stage3_verifier_query_post"
 
         Begin-Step "stage3_remove_under_verifier"
-        $remRes = Invoke-Native $testExe @("--remove", "--driver", "pl_vhid")
+        $remRes = Invoke-Native $testExe @("--remove", "--driver", $script:driverName)
         $remOut = $remRes.Output
         $remExit = $remRes.ExitCode
         Set-Content -Path (Join-Path $resDir "remove-under-dv.json") -Value $remOut.Trim() -Encoding UTF8
@@ -614,10 +719,15 @@ try {
         End-Step "stage3_remove_under_verifier"
 
         Begin-Step "stage3_verifier_query_unloaded"
-        Start-Sleep -Seconds 3
-        $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
+        $vqUnloaded = ""
+        $unloadedParsed = $null
+        for ($u = 0; $u -lt 15; $u++) {
+            $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
+            $unloadedParsed = Parse-VerifierQuery $vqUnloaded $script:sysFile
+            if ($unloadedParsed.unload_count -ge 1) { break }
+            Start-Sleep -Seconds 1
+        }
         Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
-        $unloadedParsed = Parse-VerifierQuery $vqUnloaded
         Write-RigLog ("Parsed verifier unloaded: listed=$($unloadedParsed.driver_listed) load=$($unloadedParsed.load_count) unload=$($unloadedParsed.unload_count)")
         End-Step "stage3_verifier_query_unloaded"
 
@@ -633,6 +743,8 @@ try {
         }
         $verResetRes = Invoke-Native "verifier.exe" @("/reset")
         Write-RigLog "verifier /reset exit=$($verResetRes.ExitCode) out=$($verResetRes.Output.Trim())"
+        $certRemovedRoot = $false
+        $certRemovedTrustedPublisher = $false
         if (Test-Path $certThumbFile) {
             $thumb = (Get-Content -Raw $certThumbFile).Trim()
             if ($thumb) {
@@ -642,6 +754,11 @@ try {
                 $null = Invoke-Native "certutil.exe" @("-enterprise", "-delstore", "TrustedPublisher", $thumb)
                 Remove-Item "Cert:\LocalMachine\Root\$thumb" -Force -ErrorAction SilentlyContinue
                 Remove-Item "Cert:\LocalMachine\TrustedPublisher\$thumb" -Force -ErrorAction SilentlyContinue
+                $rootRem = Test-Path "Cert:\LocalMachine\Root\$thumb"
+                $tpRem = Test-Path "Cert:\LocalMachine\TrustedPublisher\$thumb"
+                $certRemovedRoot = (-not $rootRem)
+                $certRemovedTrustedPublisher = (-not $tpRem)
+                Write-RigLog "Throwaway cert $thumb removed: LocalMachine\Root remaining=$rootRem, LocalMachine\TrustedPublisher remaining=$tpRem"
             }
         }
         if (Test-Path "C:\pl_drivers") { Remove-Item -Recurse -Force "C:\pl_drivers" -ErrorAction SilentlyContinue }
@@ -649,17 +766,9 @@ try {
         End-Step "stage3_cleanup_package_verifier_cert"
 
         Begin-Step "stage3_check_bugchecks_and_summarize"
-        $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
-        $bugcheckEvents = @()
-        try {
-            $sysEv = Get-WinEvent -LogName System -MaxEvents 120 -ErrorAction SilentlyContinue
-            foreach ($ev in $sysEv) {
-                if (($ev.Id -eq 1001 -and $ev.Message -match '(?i)bugcheck|reboot from a bugcheck') -or
-                    ($ev.Id -eq 41 -and $ev.ProviderName -eq 'Microsoft-Windows-Kernel-Power' -and $ev.Message -match '(?i)BugcheckCode\s*[1-9]')) {
-                    $bugcheckEvents += ("{0:o} Id={1} {2}: {3}" -f $ev.TimeCreated, $ev.Id, $ev.ProviderName, ($ev.Message -replace '\r?\n', ' '))
-                }
-            }
-        } catch {}
+        $bcInfo = Get-GuestBugcheckInfo
+        $minidumps = $bcInfo.minidumps
+        $bugcheckEvents = $bcInfo.bugcheck_events
 
         if ($minidumps.Count -gt 0) {
             $dumpDst = Join-Path $resDir "dumps"
@@ -669,11 +778,11 @@ try {
             }
         }
 
-        $bugcheckDetected = ($minidumps.Count -gt 0) -or ($bugcheckEvents.Count -gt 0)
+        $bugcheckDetected = $bcInfo.bugcheck_detected
         $installObj = $null
         $testObj = $null
         $remObj = $null
-        try { $installObj = (Get-Content -Raw (Join-Path $resDir "install-pl_vhid.json")) | ConvertFrom-Json } catch {}
+        try { $installObj = (Get-Content -Raw (Join-Path $resDir "install-$($script:driverName).json")) | ConvertFrom-Json } catch {}
         try { $testObj = $testOut.Trim() | ConvertFrom-Json } catch {}
         try { $remObj = $remOut.Trim() | ConvertFrom-Json } catch {}
 
@@ -681,33 +790,37 @@ try {
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
         $verifierDriverLoaded = $postParsed.driver_listed -and ($postParsed.load_count -ge 1)
 
-        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $postParsed.summary_nonzero -and $testUnderDvOk -and $removeUnderDvOk
+        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $postParsed.summary_nonzero -and $testUnderDvOk -and $removeUnderDvOk
 
         $summary = [PSCustomObject]@{
-            status                  = if ($overallPass) { "pass" } else { "fail" }
-            driver                  = "pl_vhid"
-            os_caption              = $os.Caption
-            os_build                = $os.BuildNumber
-            system_start_opts       = $startOpts
-            testsigning_enabled     = $testSigningOn
-            verifier_flags_hex      = $postParsed.flags_hex
-            verifier_flags_nonzero  = $postParsed.flags_nonzero
-            verifier_driver_listed  = $postParsed.driver_listed
-            verifier_driver_loaded  = $verifierDriverLoaded
-            load_count              = $postParsed.load_count
-            unload_count_post       = $postParsed.unload_count
-            unload_count_after_rem  = $unloadedParsed.unload_count
-            summary_nonzero         = $postParsed.summary_nonzero
-            verifier_counters       = $postParsed.counters
-            test_under_dv_ok        = $testUnderDvOk
-            remove_under_dv_ok      = $removeUnderDvOk
-            bugcheck_detected       = $bugcheckDetected
-            minidump_count          = $minidumps.Count
-            bugcheck_events         = $bugcheckEvents
-            install_result          = $installObj
-            test_result             = $testObj
-            remove_result           = $remObj
-            error                   = ""
+            status                          = if ($overallPass) { "pass" } else { "fail" }
+            driver                          = $script:driverName
+            os_caption                      = $os.Caption
+            os_build                        = $os.BuildNumber
+            system_start_opts               = $startOpts
+            testsigning_enabled             = $testSigningOn
+            wdf_verifier_readback_ok        = $wdfReadbackOk
+            wdf_verifier_readback           = $wdfReadbackMap
+            cert_removed_root               = $certRemovedRoot
+            cert_removed_trusted_publisher  = $certRemovedTrustedPublisher
+            verifier_flags_hex              = $postParsed.flags_hex
+            verifier_flags_nonzero          = $postParsed.flags_nonzero
+            verifier_driver_listed          = $postParsed.driver_listed
+            verifier_driver_loaded          = $verifierDriverLoaded
+            load_count                      = $postParsed.load_count
+            unload_count_post               = $postParsed.unload_count
+            unload_count_after_rem          = $unloadedParsed.unload_count
+            summary_nonzero                 = $postParsed.summary_nonzero
+            verifier_counters               = $postParsed.counters
+            test_under_dv_ok                = $testUnderDvOk
+            remove_under_dv_ok              = $removeUnderDvOk
+            bugcheck_detected               = $bugcheckDetected
+            minidump_count                  = $minidumps.Count
+            bugcheck_events                 = $bugcheckEvents
+            install_result                  = $installObj
+            test_result                     = $testObj
+            remove_result                   = $remObj
+            error                           = ""
         }
         $summary | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $resDir "guest-summary.json") -Encoding UTF8
         Collect-GuestDiagnostics $resDir
@@ -735,7 +848,7 @@ catch {
     if ($resDir) {
         $summary = [PSCustomObject]@{
             status                 = "fail"
-            driver                 = "pl_vhid"
+            driver                 = $script:driverName
             failed_stage           = $stage
             os_caption             = if ($os) { $os.Caption } else { "" }
             os_build               = if ($os) { $os.BuildNumber } else { "" }
