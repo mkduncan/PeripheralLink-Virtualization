@@ -179,8 +179,13 @@ typedef struct _PL_VNET_CTL_CTX {
     WDFDEVICE AdapterDevice;
 } PL_VNET_CTL_CTX, *PPL_VNET_CTL_CTX;
 
+typedef struct _PL_VNET_QUEUE_CTX {
+    const NET_RING_COLLECTION* Rings;
+} PL_VNET_QUEUE_CTX, *PPL_VNET_QUEUE_CTX;
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_WDF_CTX, PlVNetGetContext)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_CTL_CTX, PlVNetGetCtlContext)
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VNET_QUEUE_CTX, PlVNetGetQueueContext)
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
@@ -210,10 +215,16 @@ static EVT_PACKET_QUEUE_CANCEL EvtRxQueueCancel;
  */
 _Use_decl_annotations_
 static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
-    const NET_RING_COLLECTION* rings = NetTxQueueGetRingCollection(PacketQueue);
-    NET_RING* pr = NetRingCollectionGetPacketRing(rings);
-    NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
-    UINT32 idx = pr->BeginIndex;
+    const NET_RING_COLLECTION* rings = PlVNetGetQueueContext(PacketQueue)->Rings;
+    NET_RING* pr;
+    NET_RING* fr;
+    UINT32 idx;
+    if (rings == NULL) {
+        return;
+    }
+    pr = NetRingCollectionGetPacketRing(rings);
+    fr = NetRingCollectionGetFragmentRing(rings);
+    idx = pr->BeginIndex;
     while (idx != pr->EndIndex) {
         const NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, idx);
         if (!pkt->Ignore && pkt->FragmentCount > 0u) {
@@ -244,9 +255,14 @@ static VOID EvtTxQueueCancel(NETPACKETQUEUE PacketQueue) {
 
 _Use_decl_annotations_
 static VOID EvtRxQueueCancel(NETPACKETQUEUE PacketQueue) {
-    const NET_RING_COLLECTION* rings = NetRxQueueGetRingCollection(PacketQueue);
-    NET_RING* pr = NetRingCollectionGetPacketRing(rings);
-    NET_RING* fr = NetRingCollectionGetFragmentRing(rings);
+    const NET_RING_COLLECTION* rings = PlVNetGetQueueContext(PacketQueue)->Rings;
+    NET_RING* pr;
+    NET_RING* fr;
+    if (rings == NULL) {
+        return;
+    }
+    pr = NetRingCollectionGetPacketRing(rings);
+    fr = NetRingCollectionGetFragmentRing(rings);
     while (pr->BeginIndex != pr->EndIndex) {
         NET_PACKET* pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
         pkt->Ignore = 1;
@@ -259,26 +275,40 @@ _Use_decl_annotations_
 static NTSTATUS EvtAdapterCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT* TxQueueInit) {
     UNREFERENCED_PARAMETER(Adapter);
     NET_PACKET_QUEUE_CONFIG qCfg;
+    WDF_OBJECT_ATTRIBUTES qAttrs;
     NETPACKETQUEUE txQueue = NULL;
+    NTSTATUS status;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&qCfg,
                                  EvtTxQueueAdvance,
                                  EvtPacketQueueSetNotificationEnabled,
                                  EvtTxQueueCancel);
-    return NetTxQueueCreate(TxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &txQueue);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, PL_VNET_QUEUE_CTX);
+    status = NetTxQueueCreate(TxQueueInit, &qAttrs, &qCfg, &txQueue);
+    if (NT_SUCCESS(status)) {
+        PlVNetGetQueueContext(txQueue)->Rings = NetTxQueueGetRingCollection(txQueue);
+    }
+    return status;
 }
 
 _Use_decl_annotations_
 static NTSTATUS EvtAdapterCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT* RxQueueInit) {
     UNREFERENCED_PARAMETER(Adapter);
     NET_PACKET_QUEUE_CONFIG qCfg;
+    WDF_OBJECT_ATTRIBUTES qAttrs;
     NETPACKETQUEUE rxQueue = NULL;
+    NTSTATUS status;
 
     NET_PACKET_QUEUE_CONFIG_INIT(&qCfg,
                                  EvtRxQueueAdvance,
                                  EvtPacketQueueSetNotificationEnabled,
                                  EvtRxQueueCancel);
-    return NetRxQueueCreate(RxQueueInit, WDF_NO_OBJECT_ATTRIBUTES, &qCfg, &rxQueue);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, PL_VNET_QUEUE_CTX);
+    status = NetRxQueueCreate(RxQueueInit, &qAttrs, &qCfg, &rxQueue);
+    if (NT_SUCCESS(status)) {
+        PlVNetGetQueueContext(rxQueue)->Rings = NetRxQueueGetRingCollection(rxQueue);
+    }
+    return status;
 }
 
 static VOID PlVNetApplyLinkState(NETADAPTER Adapter, bool LinkUp, uint32_t SpeedMbps) {

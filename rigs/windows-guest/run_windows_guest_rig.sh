@@ -144,7 +144,7 @@ WIN_ISO_URL="https://go.microsoft.com/fwlink/?linkid=2293312&clcid=0x409&culture
 WIN_ISO="${WORKDIR}/win2025.iso"
 
 echo "=== Downloading official Windows Server 2025 Evaluation ISO ==="
-curl -fsSL --retry 4 --retry-delay 5 -o "${WIN_ISO}" "${WIN_ISO_URL}"
+curl -fsSL --connect-timeout 30 --speed-limit 100000 --speed-time 30 --retry 4 --retry-delay 5 -o "${WIN_ISO}" "${WIN_ISO_URL}"
 WIN_ISO_BYTES="$(stat -c%s "${WIN_ISO}")"
 WIN_ISO_SHA256="$(sha256sum "${WIN_ISO}" | awk '{print $1}')"
 echo "Downloaded win2025.iso size=${WIN_ISO_BYTES} bytes sha256=${WIN_ISO_SHA256}"
