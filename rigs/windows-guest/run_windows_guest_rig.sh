@@ -422,11 +422,12 @@ if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
   exit 1
 fi
 
-# Feed key 'a' over QMP during initial UEFI boot to pass "Press any key to boot from CD or DVD..."
-# without pressing Space/Enter later inside Windows Setup GUI (which triggers the focused [Cancel] button).
-python3 - "${QMP_SOCK}" <<'PY' || true
-import json, socket, sys, time
-sock_path = sys.argv[1]
+# Wait for OVMF to launch Boot0001 (UEFI DVD-ROM cdboot.efi) on serial, then send 4 'ret'
+# keystrokes over ~2.4s to pass "Press any key to boot from CD or DVD..." (and Boot Manager
+# ENTER=Choose if shown) while finishing >10s before WinPE setup.exe GUI opens.
+python3 - "${QMP_SOCK}" "${SERIAL_LOG}" <<'PY' || true
+import json, os, socket, sys, time
+sock_path, serial_path = sys.argv[1], sys.argv[2]
 deadline = time.monotonic() + 20.0
 while time.monotonic() < deadline:
     try:
@@ -435,7 +436,7 @@ while time.monotonic() < deadline:
         s.connect(sock_path)
         break
     except OSError:
-        time.sleep(0.5)
+        time.sleep(0.3)
 else:
     sys.exit(0)
 
@@ -444,15 +445,31 @@ with s:
     f.readline()
     f.write(b'{"execute":"qmp_capabilities"}\n')
     f.readline()
-    for _ in range(12):
-        for key in ("a",):
-            cmd = json.dumps({
-                "execute": "send-key",
-                "arguments": {"keys": [{"type": "qcode", "data": key}], "hold-time": 50},
-            }).encode("utf-8") + b"\n"
-            f.write(cmd)
-            f.readline()
-        time.sleep(1.0)
+
+    boot_deadline = time.monotonic() + 12.0
+    saw_cdboot = False
+    while time.monotonic() < boot_deadline:
+        try:
+            if os.path.exists(serial_path):
+                data = open(serial_path, "rb").read()
+                if b"starting Boot0001" in data or b"Boot0001" in data:
+                    saw_cdboot = True
+                    break
+        except OSError:
+            pass
+        time.sleep(0.2)
+
+    time.sleep(0.3)
+    cmd = json.dumps({
+        "execute": "send-key",
+        "arguments": {"keys": [{"type": "qcode", "data": "ret"}], "hold-time": 50},
+    }).encode("utf-8") + b"\n"
+    for i in range(4):
+        f.write(cmd)
+        f.readline()
+        if i < 3:
+            time.sleep(0.7)
+    print(f"Sent 4 QMP 'ret' keystrokes (saw_cdboot={saw_cdboot})", flush=True)
 PY
 
 TIMEOUT_SECS=1500
