@@ -10,7 +10,7 @@ Class       = Ports
 ClassGuid   = {4D36E978-E325-11CE-BFC1-08002BE10318}
 Provider    = %ManufacturerName%
 CatalogFile = pl_vserial.cat
-DriverVer   = 12/07/2026,0.1.0.0
+DriverVer   = 12/10/2026,0.1.1.0
 PnpLockdown = 1
 
 [Manufacturer]

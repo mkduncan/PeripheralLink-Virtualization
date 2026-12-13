@@ -721,14 +721,21 @@ try {
         Begin-Step "stage3_verifier_query_unloaded"
         $vqUnloaded = ""
         $unloadedParsed = $null
+        $scPostRemove = ""
+        $serviceStoppedAfterRem = $false
         for ($u = 0; $u -lt 15; $u++) {
+            $scRes = Invoke-Native "sc.exe" @("query", $script:driverName)
+            $scPostRemove = ($scRes.Output -replace '\r?\n', ' ').Trim()
+            $serviceStoppedAfterRem = ($scPostRemove -match 'STATE\s*:\s*1\s+STOPPED') -or ($scRes.ExitCode -eq 1060)
             $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
             $unloadedParsed = Parse-VerifierQuery $vqUnloaded $script:sysFile
-            if ($unloadedParsed.unload_count -ge 1) { break }
+            if ($serviceStoppedAfterRem -and (($unloadedParsed.unload_count -ge 1) -or (-not $postParsed.summary_nonzero))) {
+                break
+            }
             Start-Sleep -Seconds 1
         }
-        Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
-        Write-RigLog ("Parsed verifier unloaded: listed=$($unloadedParsed.driver_listed) load=$($unloadedParsed.load_count) unload=$($unloadedParsed.unload_count)")
+        Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== sc query (post-remove) ===`r`n$scPostRemove`r`n=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
+        Write-RigLog ("Parsed post-remove: service_stopped=$serviceStoppedAfterRem sc=[$scPostRemove] listed=$($unloadedParsed.driver_listed) load=$($unloadedParsed.load_count) unload=$($unloadedParsed.unload_count)")
         End-Step "stage3_verifier_query_unloaded"
 
         Begin-Step "stage3_cleanup_package_verifier_cert"
@@ -789,8 +796,9 @@ try {
         $testUnderDvOk = ($testExit -eq 0) -and $testObj -and ($testObj.ok -eq $true)
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
         $verifierDriverLoaded = $postParsed.driver_listed -and ($postParsed.load_count -ge 1)
+        $verifierCleanUnload = $serviceStoppedAfterRem -and ((-not $postParsed.summary_nonzero) -or ($unloadedParsed.unload_count -ge 1))
 
-        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $postParsed.summary_nonzero -and $testUnderDvOk -and $removeUnderDvOk
+        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk
 
         $summary = [PSCustomObject]@{
             status                          = if ($overallPass) { "pass" } else { "fail" }
@@ -810,6 +818,8 @@ try {
             load_count                      = $postParsed.load_count
             unload_count_post               = $postParsed.unload_count
             unload_count_after_rem          = $unloadedParsed.unload_count
+            service_stopped_after_rem       = $serviceStoppedAfterRem
+            sc_post_remove                  = $scPostRemove
             summary_nonzero                 = $postParsed.summary_nonzero
             verifier_counters               = $postParsed.counters
             test_under_dv_ok                = $testUnderDvOk

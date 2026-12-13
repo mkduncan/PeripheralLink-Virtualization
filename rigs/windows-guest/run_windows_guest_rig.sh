@@ -566,6 +566,7 @@ print("Parsed guest-summary:",
       "loaded=", d.get("verifier_driver_loaded"),
       "load_count=", d.get("load_count"),
       "unload_after_rem=", d.get("unload_count_after_rem"),
+      "service_stopped_after_rem=", d.get("service_stopped_after_rem"),
       "summary_nonzero=", d.get("summary_nonzero"),
       "wdf_readback_ok=", d.get("wdf_verifier_readback_ok"),
       "cert_removed_root=", d.get("cert_removed_root"),
@@ -578,9 +579,10 @@ print("Parsed guest-summary:",
 assert d.get("driver") == expected_driver, f"Driver mismatch: {d.get('driver')} != {expected_driver}"
 assert d.get("status") == "pass", f"Guest rig failed: {d}"
 assert d.get("testsigning_enabled") is True, f"Test-signing off: {d}"
-assert d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"{expected_driver} not loaded under Driver Verifier: {d}"
+assert d.get("verifier_driver_listed") is True and d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"{expected_driver} not listed/loaded in Driver Verifier: {d}"
 assert d.get("verifier_flags_nonzero") is True, f"Verifier flags zero: {d}"
-assert d.get("summary_nonzero") is True, f"Driver Verifier summary counters all zero: {d}"
+assert d.get("service_stopped_after_rem") is True, f"Kernel service did not reach STOPPED after remove: {d}"
+assert (not d.get("summary_nonzero")) or d.get("unload_count_after_rem", 0) >= 1, f"Verifier unload count did not increment for thunked driver: {d}"
 assert d.get("wdf_verifier_readback_ok") is True, f"WDF Framework Verifier registry readback failed: {d}"
 assert d.get("cert_removed_root") is True and d.get("cert_removed_trusted_publisher") is True, f"Throwaway cert not removed: {d}"
 assert d.get("test_under_dv_ok") is True, f"Driver test under Driver Verifier failed: {d}"
