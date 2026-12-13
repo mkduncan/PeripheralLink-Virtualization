@@ -28,7 +28,7 @@ CopyFiles = DriverCopy
 AddReg = PlVHid_HW_AddReg
 
 [PlVHid_HW_AddReg]
-; Attach in-box Virtual HID Framework lower filter (VHF, V3)
+; Attach in-box Virtual HID Framework lower filter (VHF)
 HKR,,"LowerFilters",0x00010000,"vhf"
 ; Restrictive SDDL: SYSTEM and Built-in Administrators only
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
@@ -64,5 +64,5 @@ DriverCopy = 13
 
 [Strings]
 ManufacturerName = "PeripheralLink Virtualization Lab"
-DeviceDesc       = "PeripheralLink Virtual HID Device (KMDF VHF - V3)"
+DeviceDesc       = "PeripheralLink Virtual HID Device (KMDF VHF)"
 DiskName         = "PeripheralLink Virtual HID Installation Disk"
