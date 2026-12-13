@@ -257,19 +257,19 @@ cmd_create() {
 
     log_file="$inst_dir/btvirt.log"
     if [ -n "$mode_flag" ]; then
-        "$btvirt_bin" "$mode_flag" -l "$count" >"$log_file" 2>&1 &
+        "$btvirt_bin" "$mode_flag" "-l${count}" >"$log_file" 2>&1 &
     else
-        "$btvirt_bin" -l "$count" >"$log_file" 2>&1 &
+        "$btvirt_bin" "-l${count}" >"$log_file" 2>&1 &
     fi
     pid=$!
     printf '%s\n' "$pid" > "$inst_dir/pid"
     printf '%s\n' "$mode" > "$inst_dir/mode"
     printf '%s\n' "$count" > "$inst_dir/count"
 
-    # Bounded wait for kernel hci_vhci registration (up to 3 seconds).
+    # Bounded wait for kernel hci_vhci registration (up to 5 seconds).
     tries=0
     new_hcis=""
-    while [ "$tries" -lt 30 ]; do
+    while [ "$tries" -lt 50 ]; do
         if ! kill -0 "$pid" 2>/dev/null; then
             log_err "btvirt exited unexpectedly during startup. Log:"
             cat "$log_file" >&2 || true
@@ -278,15 +278,17 @@ cmd_create() {
         fi
         list_sysfs_hci | sort > "$after_file"
         new_hcis="$(comm -13 "$before_file" "$after_file" 2>/dev/null || true)"
-        if [ -n "$new_hcis" ]; then
+        new_count="$(printf '%s\n' "$new_hcis" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$new_count" -ge "$count" ]; then
             break
         fi
         sleep 0.1
         tries=$((tries + 1))
     done
 
-    if [ -z "$new_hcis" ]; then
-        log_err "Timed out waiting for new hciN virtual controller under /sys/class/bluetooth."
+    new_count="$(printf '%s\n' "$new_hcis" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [ "$new_count" -lt "$count" ]; then
+        log_err "Timed out waiting for $count new hciN virtual controller(s) under /sys/class/bluetooth (got $new_count)."
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         rm -rf "$inst_dir"
@@ -295,11 +297,17 @@ cmd_create() {
 
     printf '%s\n' "$new_hcis" > "$inst_dir/interfaces"
 
-    # Optionally set synthetic local name on newly created virtual HCI controllers ONLY.
+    # Assign RFC 9542 documentation BD_ADDRs and synthetic local names to new virtual HCIs.
     if command -v btmgmt >/dev/null 2>&1; then
+        slot=0
         for hci_dev in $new_hcis; do
-            btmgmt --index "$hci_dev" name "PL-Virtual-BT-$hci_dev" >/dev/null 2>&1 || true
-            btmgmt --index "$hci_dev" power on >/dev/null 2>&1 || true
+            idx_num="${hci_dev#hci}"
+            addr_hex="00:00:5E:00:53:$(printf '%02X' $((0x20 + slot)))"
+            btmgmt --index "$idx_num" power off >/dev/null 2>&1 || true
+            btmgmt --index "$idx_num" public-addr "$addr_hex" >/dev/null 2>&1 || true
+            btmgmt --index "$idx_num" name "PL-Virtual-BT-$hci_dev" >/dev/null 2>&1 || true
+            btmgmt --index "$idx_num" power on >/dev/null 2>&1 || true
+            slot=$((slot + 1))
         done
     fi
 

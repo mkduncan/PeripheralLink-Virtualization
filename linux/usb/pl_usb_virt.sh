@@ -29,6 +29,7 @@ PL_PID_ACM="0x0002"
 PL_PID_HID="0x0003"
 PL_PID_FFS="0x0004"
 PL_PID_COMPOSITE="0x0005"
+PL_PID_SSLB="0x0006"
 
 PL_MANUFACTURER="PeripheralLink Virtualization Lab"
 PL_SERIAL="PL-VUSB-0001"
@@ -178,7 +179,7 @@ gadget_up() {
       ensure_module_loaded "usb_f_printer"
       pid="$PL_PID_PRINTER"
       product="PL-REF-LP1"
-      ep0_mps="8"
+      ep0_mps="64"
       dev_class="0x00"
       dev_sub="0x00"
       dev_proto="0x00"
@@ -220,8 +221,17 @@ gadget_up() {
       dev_sub="0x02"
       dev_proto="0x01"
       ;;
+    sslb)
+      ensure_module_loaded "usb_f_ss_lb"
+      pid="$PL_PID_SSLB"
+      product="PL-VSSLB-01"
+      ep0_mps="64"
+      dev_class="0xff"
+      dev_sub="0x00"
+      dev_proto="0x00"
+      ;;
     *)
-      log_err "Unknown gadget mode '${mode}'. Expected: printer|acm|hid|ffs|composite."
+      log_err "Unknown gadget mode '${mode}'. Expected: printer|acm|hid|ffs|composite|sslb."
       exit 2
       ;;
   esac
@@ -272,7 +282,7 @@ gadget_up() {
       mkdir -p "${gdir}/functions/hid.usb0"
       printf '0\n' > "${gdir}/functions/hid.usb0/protocol"
       printf '0\n' > "${gdir}/functions/hid.usb0/subclass"
-      printf '8\n' > "${gdir}/functions/hid.usb0/report_length"
+      printf '9\n' > "${gdir}/functions/hid.usb0/report_length"
       write_hid_report_desc "${gdir}/functions/hid.usb0/report_desc"
       ln -s "${gdir}/functions/hid.usb0" "${gdir}/configs/c.1/hid.usb0"
       ;;
@@ -292,6 +302,13 @@ gadget_up() {
 
       mkdir -p "${gdir}/functions/acm.usb0"
       ln -s "${gdir}/functions/acm.usb0" "${gdir}/configs/c.1/acm.usb0"
+      ;;
+    sslb)
+      mkdir -p "${gdir}/functions/SourceSink.usb0"
+      ln -s "${gdir}/functions/SourceSink.usb0" "${gdir}/configs/c.1/SourceSink.usb0"
+
+      mkdir -p "${gdir}/functions/Loopback.usb0"
+      ln -s "${gdir}/functions/Loopback.usb0" "${gdir}/configs/c.1/Loopback.usb0"
       ;;
   esac
 
@@ -408,7 +425,7 @@ Usage: pl_usb_virt.sh <command> [args...]
 Commands:
   preflight                          Check root privilege, kernel modules (dummy_hcd,
                                      libcomposite, usb_f_printer, ...), ConfigFS, USB/IP, UHID
-  gadget-up <printer|acm|hid|ffs|composite>
+  gadget-up <printer|acm|hid|ffs|composite|sslb>
                                      Create and bind a virtual ConfigFS USB gadget (pid.codes private test VID 0x1209)
   gadget-down [mode|all]             Unbind and cleanly tear down ConfigFS gadget(s)
   usbip-check                        Verify vhci-hcd + usbip/usbipd prerequisites

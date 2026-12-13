@@ -401,6 +401,43 @@ EOF
 
     printf '1\n' > "$STATE_DIR/active"
 
+    # Poll up to 15 seconds (60 * 0.25s) for hostapd + wpa_supplicant association to complete.
+    associated=0
+    tries=0
+    while [ "$tries" -lt 60 ]; do
+        hapd_pid="$(cat "$STATE_DIR/hostapd.pid" 2>/dev/null || echo '')"
+        wpa_pid="$(cat "$STATE_DIR/wpa_supplicant.pid" 2>/dev/null || echo '')"
+        if [ -n "$hapd_pid" ] && ! kill -0 "$hapd_pid" 2>/dev/null; then
+            log_err "hostapd exited prematurely during startup."
+            break
+        fi
+        if [ -n "$wpa_pid" ] && ! kill -0 "$wpa_pid" 2>/dev/null; then
+            log_err "wpa_supplicant exited prematurely during startup."
+            break
+        fi
+        if command -v wpa_cli >/dev/null 2>&1; then
+            if ip netns exec "$NS_STA" wpa_cli -p "$STATE_DIR/wpa_ctrl" -i "$sta_if" status 2>/dev/null | grep -q '^wpa_state=COMPLETED$'; then
+                associated=1
+                break
+            fi
+        else
+            if ip netns exec "$NS_STA" iw dev "$sta_if" link 2>/dev/null | grep -q 'Connected to'; then
+                associated=1
+                break
+            fi
+        fi
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+
+    if [ "$associated" -ne 1 ]; then
+        log_err "Timed out waiting for virtual STA ($sta_if) to associate with AP ($ap_if, SSID='$SSID')."
+        [ -f "$STATE_DIR/hostapd.log" ] && cat "$STATE_DIR/hostapd.log" >&2 || true
+        [ -f "$STATE_DIR/wpa_supplicant.log" ] && cat "$STATE_DIR/wpa_supplicant.log" >&2 || true
+        cmd_remove || true
+        return 1
+    fi
+
     log_info "Isolated virtual Wi-Fi topology active (SSID='$SSID', security=$security)."
     printf 'PL_WIFI_AP_NS=%s\n' "$NS_AP"
     printf 'PL_WIFI_AP_IF=%s\n' "$ap_if"
@@ -477,6 +514,7 @@ cmd_reject_test() {
     state_out="$(ip netns exec "$NS_STA" wpa_cli -p "$STATE_DIR/wpa_ctrl" -i "$sta_if" status)"
     printf '%s\n' "$state_out"
     ip netns exec "$NS_STA" wpa_cli -p "$STATE_DIR/wpa_ctrl" -i "$sta_if" remove_network "$net_id" >/dev/null || true
+    ip netns exec "$NS_STA" wpa_cli -p "$STATE_DIR/wpa_ctrl" -i "$sta_if" select_network 0 >/dev/null 2>&1 || true
     if printf '%s\n' "$state_out" | grep -q 'wpa_state=COMPLETED'; then
         log_err "Unexpected association with mismatched ephemeral PSK!"
         return 1
@@ -519,7 +557,12 @@ cmd_remove() {
 
         loaded_by_us="$(cat "$STATE_DIR/loaded_module" 2>/dev/null || echo 0)"
         if [ "$loaded_by_us" = "1" ] && command -v modprobe >/dev/null 2>&1; then
-            modprobe -r mac80211_hwsim 2>/dev/null || true
+            rm_tries=0
+            while [ -d /sys/module/mac80211_hwsim ] && [ "$rm_tries" -lt 15 ]; do
+                modprobe -r mac80211_hwsim 2>/dev/null && break
+                sleep 0.2
+                rm_tries=$((rm_tries + 1))
+            done
         fi
 
         rm -rf "$STATE_DIR"
