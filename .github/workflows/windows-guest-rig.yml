@@ -1,0 +1,135 @@
+name: "Windows KVM Guest Rig (Server 2025 Eval + Persistent Driver Verifier)"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 0'
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'rigs/windows-guest/**'
+      - '.github/workflows/windows-guest-rig.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-drivers:
+    name: Build & Stage Unsigned pl_vhid Package + Guest Harness (No MS Binaries)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          path: PeripheralLink-Contract
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build Windows Drivers via MSBuild (Release|x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
+      - name: Stage Unsigned pl_vhid Package (stampinf, InfVerif, Inf2Cat; Zero Signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = "$env:RUNNER_TEMP\win-guest-stage"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path "$stageRoot\drivers", "$stageRoot\tools", "$stageRoot\reports" | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$stageRoot\drivers" `
+            -ReportDir "$stageRoot\reports" `
+            -OnlyDrivers pl_vhid `
+            -SkipSigning
+      - name: Compile hosted_driver_load.exe & Enforce Zero Microsoft/Cert Files Staged
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stageRoot = "$env:RUNNER_TEMP\win-guest-stage"
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_guest.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+            "$env:RUNNER_TEMP\pl_contract_wire_guest.obj" `
+            /Fe:"$stageRoot\tools\hosted_driver_load.exe" `
+            /link setupapi.lib newdev.lib cfgmgr32.lib
+          $allowed = @(
+            'drivers\pl_vhid\pl_vhid.cat',
+            'drivers\pl_vhid\pl_vhid.inf',
+            'drivers\pl_vhid\pl_vhid.sys',
+            'tools\hosted_driver_load.exe',
+            'reports\packaging-summary.json',
+            'reports\pl_vhid-packaging.log'
+          )
+          $actual = @(Get-ChildItem -Path $stageRoot -Recurse -File | ForEach-Object {
+            $_.FullName.Substring($stageRoot.Length + 1).Replace('/', '\')
+          } | Sort-Object)
+          Write-Host "Staged artifact files:"
+          $actual | ForEach-Object { Write-Host "  $_" }
+          foreach ($f in $actual) {
+            if ($f -imatch 'signtool|\.(pfx|p12|cer|key)$') {
+              throw "Forbidden Microsoft or certificate binary in stage: $f"
+            }
+            if ($allowed -notcontains $f) {
+              throw "Unexpected staged file: $f"
+            }
+          }
+          foreach ($req in $allowed) {
+            if ($actual -notcontains $req) {
+              throw "Missing required staged file: $req"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-guest-unsigned-stage
+          path: ${{ runner.temp }}\win-guest-stage
+          retention-days: 1
+
+  windows-kvm-guest-verifier:
+    name: Windows Server 2025 Eval Unattended KVM + Persistent Driver Verifier
+    runs-on: ubuntu-24.04
+    needs: build-unsigned-drivers
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-guest-unsigned-stage
+          path: ${{ runner.temp }}/win-guest-stage
+      - name: Run Windows Server 2025 Eval Guest Rig under KVM + Persistent Driver Verifier
+        run: |
+          chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
+          bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \
+            "${{ runner.temp }}/win-guest-stage" \
+            "${{ runner.temp }}/win-guest-results"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-guest-rig-reports
+          path: ${{ runner.temp }}/win-guest-results
+          retention-days: 14

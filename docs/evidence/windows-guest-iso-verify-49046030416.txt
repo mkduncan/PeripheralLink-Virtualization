@@ -1,0 +1,245 @@
+win2025_iso_url=https://go.microsoft.com/fwlink/?linkid=2293312&clcid=0x409&culture=en-us&country=us
+win2025_iso_bytes=6014152704
+win2025_iso_sha256=d0ef4502e350e3c6c53c15b1b3020d38a5ded011bf04998e950720ac8579b23d
+=== efi/boot/bootx64.efi (sha256=b947f569ae201e1f2e420f4da4996848bd656c5cc293366791bfa239cbfe1d61, mode=countersigned-timestamp (2024-08-07T00:57:36+00:00 / epoch 1722992256)) ===
+PE checksum   : 002B1136
+
+
+Signature Index: 0  (Primary Signature)
+
+Message digest algorithm  : SHA256
+Current message digest    : 497DDE9B5EEAA3D97F464310BA8936501C45B43C180C2F25AE4918921170CBBB 
+Calculated message digest : 497DDE9B5EEAA3D97F464310BA8936501C45B43C180C2F25AE4918921170CBBB 
+
+Signer's certificate:
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Serial : 330000045FF3C96C1A7FF7DA1D00000000045F
+		Certificate expiration date:
+			notBefore : Nov 16 19:20:08 2023 GMT
+			notAfter : Nov 14 19:20:08 2024 GMT
+
+Message digest algorithm: SHA256
+
+Authenticated attributes:
+	Microsoft Individual Code Signing purpose
+	Message digest: 4D136CD08C80C6008AB5BA715270B31344A6F2A6E58EBC701FF97D4142CE33C8 
+	URL description: http://www.microsoft.com/windows
+	Text description: Microsoft Windows
+
+Countersignatures:
+	Timestamp time: Aug  7 00:57:36 2024 GMT
+
+CAfile: /mnt/pl-win-guest-2324/ms-roots.pem
+TSA's certificates file: /mnt/pl-win-guest-2324/tsa-roots.pem
+
+Timestamp is not available
+
+Signature verification time: Aug  7 00:57:36 2024 GMT
+Signing certificate chain verified using:
+	------------------
+	Signer #2:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 28CC3A25BFBA44AC449A9B586B4339AA
+		Certificate expiration date:
+			notBefore : Jun 23 21:57:24 2010 GMT
+			notAfter : Jun 23 22:04:01 2035 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 61077656000000000008
+		Certificate expiration date:
+			notBefore : Oct 19 18:41:42 2011 GMT
+			notAfter : Oct 19 18:51:42 2026 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Serial : 330000045FF3C96C1A7FF7DA1D00000000045F
+		Certificate expiration date:
+			notBefore : Nov 16 19:20:08 2023 GMT
+			notAfter : Nov 14 19:20:08 2024 GMT
+
+CRL distribution point: http://www.microsoft.com/pkiops/crl/MicWinProPCA2011_2011-10-19.crl%20
+Connecting to http://www.microsoft.com/pkiops/crl/MicWinProPCA2011_2011-10-19.crl%20
+
+Certificate Revocation List verified using:
+	------------------
+	Signer #2:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 28CC3A25BFBA44AC449A9B586B4339AA
+		Certificate expiration date:
+			notBefore : Jun 23 21:57:24 2010 GMT
+			notAfter : Jun 23 22:04:01 2035 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 61077656000000000008
+		Certificate expiration date:
+			notBefore : Oct 19 18:41:42 2011 GMT
+			notAfter : Oct 19 18:51:42 2026 GMT
+
+	Warning: Ignoring certificate has expired error for CRL validation
+	------------------
+	Signer #1:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 61077656000000000008
+		Certificate expiration date:
+			notBefore : Oct 19 18:41:42 2011 GMT
+			notAfter : Oct 19 18:51:42 2026 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Serial : 330000045FF3C96C1A7FF7DA1D00000000045F
+		Certificate expiration date:
+			notBefore : Nov 16 19:20:08 2023 GMT
+			notAfter : Nov 14 19:20:08 2024 GMT
+
+	Warning: Ignoring certificate has expired error for CRL validation
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Windows Production PCA 2011
+		Serial : 330000045FF3C96C1A7FF7DA1D00000000045F
+		Certificate expiration date:
+			notBefore : Nov 16 19:20:08 2023 GMT
+			notAfter : Nov 14 19:20:08 2024 GMT
+
+Signature CRL verification: ok
+Signature verification: ok
+
+Number of verified signatures: 1
+Succeeded
+=== setup.exe (sha256=72a0bcac2d4de630ad094bfc312bd4431aa5c286c683de7e0650c1675e5fc7c5, mode=countersigned-timestamp (2024-04-01T04:57:03+00:00 / epoch 1711947423)) ===
+PE checksum   : 00024623
+
+
+Signature Index: 0  (Primary Signature)
+
+Message digest algorithm  : SHA256
+Current message digest    : ABD9678DEC057E5C6593C8536C3F4B6F7BA8518048C6102BBB7FD91AA4857E1D 
+Calculated message digest : ABD9678DEC057E5C6593C8536C3F4B6F7BA8518048C6102BBB7FD91AA4857E1D 
+
+Signer's certificate:
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Corporation
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Serial : 330000054E12B90A007B12499900000000054E
+		Certificate expiration date:
+			notBefore : Oct 19 19:50:57 2023 GMT
+			notAfter : Oct 16 19:50:57 2024 GMT
+
+Message digest algorithm: SHA256
+
+Authenticated attributes:
+	Microsoft Individual Code Signing purpose
+	Message digest: EEA045F0BA0CAF391EE1E8AA8143323DE4B5CDBE737B1858311D3D7A54348013 
+	URL description: http://www.microsoft.com/windows
+	Text description: Microsoft Windows
+
+Countersignatures:
+	Timestamp time: Apr  1 04:57:03 2024 GMT
+
+CAfile: /mnt/pl-win-guest-2324/ms-roots.pem
+TSA's certificates file: /mnt/pl-win-guest-2324/tsa-roots.pem
+
+Timestamp is not available
+
+Signature verification time: Apr  1 04:57:03 2024 GMT
+Signing certificate chain verified using:
+	------------------
+	Signer #2:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 28CC3A25BFBA44AC449A9B586B4339AA
+		Certificate expiration date:
+			notBefore : Jun 23 21:57:24 2010 GMT
+			notAfter : Jun 23 22:04:01 2035 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 610C524C000000000003
+		Certificate expiration date:
+			notBefore : Jul  6 20:40:17 2010 GMT
+			notAfter : Jul  6 20:50:17 2025 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Corporation
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Serial : 330000054E12B90A007B12499900000000054E
+		Certificate expiration date:
+			notBefore : Oct 19 19:50:57 2023 GMT
+			notAfter : Oct 16 19:50:57 2024 GMT
+
+CRL distribution point: http://crl.microsoft.com/pki/crl/products/MicCodSigPCA_2010-07-06.crl
+Connecting to http://crl.microsoft.com/pki/crl/products/MicCodSigPCA_2010-07-06.crl
+
+Certificate Revocation List verified using:
+	------------------
+	Signer #2:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 28CC3A25BFBA44AC449A9B586B4339AA
+		Certificate expiration date:
+			notBefore : Jun 23 21:57:24 2010 GMT
+			notAfter : Jun 23 22:04:01 2035 GMT
+
+	------------------
+	Signer #1:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 610C524C000000000003
+		Certificate expiration date:
+			notBefore : Jul  6 20:40:17 2010 GMT
+			notAfter : Jul  6 20:50:17 2025 GMT
+
+	Warning: Ignoring certificate has expired error for CRL validation
+	------------------
+	Signer #1:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Root Certificate Authority 2010
+		Serial : 610C524C000000000003
+		Certificate expiration date:
+			notBefore : Jul  6 20:40:17 2010 GMT
+			notAfter : Jul  6 20:50:17 2025 GMT
+
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Corporation
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Serial : 330000054E12B90A007B12499900000000054E
+		Certificate expiration date:
+			notBefore : Oct 19 19:50:57 2023 GMT
+			notAfter : Oct 16 19:50:57 2024 GMT
+
+	Warning: Ignoring certificate has expired error for CRL validation
+	------------------
+	Signer #0:
+		Subject: /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Corporation
+		Issuer : /C=US/ST=Washington/L=Redmond/O=Microsoft Corporation/CN=Microsoft Code Signing PCA 2010
+		Serial : 330000054E12B90A007B12499900000000054E
+		Certificate expiration date:
+			notBefore : Oct 19 19:50:57 2023 GMT
+			notAfter : Oct 16 19:50:57 2024 GMT
+
+Signature CRL verification: ok
+Signature verification: ok
+
+Number of verified signatures: 1
+Succeeded
