@@ -846,6 +846,7 @@ typedef struct _PL_VHID_WDF_CTX {
     WDFSPINLOCK      Lock;
     WDFWAITLOCK      VhfLifecycleLock;
     WDFQUEUE         PollQueue;
+    BOOLEAN          PollQueueActive;
     VHFHANDLE        VhfHandle;
     BOOLEAN          VhfDeleting;
     BOOLEAN          InD0;
@@ -934,8 +935,16 @@ static ULONG PlVHidCancelPollRequests(_In_ PPL_VHID_WDF_CTX ctx,
     WDFREQUEST req = NULL;
     WDFREQUEST prevReq = NULL;
     ULONG cancelled = 0u;
+    BOOLEAN queueActive = FALSE;
 
-    if (ctx->PollQueue == NULL) {
+    if (ctx->PollQueue == NULL || ctx->Lock == NULL) {
+        return 0u;
+    }
+
+    WdfSpinLockAcquire(ctx->Lock);
+    queueActive = ctx->PollQueueActive;
+    WdfSpinLockRelease(ctx->Lock);
+    if (!queueActive) {
         return 0u;
     }
 
@@ -981,7 +990,7 @@ static ULONG PlVHidCancelPollRequests(_In_ PPL_VHID_WDF_CTX ctx,
 static VOID PlVHidDrainPollQueue(_In_ WDFDEVICE Device) {
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(Device);
 
-    if (ctx->PollQueue == NULL || ctx->Core == NULL) {
+    if (ctx->PollQueue == NULL || ctx->Core == NULL || ctx->Lock == NULL) {
         return;
     }
 
@@ -989,7 +998,17 @@ static VOID PlVHidDrainPollQueue(_In_ WDFDEVICE Device) {
         WDFREQUEST req = NULL;
         PVOID outBuf = NULL;
         size_t outLen = 0u;
-        NTSTATUS st = WdfIoQueueRetrieveNextRequest(ctx->PollQueue, &req);
+        BOOLEAN queueActive = FALSE;
+        NTSTATUS st;
+
+        WdfSpinLockAcquire(ctx->Lock);
+        queueActive = ctx->PollQueueActive;
+        WdfSpinLockRelease(ctx->Lock);
+        if (!queueActive) {
+            break;
+        }
+
+        st = WdfIoQueueRetrieveNextRequest(ctx->PollQueue, &req);
         if (!NT_SUCCESS(st) || req == NULL) {
             break;
         }
@@ -1025,7 +1044,7 @@ static VOID PlVHidDrainPollQueue(_In_ WDFDEVICE Device) {
         } else {
             /* Queue emptied concurrently: requeue or cancel cleanly */
             WdfSpinLockAcquire(ctx->Lock);
-            if (ctx->Core != NULL && !ctx->Core->surprise_removed && ctx->Core->event_count == 0u) {
+            if (ctx->Core != NULL && !ctx->Core->surprise_removed && ctx->PollQueueActive && ctx->Core->event_count == 0u) {
                 st = WdfRequestForwardToIoQueue(req, ctx->PollQueue);
                 WdfSpinLockRelease(ctx->Lock);
                 if (!NT_SUCCESS(st)) {
@@ -1674,7 +1693,7 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             PlContractStatus cst = PL_CSTATUS_DEVICE_REMOVED;
 
             WdfSpinLockAcquire(ctx->Lock);
-            if (ctx->Core == NULL) {
+            if (ctx->Core == NULL || !ctx->PollQueueActive) {
                 WdfSpinLockRelease(ctx->Lock);
                 WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_REMOVED, 0u);
                 return;
@@ -1790,6 +1809,11 @@ static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(Device);
 
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->PollQueueActive = FALSE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
     if (ctx->PollQueue != NULL) {
         WdfIoQueuePurgeSynchronously(ctx->PollQueue);
     }
@@ -1808,6 +1832,7 @@ static NTSTATUS EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previo
         ctx->InD0 = TRUE;
         if (ctx->Core != NULL && !ctx->Core->surprise_removed) {
             ctx->Core->started = true;
+            ctx->PollQueueActive = TRUE;
         }
         WdfSpinLockRelease(ctx->Lock);
     }
@@ -1826,6 +1851,9 @@ static NTSTATUS EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetS
     if (ctx->Lock != NULL) {
         WdfSpinLockAcquire(ctx->Lock);
         ctx->InD0 = FALSE;
+        if (TargetState == WdfPowerDeviceD3Final) {
+            ctx->PollQueueActive = FALSE;
+        }
         WdfSpinLockRelease(ctx->Lock);
     }
     if (ctx->PollQueue != NULL && TargetState == WdfPowerDeviceD3Final) {
@@ -1854,9 +1882,10 @@ _Use_decl_annotations_
 static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(Device);
 
-    if (ctx->Lock != NULL && ctx->Core != NULL) {
+    if (ctx->Lock != NULL) {
         WdfSpinLockAcquire(ctx->Lock);
-        if (!ctx->Core->surprise_removed) {
+        ctx->PollQueueActive = FALSE;
+        if (ctx->Core != NULL && !ctx->Core->surprise_removed) {
             pl_vhid_core_surprise_remove(ctx->Core);
         }
         WdfSpinLockRelease(ctx->Lock);
@@ -1880,9 +1909,18 @@ static VOID EvtDeviceCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(device);
 
-    if (ctx->PollQueue != NULL) {
-        WdfIoQueuePurge(ctx->PollQueue, WDF_NO_EVENT_CALLBACK, WDF_NO_CONTEXT);
+    /*
+     * Child objects (PollQueue, default queue) are already disposed by KMDF
+     * before the parent's EvtCleanupCallback runs; clear our handle without
+     * calling queue methods. Lock & VhfLifecycleLock are parented to WDFDRIVER
+     * so they stay valid here and are deleted in EvtDeviceDestroy.
+     */
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->PollQueueActive = FALSE;
+        WdfSpinLockRelease(ctx->Lock);
     }
+    ctx->PollQueue = NULL;
     if (ctx->Lock != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         if (ctx->VhfLifecycleLock != NULL) {
             WdfWaitLockAcquire(ctx->VhfLifecycleLock, NULL);
@@ -1900,8 +1938,18 @@ static VOID EvtDeviceDestroy(WDFOBJECT DeviceObject) {
     PPL_VHID_WDF_CTX ctx = PlVHidGetContext(device);
     PlVHidCoreState* coreToFree =
         (PlVHidCoreState*)InterlockedExchangePointer((PVOID volatile*)&ctx->Core, NULL);
+    WDFWAITLOCK waitLock =
+        (WDFWAITLOCK)InterlockedExchangePointer((PVOID volatile*)&ctx->VhfLifecycleLock, NULL);
+    WDFSPINLOCK spinLock =
+        (WDFSPINLOCK)InterlockedExchangePointer((PVOID volatile*)&ctx->Lock, NULL);
     if (coreToFree != NULL) {
         ExFreePoolWithTag(coreToFree, PL_VHID_POOL_TAG);
+    }
+    if (waitLock != NULL) {
+        WdfObjectDelete(waitLock);
+    }
+    if (spinLock != NULL) {
+        WdfObjectDelete(spinLock);
     }
 }
 
@@ -1950,6 +1998,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->Lock = NULL;
     ctx->VhfLifecycleLock = NULL;
     ctx->PollQueue = NULL;
+    ctx->PollQueueActive = FALSE;
     ctx->VhfHandle = NULL;
     ctx->VhfDeleting = FALSE;
     ctx->InD0 = FALSE;
@@ -1966,22 +2015,13 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     pl_vhid_core_init(core, 1u);
     ctx->Core = core;
 
-    {
-        WDF_OBJECT_ATTRIBUTES lockAttrs;
-        WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
-        lockAttrs.ParentObject = device;
-        status = WdfSpinLockCreate(&lockAttrs, &ctx->Lock);
-    }
+    /* Parent locks to WDFDRIVER (default parent) so they outlive child disposal and remain valid in EvtDeviceCleanup. */
+    status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->Lock);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    {
-        WDF_OBJECT_ATTRIBUTES waitAttrs;
-        WDF_OBJECT_ATTRIBUTES_INIT(&waitAttrs);
-        waitAttrs.ParentObject = device;
-        status = WdfWaitLockCreate(&waitAttrs, &ctx->VhfLifecycleLock);
-    }
+    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ctx->VhfLifecycleLock);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -1997,6 +2037,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(status)) {
         return status;
     }
+    ctx->PollQueueActive = TRUE;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
     qCfg.PowerManaged = WdfFalse;

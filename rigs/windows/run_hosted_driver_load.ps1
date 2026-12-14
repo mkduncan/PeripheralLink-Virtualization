@@ -82,6 +82,7 @@ function Invoke-HarnessStep([string[]]$ArgList, [int]$TimeoutSec = 120) {
     $argStr = ($fullArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
     $seenCount = if (Test-Path $tracePath) { @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue).Count } else { 0 }
     $p = Start-Process -FilePath $HarnessExe -ArgumentList $argStr -NoNewWindow -PassThru -RedirectStandardOutput $stdOutFile -RedirectStandardError $stdErrFile
+    [void]$p.Handle
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
     while (-not $p.WaitForExit(1000)) {
         if (Test-Path $tracePath) {
@@ -104,6 +105,7 @@ function Invoke-HarnessStep([string[]]$ArgList, [int]$TimeoutSec = 120) {
             throw "hosted_driver_load timed out after ${TimeoutSec}s (args=$($ArgList -join ' '))"
         }
     }
+    $p.WaitForExit()
     if (Test-Path $tracePath) {
         $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
         while ($seenCount -lt $lines.Count) {
@@ -118,7 +120,7 @@ function Invoke-HarnessStep([string[]]$ArgList, [int]$TimeoutSec = 120) {
         if ($errTxt) { $outTxt += "`n" + $errTxt }
     }
     Remove-Item -Force -ErrorAction SilentlyContinue $stdOutFile, $stdErrFile
-    return [PSCustomObject]@{ ExitCode = $p.ExitCode; Output = $outTxt }
+    return [PSCustomObject]@{ ExitCode = [int]$p.ExitCode; Output = $outTxt }
 }
 
 function Begin-Step([string]$name) {
