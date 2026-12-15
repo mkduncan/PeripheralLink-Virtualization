@@ -1,0 +1,156 @@
+[+31ms] install_and_test_enter:pl_vhid
+[+296ms] vhid:ping
+[+296ms] vhid:vendor8b:set
+[+296ms] vhid:vendor8b:find
+[+296ms] vhid:vendor8b:in
+[+343ms] vendor8b:hidd_get_in_enter
+[+343ms] vendor8b:hidd_get_in_exit ok=1 err=0
+[+343ms] vhid:vendor8b:out1
+[+390ms] vhid:vendor8b:out2_sync
+[+390ms] vhid:vendor8b:feat
+[+406ms] vendor8b:hidd_get_feat_enter
+[+406ms] vendor8b:hidd_get_feat_exit ok=1 err=0
+[+406ms] vendor8b:hidd_set_feat_enter
+[+406ms] vendor8b:hidd_set_feat_exit ok=1 err=0
+[+406ms] vhid:vendor8b:close
+[+406ms] vendor8b:close_async_enter
+[+406ms] vendor8b:close_async_exit
+[+406ms] vendor8b:close_sync_enter
+[+406ms] vendor8b:close_sync_exit
+[+406ms] vhid:vendor32b:set
+[+406ms] vhid:vendor32b:find
+[+562ms] vhid:vendor32b:in
+[+609ms] vendor32b:hidd_get_in_enter
+[+609ms] vendor32b:hidd_get_in_exit ok=1 err=0
+[+625ms] vhid:vendor32b:out1
+[+656ms] vhid:vendor32b:out2_sync
+[+671ms] vhid:vendor32b:feat
+[+671ms] vendor32b:hidd_get_feat_enter
+[+671ms] vendor32b:hidd_get_feat_exit ok=1 err=0
+[+671ms] vendor32b:hidd_set_feat_enter
+[+671ms] vendor32b:hidd_set_feat_exit ok=1 err=0
+[+671ms] vhid:vendor32b:close
+[+671ms] vendor32b:close_async_enter
+[+671ms] vendor32b:close_async_exit
+[+671ms] vendor32b:close_sync_enter
+[+671ms] vendor32b:close_sync_exit
+[+671ms] vhid:gamepad:set
+[+671ms] vhid:gamepad:find
+[+828ms] vhid:gamepad:in
+[+875ms] gamepad:hidd_get_in_enter
+[+875ms] gamepad:hidd_get_in_exit ok=1 err=0
+[+875ms] vhid:gamepad:out1
+[+921ms] vhid:gamepad:out2_sync
+[+921ms] vhid:gamepad:feat
+[+921ms] gamepad:hidd_get_feat_enter
+[+921ms] gamepad:hidd_get_feat_exit ok=1 err=0
+[+921ms] gamepad:hidd_set_feat_enter
+[+921ms] gamepad:hidd_set_feat_exit ok=1 err=0
+[+921ms] vhid:gamepad:close
+[+921ms] gamepad:close_async_enter
+[+921ms] gamepad:close_async_exit
+[+921ms] gamepad:close_sync_enter
+[+921ms] gamepad:close_sync_exit
+[+921ms] vhid:restore_p1
+[+1093ms] vhid:fault
+[+1093ms] vhid:4a_cancelioex
+[+1156ms] vhid:4b_cancelall
+[+1203ms] vhid:4c_plopcancel
+[+1265ms] vhid:4d_cleanup
+[+1312ms] 4d_close_ctl2_enter
+[+1312ms] 4d_close_ctl2_exit
+[+1312ms] vhid:5_surprise
+[+1375ms] vhid:5_stale
+[+1375ms] vhid:5_hid_gone
+[+1390ms] 5_close_ctl_enter
+[+1406ms] 5_close_ctl_exit
+[+1718ms] vhid:5_restart
+[+1718ms] restart_devnode_enter
+[+1718ms] restart_devnode_disable_attempt=0 prob=43 st=25175041
+[+1984ms] restart_devnode_enable
+[+2265ms] restart_devnode_started_attempt=1
+[+2265ms] vhid:5_hid2
+[+2265ms] vhid:5_hello2
+[+2265ms] final_close_ctl_enter
+[+2265ms] final_close_ctl_exit
+[+2265ms] install_and_test_after_tests:all_3_personalities_hid_roundtrip_poll_cancel_cleanup_surprise_remove_ok
+[+0ms] test_only_enter:pl_vhid
+[+0ms] vhid:ping
+[+0ms] vhid:vendor8b:set
+[+0ms] vhid:vendor8b:find
+[+0ms] vhid:vendor8b:in
+[+47ms] vendor8b:hidd_get_in_enter
+[+47ms] vendor8b:hidd_get_in_exit ok=1 err=0
+[+47ms] vhid:vendor8b:out1
+[+94ms] vhid:vendor8b:out2_sync
+[+94ms] vhid:vendor8b:feat
+[+94ms] vendor8b:hidd_get_feat_enter
+[+94ms] vendor8b:hidd_get_feat_exit ok=1 err=0
+[+94ms] vendor8b:hidd_set_feat_enter
+[+94ms] vendor8b:hidd_set_feat_exit ok=1 err=0
+[+94ms] vhid:vendor8b:close
+[+94ms] vendor8b:close_async_enter
+[+94ms] vendor8b:close_async_exit
+[+94ms] vendor8b:close_sync_enter
+[+94ms] vendor8b:close_sync_exit
+[+94ms] vhid:vendor32b:set
+[+110ms] vhid:vendor32b:find
+[+250ms] vhid:vendor32b:in
+[+313ms] vendor32b:hidd_get_in_enter
+[+313ms] vendor32b:hidd_get_in_exit ok=1 err=0
+[+313ms] vhid:vendor32b:out1
+[+360ms] vhid:vendor32b:out2_sync
+[+360ms] vhid:vendor32b:feat
+[+360ms] vendor32b:hidd_get_feat_enter
+[+360ms] vendor32b:hidd_get_feat_exit ok=1 err=0
+[+360ms] vendor32b:hidd_set_feat_enter
+[+360ms] vendor32b:hidd_set_feat_exit ok=1 err=0
+[+360ms] vhid:vendor32b:close
+[+360ms] vendor32b:close_async_enter
+[+360ms] vendor32b:close_async_exit
+[+360ms] vendor32b:close_sync_enter
+[+360ms] vendor32b:close_sync_exit
+[+360ms] vhid:gamepad:set
+[+375ms] vhid:gamepad:find
+[+531ms] vhid:gamepad:in
+[+578ms] gamepad:hidd_get_in_enter
+[+578ms] gamepad:hidd_get_in_exit ok=1 err=0
+[+578ms] vhid:gamepad:out1
+[+641ms] vhid:gamepad:out2_sync
+[+641ms] vhid:gamepad:feat
+[+641ms] gamepad:hidd_get_feat_enter
+[+641ms] gamepad:hidd_get_feat_exit ok=1 err=0
+[+641ms] gamepad:hidd_set_feat_enter
+[+641ms] gamepad:hidd_set_feat_exit ok=1 err=0
+[+641ms] vhid:gamepad:close
+[+641ms] gamepad:close_async_enter
+[+641ms] gamepad:close_async_exit
+[+641ms] gamepad:close_sync_enter
+[+656ms] gamepad:close_sync_exit
+[+656ms] vhid:restore_p1
+[+813ms] vhid:fault
+[+813ms] vhid:4a_cancelioex
+[+875ms] vhid:4b_cancelall
+[+922ms] vhid:4c_plopcancel
+[+969ms] vhid:4d_cleanup
+[+1031ms] 4d_close_ctl2_enter
+[+1031ms] 4d_close_ctl2_exit
+[+1031ms] vhid:5_surprise
+[+1078ms] vhid:5_stale
+[+1078ms] vhid:5_hid_gone
+[+1094ms] 5_close_ctl_enter
+[+1094ms] 5_close_ctl_exit
+[+1406ms] vhid:5_restart
+[+1406ms] restart_devnode_enter
+[+1406ms] restart_devnode_disable_attempt=0 prob=43 st=25175041
+[+1656ms] restart_devnode_enable
+[+1938ms] restart_devnode_started_attempt=1
+[+1938ms] vhid:5_hid2
+[+1938ms] vhid:5_hello2
+[+1938ms] final_close_ctl_enter
+[+1938ms] final_close_ctl_exit
+[+0ms] remove_enter:pl_vhid
+[+16ms] remove_di_uninstall_call:ROOT\PERIPHERALLINK_VHID\0000
+[+188ms] remove_di_uninstall_ret=true
+[+188ms] remove_no_more_devnode
+[+188ms] remove_exit
