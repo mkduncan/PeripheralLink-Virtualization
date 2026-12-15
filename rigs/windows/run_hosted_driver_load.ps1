@@ -71,6 +71,58 @@ $certRemovedRoot = $false
 $certRemovedTrustedPublisher = $false
 $umdfRestartedForVerifier = $false
 
+function Invoke-HarnessStep([string[]]$ArgList, [int]$TimeoutSec = 120) {
+    $tracePath = Join-Path $ReportDir "harness-trace.txt"
+    $stdOutFile = Join-Path $ReportDir "harness-stdout.tmp"
+    $stdErrFile = Join-Path $ReportDir "harness-stderr.tmp"
+    foreach ($tf in @($stdOutFile, $stdErrFile)) {
+        if (Test-Path $tf) { Remove-Item -Force $tf -ErrorAction SilentlyContinue }
+    }
+    $fullArgs = @($ArgList) + @("--trace-file", $tracePath)
+    $argStr = ($fullArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+    $seenCount = if (Test-Path $tracePath) { @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue).Count } else { 0 }
+    $p = Start-Process -FilePath $HarnessExe -ArgumentList $argStr -NoNewWindow -PassThru -RedirectStandardOutput $stdOutFile -RedirectStandardError $stdErrFile
+    [void]$p.Handle
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    while (-not $p.WaitForExit(1000)) {
+        if (Test-Path $tracePath) {
+            $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
+            while ($seenCount -lt $lines.Count) {
+                Write-Host ("  [trace] " + $lines[$seenCount])
+                $seenCount++
+            }
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            if (Test-Path $tracePath) {
+                $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
+                while ($seenCount -lt $lines.Count) {
+                    Write-Host ("  [trace] " + $lines[$seenCount])
+                    $seenCount++
+                }
+            }
+            Write-Host "ERROR: hosted_driver_load timed out after ${TimeoutSec}s; attempting Stop-Process..."
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+            throw "hosted_driver_load timed out after ${TimeoutSec}s (args=$($ArgList -join ' '))"
+        }
+    }
+    $p.WaitForExit()
+    if (Test-Path $tracePath) {
+        $lines = @(Get-Content -Path $tracePath -ErrorAction SilentlyContinue)
+        while ($seenCount -lt $lines.Count) {
+            Write-Host ("  [trace] " + $lines[$seenCount])
+            $seenCount++
+        }
+    }
+    $outTxt = ""
+    if (Test-Path $stdOutFile) { $outTxt += (Get-Content -Raw $stdOutFile -ErrorAction SilentlyContinue) }
+    if (Test-Path $stdErrFile) {
+        $errTxt = Get-Content -Raw $stdErrFile -ErrorAction SilentlyContinue
+        if ($errTxt) { $outTxt += "`n" + $errTxt }
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $stdOutFile, $stdErrFile
+    return [PSCustomObject]@{ ExitCode = [int]$p.ExitCode; Output = $outTxt }
+}
+
 function Begin-Step([string]$name) {
     Write-Host ("[{0}] PL_STEP_BEGIN {1}" -f ([DateTime]::UtcNow.ToString("o")), $name)
 }
@@ -189,8 +241,9 @@ try {
 
     # 5. Create root devnode, bind driver, verify started, exercise IOCTLs
     Begin-Step "install_and_test_driver"
-    $installOut = (& $HarnessExe --install-and-test --driver $DriverName --inf $infPath 2>&1 | Out-String)
-    $installExit = $LASTEXITCODE
+    $installRes = Invoke-HarnessStep @("--install-and-test", "--driver", $DriverName, "--inf", $infPath) 120
+    $installOut = $installRes.Output
+    $installExit = $installRes.ExitCode
     Write-Host "hosted_driver_load (--install-and-test) exit=$installExit output=$installOut"
     $trimmedInstall = $installOut.Trim()
     if ($trimmedInstall.StartsWith("{")) {
@@ -276,8 +329,9 @@ try {
 
     if ($Kind -eq "kmdf") {
         Begin-Step "retest_and_query_verifier"
-        $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
-        $retestExit = $LASTEXITCODE
+        $retestRes = Invoke-HarnessStep @("--test-only", "--driver", $DriverName) 120
+        $retestOut = $retestRes.Output
+        $retestExit = $retestRes.ExitCode
         Write-Host "hosted_driver_load (--test-only) exit=$retestExit output=$retestOut"
         $retestTrim = $retestOut.Trim()
         if ($retestTrim.StartsWith("{")) {
@@ -311,9 +365,11 @@ try {
 finally {
     Begin-Step "remove_devnode"
     try {
-        $rmOut = (& $HarnessExe --remove --driver $DriverName 2>&1 | Out-String)
-        Write-Host "hosted_driver_load --remove: $($rmOut.Trim())"
-    } catch {}
+        $rmRes = Invoke-HarnessStep @("--remove", "--driver", $DriverName) 120
+        Write-Host "hosted_driver_load --remove: $($rmRes.Output.Trim())"
+    } catch {
+        Write-Host "hosted_driver_load --remove ERROR: $($_.Exception.Message)"
+    }
     End-Step "remove_devnode"
 
     if ($Kind -eq "kmdf") {
