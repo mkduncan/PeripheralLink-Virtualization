@@ -1,0 +1,77 @@
+=== PeripheralLink In-Guest Crash Dump Text Analysis (stage3-prior) ===
+UTC: 2026-12-18T21:43:29.5892386Z
+Driver: pl_vhid (isUmdf=False)
+DumpCount: 1
+
+=== Windows System BugCheck / Kernel-Power Events ===
+2026-12-18T21:43:03.7865509+00:00 Id=1001 Microsoft-Windows-WER-SystemErrorReporting: The computer has rebooted from a bugcheck.  The bugcheck was: 0x00000080 (0x00000000004f4454, 0x0000000000000030, 0x0000000000000000, 0x0000000000000000). A dump was saved in: C:\WINDOWS\Minidump\121826-3578-01.dmp. Report Id: 15e0e778-96ac-499f-b604-c02cbfb9234d.
+2026-12-18T21:43:01.8665635+00:00 Id=41 Microsoft-Windows-Kernel-Power: BugcheckCode=0x80 P1=0x4F4454 P2=0x30 P3=0x0 P4=0x0 | The system has rebooted without cleanly shutting down first. This error could be caused if the system stopped responding, crashed, or lost power unexpectedly.
+
+--- Dump: 121826-3578-01.dmp | Bytes: 369438 | LastWriteUtc: 2026-12-18T21:43:02.9355994Z | SHA256: 70954AB29717B98EBE4F012843B1AD5F7BA8C846B4216E3DB8809769E8B91966 ---
+HeaderMagic(8B): 'PAGEDU64' (read 128 bytes)
+PAGEDU64 Major=15 Minor=26100 BugCheck=0x00000080 P1=0x00000000004F4454 P2=0x0000000000000030 P3=0x0000000000000000 P4=0x0000000000000000
+cdb.exe path=C:\pl_tools\dbg\cdb.exe exit=0:
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+
+   EnableRedirectToV8JsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.000 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.000 seconds
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 0
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+
+Microsoft (R) Windows Debugger Version 10.0.26100.1742 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+
+Loading Dump File [C:\WINDOWS\Minidump\121826-3578-01.dmp]
+Mini Kernel Dump File: Only registers and stack trace are available
+
+Symbol search path is: srv*
+Executable search path is: 
+Windows 10 Kernel Version 26100 MP (4 procs) Free x64
+Product: Server, suite: TerminalServer DataCenter SingleUserTS
+Kernel base = 0xfffff803`905d0000 PsLoadedModuleList = 0xfffff803`914c4770
+Debug session time: Fri Dec 18 21:41:27.255 2026 (UTC + 0:00)
+System Uptime: 0 days 0:00:29.094
+Loading Kernel Symbols
+...............................................................
+................................................................
+......................
+Loading User Symbols
+
+Loading unloaded module list
+........
+
+************* Symbol Loading Error Summary **************
+Module name            Error
+ntkrnlmp               The system cannot find the file specified
+
+You can troubleshoot most symbol related issues by turning on symbol loading diagnostics (!sym noisy) and repeating the command that caused symbols to be loaded.
+You should also verify that your symbol search path (.sympath) is correct.
+For analysis of this file, run !analyze -v
+0: kd> cdb: Reading initial command '.lastevent;k;!analyze -v;q'
+Last event: Break instruction exception - code 80000003 (first/second chance not available)
+  debugger time: Fri Dec 18 21:43:30.360 2026 (UTC + 0:00)
+Child-SP          RetAddr               Call Site
+fffff803`2243bb48 00000000`00000000     nt!KeBugCheckEx
+analyze is not extension gallery command
+No export analyze found
+quit:
+
+Raw dump removed from guest after text extraction: True
+
