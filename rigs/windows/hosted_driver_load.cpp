@@ -3284,16 +3284,19 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                 SP_DEVINFO_DATA d{};
                 d.cbSize = sizeof(d);
                 for (DWORD i = 0; SetupDiEnumDeviceInfo(hAll, i, &d); ++i) {
-                    wchar_t idB[MAX_DEVICE_ID_LEN]{}, svcB[128]{};
+                    wchar_t idB[MAX_DEVICE_ID_LEN]{}, svcB[128]{}, descB[256]{};
                     if (CM_Get_Device_IDW(d.DevInst, idB, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
                         std::wstring idU = to_upper_w(idB);
                         if (idU.find(L"1209") != std::wstring::npos || idU.find(L"0000") != std::wstring::npos) {
                             (void)SetupDiGetDeviceRegistryPropertyW(hAll, &d, SPDRP_SERVICE, nullptr,
                                                                     reinterpret_cast<PBYTE>(svcB), sizeof(svcB), nullptr);
+                            (void)SetupDiGetDeviceRegistryPropertyW(hAll, &d, SPDRP_DEVICEDESC, nullptr,
+                                                                    reinterpret_cast<PBYTE>(descB), sizeof(descB), nullptr);
                             ULONG ds = 0, dp = 0;
                             (void)CM_Get_DevNode_Status(&ds, &dp, d.DevInst, 0);
                             trace_log(std::string("vusb:usb_node id=") + utf8_from_wide(idB) +
-                                      " svc=" + utf8_from_wide(svcB) + " prob=" + std::to_string(dp));
+                                      " svc=" + utf8_from_wide(svcB) + " prob=" + std::to_string(dp) +
+                                      " desc=" + utf8_from_wide(descB));
                         }
                     }
                 }

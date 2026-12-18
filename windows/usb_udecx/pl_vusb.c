@@ -2536,7 +2536,6 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     uint8_t devDescCopy[18];
     uint8_t cfgDescCopy[PL_VUSB_MAX_CONFIG_DESC];
     uint8_t strBuf[128];
-    uint8_t bosCopy[PL_VUSB_BOS_DESC_SIZE];
     PlVUsbPersonality personality = PL_VUSB_PERSONALITY_NONE;
     size_t cfgDescLen = 0u;
     PUDECXUSBDEVICE_INIT devInit = NULL;
@@ -2580,10 +2579,9 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     if (NT_SUCCESS(status)) {
         status = UdecxUsbDeviceInitAddDescriptor(devInit, cfgDescCopy, (USHORT)cfgDescLen);
     }
-    if (NT_SUCCESS(status) && personality == PL_VUSB_PERSONALITY_VENDOR_BULK) {
-        memcpy(bosCopy, kMsOs20BosDesc, sizeof(bosCopy));
-        status = UdecxUsbDeviceInitAddDescriptor(devInit, bosCopy, (USHORT)sizeof(bosCopy));
-    }
+    /* Do not cache BOS (0x0F) via UdecxUsbDeviceInitAddDescriptor on Full-Speed UdeCx;
+     * let udecx.sys forward GET_DESCRIPTOR(BOS) and MS OS 2.0 vendor requests to EP0
+     * (matching how udecx.sys forwards uncached string 0xEE and how usbip-win2 operates). */
     if (NT_SUCCESS(status)) {
         strBuf[0] = 4u; strBuf[1] = 0x03u; strBuf[2] = 0x09u; strBuf[3] = 0x04u;
         status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, 4u, 0u);
