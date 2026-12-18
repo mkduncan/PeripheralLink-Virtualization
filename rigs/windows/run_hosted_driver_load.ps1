@@ -243,7 +243,15 @@ try {
     End-Step "pnputil_add_driver"
 
     if ($DriverName -eq "pl_vusb") {
-        try { & wevtutil.exe sl "Microsoft-Windows-USB-USBHUB3/Analytic" /e:true /q:true 2>$null | Out-Null } catch {}
+        try {
+            $hubEtl = Join-Path $env:TEMP "pl_usbhub3.etl"
+            if (Test-Path $hubEtl) { Remove-Item -Force $hubEtl -ErrorAction SilentlyContinue }
+            & logman.exe stop pl_usbhub3 -ets 2>$null | Out-Null
+            $lmOut = (& logman.exe start pl_usbhub3 -p Microsoft-Windows-USB-USBHUB3 0xffffffffffffffff 0xff -o $hubEtl -ets 2>&1 | Out-String).Trim()
+            Write-Host "logman start pl_usbhub3: $lmOut"
+        } catch {
+            Write-Host "logman start pl_usbhub3 failed: $($_.Exception.Message)"
+        }
     }
 
     # 5. Create root devnode, bind driver, verify started, exercise IOCTLs
@@ -582,16 +590,36 @@ foreach ($logName in $logSources) {
 Set-Content -Path (Join-Path $ReportDir "driver-events.txt") -Value ($evLines -join "`r`n") -Encoding UTF8
 if ($DriverName -eq "pl_vusb") {
     try {
-        & wevtutil.exe sl "Microsoft-Windows-USB-USBHUB3/Analytic" /e:false /q:true 2>$null | Out-Null
-        $hubEtl = "$env:SystemRoot\System32\Winevt\Logs\Microsoft-Windows-USB-USBHUB3%4Analytic.etl"
+        $hubEtl = Join-Path $env:TEMP "pl_usbhub3.etl"
+        & logman.exe stop pl_usbhub3 -ets 2>$null | Out-Null
         if (Test-Path $hubEtl) {
-            $hubEvs = Get-WinEvent -Path $hubEtl -Oldest -ErrorAction SilentlyContinue |
-                Where-Object { $_.Message -match '1209|Invalid|Fail|BOS|Configuration|Error|Warn|Descriptor|0006|Port' } |
-                Select-Object -Last 200 |
-                ForEach-Object { "$($_.TimeCreated.ToString('o')) Id=$($_.Id) $($_.Message)" }
-            Set-Content -Path (Join-Path $ReportDir "usbhub3-events.txt") -Value ($hubEvs -join "`r`n") -Encoding UTF8
+            $allHub = @(Get-WinEvent -Path $hubEtl -Oldest -ErrorAction SilentlyContinue)
+            Write-Host "usbhub3 ETW events captured: $($allHub.Count)"
+            $hubLines = New-Object System.Collections.Generic.List[string]
+            foreach ($ev in $allHub) {
+                $msg = if ($ev.Message) { $ev.Message -replace '\r?\n', ' ' } else { "" }
+                $isKey = ($ev.Level -le 3) -or ($msg -match '1209|Invalid|Fail|Validat|BOS|Configuration|Error|Warn|Descriptor|0006|MS OS|Enum|Reset|Port')
+                if ($isKey) {
+                    $hubLines.Add(("{0:o} Id={1} Lvl={2} {3}" -f $ev.TimeCreated, $ev.Id, $ev.Level, $msg))
+                    if ($msg -match 'Validat|Invalid|Fail|BOS|MS OS|0006' -or $ev.Level -le 2) {
+                        $hubLines.Add("  XML: " + ($ev.ToXml() -replace '\r?\n', ' '))
+                    }
+                }
+            }
+            if ($hubLines.Count -eq 0 -and $allHub.Count -gt 0) {
+                foreach ($ev in ($allHub | Select-Object -Last 100)) {
+                    $hubLines.Add(("{0:o} Id={1} Lvl={2} {3}" -f $ev.TimeCreated, $ev.Id, $ev.Level, ($ev.Message -replace '\r?\n', ' ')))
+                }
+            }
+            $tail = $hubLines | Select-Object -Last 400
+            Set-Content -Path (Join-Path $ReportDir "usbhub3-events.txt") -Value ($tail -join "`r`n") -Encoding UTF8
+            Remove-Item -Force $hubEtl -ErrorAction SilentlyContinue
+        } else {
+            Write-Host "usbhub3 ETW file missing: $hubEtl"
         }
-    } catch {}
+    } catch {
+        Write-Host "usbhub3 ETW parse failed: $($_.Exception.Message)"
+    }
 }
 
 $installedToStore = [bool]$installedStoreInf

@@ -3042,8 +3042,8 @@ struct PlVUsbBroker {
                 (void)pl_vusb_port_submit_urb(port, &reqUrb, reqData, reqDataLen, &c.hdr, buf.data(), buf.size());
                 if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_CONTROL) &&
                     (deviceId >= 104u || c.hdr.urb_status != PL_CSTATUS_OK)) {
-                    char msg[160]{};
-                    std::snprintf(msg, sizeof(msg),
+                    char msg[320]{};
+                    int off = std::snprintf(msg, sizeof(msg),
                                   "vusb:ep0 dev=%llu setup=%02X %02X %02X %02X %02X %02X %02X %02X st=%d len=%u",
                                   static_cast<unsigned long long>(deviceId),
                                   reqUrb.setup_packet[0], reqUrb.setup_packet[1],
@@ -3052,6 +3052,13 @@ struct PlVUsbBroker {
                                   reqUrb.setup_packet[6], reqUrb.setup_packet[7],
                                   static_cast<int>(c.hdr.urb_status),
                                   static_cast<unsigned>(c.hdr.actual_length));
+                    if (isIn && c.hdr.actual_length > 0u && off > 0 && static_cast<size_t>(off) + 8u < sizeof(msg)) {
+                        size_t dumpN = (c.hdr.actual_length < 32u) ? static_cast<size_t>(c.hdr.actual_length) : 32u;
+                        off += std::snprintf(msg + off, sizeof(msg) - static_cast<size_t>(off), " data=");
+                        for (size_t di = 0u; di < dumpN && static_cast<size_t>(off) + 4u < sizeof(msg); ++di) {
+                            off += std::snprintf(msg + off, sizeof(msg) - static_cast<size_t>(off), "%02X", buf[di]);
+                        }
+                    }
                     trace_log(msg);
                 }
                 if (isIn && c.hdr.actual_length > 0u) {
