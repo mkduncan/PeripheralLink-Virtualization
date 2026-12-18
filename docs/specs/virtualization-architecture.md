@@ -45,7 +45,7 @@ flowchart TB
             LBt["hci_vhci /dev/vhci + BlueZ (V3/V4)"]
             LNet["netns + veth + Bridge + TUN/TAP + tc netem (V3)"]
             LWifi["mac80211_hwsim + hostapd / wpa_supplicant (V4)"]
-            LKmod["Optional Out-of-Tree kmod (GPL-2.0-only)"]
+            LKmod["pl_vtty Out-of-Tree kmod (GPL-2.0-only, V3)"]
         end
 
         subgraph QemuOrch["QEMU QMP Orchestrator"]
@@ -192,7 +192,7 @@ Linux is the reference platform for native virtualization because mainline Linux
 
 ### 4.2 Linux Control Plane, Tracepoints & GPLv2 Kernel Module Policy
 
-- **Control Plane:** User-mode orchestrators configure kernel subsystems through standard interfaces (`ConfigFS`, `sysfs`, `rtnetlink`, `nl80211`, `/dev/vhci`, `/dev/net/tun`, `/dev/ptmx`). No custom out-of-tree Linux kernel module (`linux/kmod/*.c`) is currently shipped in this repository; if one is added in the future to bridge `PLK1` frames over Generic Netlink or `/dev/peripherallink_ctl`, it will be isolated under a separate GPL-2.0-only directory.
+- **Control Plane:** User-mode orchestrators configure kernel subsystems through standard interfaces (`ConfigFS`, `sysfs`, `rtnetlink`, `nl80211`, `/dev/vhci`, `/dev/net/tun`, `/dev/ptmx`). Because a POSIX PTY cannot carry modem-control lines, one small out-of-tree null-modem TTY pair kernel module (`linux/kmod/pl_vtty/`, isolated under a separate `GPL-2.0-only` license) is shipped; it exposes `/dev/plvttyN` pairs with cross-wired modem lines (`DTR -> DSR + DCD`, `RTS -> CTS`), break signaling, `TIOCMIWAIT`, `TIOCGICOUNT`, and Contract `PLK1` error-injection IOCTLs (`PL_VTTY_IOC_TRANSACT`), verified **V3** in `linux-guest-rig.yml` (`50259038209` on `6.8.0-155-generic` and `6.12.122` `KASAN`+`UBSAN`+`lockdep`, `checkpatch.pl --strict` `0/0/0`, `sparse` `0` warnings, KUnit `3/3`, `SDK_PL_VTTY_V3_OK`, `0` `dmesg` warnings).
 - **Truthful License Separation:**
   - User-mode Linux adapters, broker, and CLI tools are licensed under the **MIT License**.
   - Any out-of-tree Linux kernel module (`linux/kmod/*.c`) is strictly licensed **GPL-2.0-only** (`MODULE_LICENSE("GPL")`), explicitly declaring supported LTS kernel version ranges (e.g. `6.6.x`–`6.18.x`) with zero assumption of in-kernel ABI stability across kernel releases. A permissive user-mode license is NEVER used to misrepresent GPL-only kernel symbols.

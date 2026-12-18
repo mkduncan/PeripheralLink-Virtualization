@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += pl_vtty.o
+ifeq ($(PL_VTTY_BUILD_KUNIT),1)
+obj-m += pl_vtty_kunit.o
+endif

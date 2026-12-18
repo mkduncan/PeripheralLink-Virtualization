@@ -16,17 +16,35 @@ permissions:
 
 jobs:
   runner-probe-and-virtme:
-    name: Runner Probe & virtme-ng Generic Kernel (KVM, V3 UHID/BT & V4 Wi-Fi Scripts + Project Checks)
+    name: Runner Probe & virtme-ng Generic Kernel (KVM, pl_vtty, V3 UHID/BT & V4 Wi-Fi + Checks)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Probe Bare Runner Kernel Modules (Factual Record)
         run: |
           mkdir -p /tmp/pl-virtme-out
@@ -54,7 +72,7 @@ jobs:
           sudo apt-get install -y ninja-build qemu-system-x86 virtiofsd busybox-static kmod linux-image-generic python3-pip \
             bluez bluez-test-tools hostapd wpasupplicant iw iproute2
           KVER=$(ls -1 /lib/modules | grep -- '-generic$' | sort -V | tail -n1)
-          sudo apt-get install -y "linux-modules-extra-${KVER}"
+          sudo apt-get install -y "linux-modules-extra-${KVER}" "linux-headers-${KVER}"
           if ! sudo apt-get install -y virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
           fi
@@ -83,10 +101,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Enable KVM Device Node Access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -114,17 +150,46 @@ jobs:
           retention-days: 14
 
   kasan-ubsan-lockdep-kernel:
-    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep, V4 USB/Wi-Fi & V3 UHID/BT Scripts + Project Checks)
+    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep, pl_vtty + KUnit/SDK, V4 USB/Wi-Fi)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
+          path: PeripheralLink
+      - name: Verify Pinned SDK SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
       - name: Enable KVM Device Node Access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -134,7 +199,7 @@ jobs:
       - name: Install Kernel Build, PGP, Virtual Device Daemons & virtme-ng Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl qemu-system-x86 virtiofsd busybox-static python3-pip \
+          sudo apt-get install -y ninja-build gnupg build-essential bc bison flex libelf-dev libssl-dev dwarves kmod cpio zstd xz-utils curl qemu-system-x86 virtiofsd busybox-static python3-pip sparse \
             bluez bluez-test-tools hostapd wpasupplicant iw iproute2
           if ! sudo apt-get install -y virtme-ng; then
             sudo pip3 install --break-system-packages virtme-ng
@@ -144,6 +209,17 @@ jobs:
         run: |
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
+      - name: Build PeripheralLink SDK & test_pl_vtty_sdk
+        run: |
+          cmake -S PeripheralLink -B "$RUNNER_TEMP/sdk-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF -DPL_BUILD_TESTS=OFF -DPL_BUILD_CLI=OFF
+          cmake --build "$RUNNER_TEMP/sdk-build" --target peripherallink --parallel 4
+          g++ -std=c++23 -O2 -Wall -Wextra -Werror \
+            -IPeripheralLink/include -IPeripheralLink-Contract/include \
+            PeripheralLink-Virtualization/tests/test_pl_vtty_sdk.cpp \
+            "$RUNNER_TEMP/sdk-build/libperipherallink.a" \
+            "$RUNNER_TEMP/sdk-build/contract_pkg/libperipherallink_contract.a" \
+            -lpthread -ldl -o PeripheralLink-Virtualization/build/linux/test_pl_vtty_sdk
       - name: Resolve Latest Linux 6.12 LTS Version
         id: kver
         run: |
@@ -168,7 +244,9 @@ jobs:
       - name: Build (or Restore Cached) & Boot KASAN+UBSAN+lockdep Kernel Under KVM
         run: |
           VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          CONTRACT_DIR="$PWD/PeripheralLink-Contract" \
           BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
+          PL_VTTY_SDK_BIN="$PWD/PeripheralLink-Virtualization/build/linux/test_pl_vtty_sdk" \
           KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
           bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh
       - uses: actions/upload-artifact@v4
