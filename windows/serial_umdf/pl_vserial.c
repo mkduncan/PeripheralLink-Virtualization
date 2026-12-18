@@ -22,7 +22,8 @@ static size_t ring_push(uint8_t* ring, size_t* head, size_t* count, const uint8_
     return pushed;
 }
 
-static size_t ring_pop(const uint8_t* ring, size_t* tail, size_t* count, uint8_t* dst, size_t cap) {
+static size_t ring_pop(_In_ const uint8_t* ring, _Inout_ size_t* tail, _Inout_ size_t* count,
+                       _Out_writes_bytes_to_opt_(cap, return) uint8_t* dst, size_t cap) {
     size_t popped = 0u;
     if (!dst || cap == 0u) {
         return 0u;
@@ -981,7 +982,7 @@ static VOID PlVSerialDrainPollQueue(_In_ WDFDEVICE Device) {
                 WdfWaitLockRelease(ctx->Lock);
                 WdfRequestCompleteWithInformation(req, STATUS_BUFFER_TOO_SMALL, 0u);
             } else if (ctx->Core != NULL && !ctx->Core->surprise_removed && ctx->QueuesActive) {
-                NTSTATUS fwdSt = WdfRequestForwardToIoQueue(req, ctx->PollQueue);
+                NTSTATUS fwdSt = WdfRequestRequeue(req);
                 WdfWaitLockRelease(ctx->Lock);
                 if (!NT_SUCCESS(fwdSt)) {
                     WdfRequestCompleteWithInformation(req, fwdSt, 0u);
@@ -1115,7 +1116,7 @@ static VOID PlVSerialDrainReadQueue(_In_ WDFDEVICE Device) {
                     completeSt = STATUS_TIMEOUT;
                     completeInfo = rctx->BytesDone;
                 } else if (ctx->QueuesActive) {
-                    NTSTATUS fwdSt = WdfRequestForwardToIoQueue(req, ctx->ReadQueue);
+                    NTSTATUS fwdSt = WdfRequestRequeue(req);
                     WdfWaitLockRelease(ctx->Lock);
                     if (!NT_SUCCESS(fwdSt)) {
                         WdfRequestCompleteWithInformation(req, fwdSt, 0u);
@@ -1192,7 +1193,7 @@ static VOID PlVSerialDrainWriteQueue(_In_ WDFDEVICE Device) {
                     completeSt = STATUS_TIMEOUT;
                     completeInfo = rctx->BytesDone;
                 } else if (ctx->QueuesActive) {
-                    NTSTATUS fwdSt = WdfRequestForwardToIoQueue(req, ctx->WriteQueue);
+                    NTSTATUS fwdSt = WdfRequestRequeue(req);
                     WdfWaitLockRelease(ctx->Lock);
                     if (!NT_SUCCESS(fwdSt)) {
                         WdfRequestCompleteWithInformation(req, fwdSt, 0u);

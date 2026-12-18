@@ -191,7 +191,7 @@ _Check_return_
 PlContractStatus pl_vserial_core_handle_frame(_Inout_ PlVSerialCoreState* st,
                                               _In_reads_bytes_(in_len) const uint8_t* in_frame,
                                               size_t in_len,
-                                              _Out_writes_bytes_(out_cap) uint8_t* out_frame,
+                                              _Out_writes_bytes_to_(out_cap, *out_written) uint8_t* out_frame,
                                               size_t out_cap,
                                               _Out_ size_t* out_written);
 
@@ -212,7 +212,7 @@ _Check_return_
 PlContractStatus pl_vserial_core_app_write_immediate(_Inout_ PlVSerialCoreState* st, uint8_t ch);
 
 size_t pl_vserial_core_app_read(_Inout_ PlVSerialCoreState* st,
-                                _Out_writes_bytes_opt_(cap) uint8_t* buf,
+                                _Out_writes_bytes_to_opt_(cap, return) uint8_t* buf,
                                 size_t cap,
                                 _Out_opt_ PlContractStatus* out_st);
 
@@ -227,7 +227,7 @@ _Check_return_
 PlContractStatus pl_vserial_core_pop_event_frame(_Inout_ PlVSerialCoreState* st,
                                                  uint64_t session_id,
                                                  uint64_t request_id,
-                                                 _Out_writes_bytes_(out_cap) uint8_t* out_frame,
+                                                 _Out_writes_bytes_to_(out_cap, *out_written) uint8_t* out_frame,
                                                  size_t out_cap,
                                                  _Out_ size_t* out_written);
 

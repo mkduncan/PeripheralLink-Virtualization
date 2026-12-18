@@ -1825,18 +1825,32 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
     /* 7. IOCTL_PL_POLL_EVENT, CancelIoEx, IOCTL_PL_CANCEL_ALL, PL_OP_CANCEL, EvtFileCleanup */
     mark("7_poll_cancel_cleanup");
     {
-        /* Drain any queued events from earlier IOCTL calls */
+        /* Drain any queued events from earlier IOCTL calls (wait briefly so UMDF ALPC delivers ready events) */
         for (int i = 0; i < 64; ++i) {
             uint8_t evOut[128]{};
             DWORD br = 0;
             OVERLAPPED ov{};
             ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) break;
             BOOL ok = DeviceIoControl(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &br, &ov);
-            if (!ok && GetLastError() == ERROR_IO_PENDING) {
-                CancelIoEx(hCtl, &ov);
-                GetOverlappedResult(hCtl, &ov, &br, TRUE);
+            if (!ok) {
+                DWORD e = GetLastError();
+                if (e != ERROR_IO_PENDING) {
+                    CloseHandle(ov.hEvent);
+                    break;
+                }
+                DWORD w = WaitForSingleObject(ov.hEvent, 25u);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(hCtl, &ov);
+                    BOOL gor = GetOverlappedResult(hCtl, &ov, &br, TRUE);
+                    CloseHandle(ov.hEvent);
+                    if (!gor) break;
+                    continue;
+                }
+                BOOL gor = GetOverlappedResult(hCtl, &ov, &br, FALSE);
                 CloseHandle(ov.hEvent);
-                break;
+                if (!gor) break;
+                continue;
             }
             CloseHandle(ov.hEvent);
         }

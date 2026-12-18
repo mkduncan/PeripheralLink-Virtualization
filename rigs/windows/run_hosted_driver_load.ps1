@@ -380,11 +380,13 @@ try {
             Start-Sleep -Milliseconds 150
 
             # SDK pl-cli discovery + send over serial:COMx@115200,8N1,none (matching Linux PTY parity test)
-            $listOut = (& $PlCliExe --json list 2>&1 | Out-String)
-            Write-Host "PL_CLI_LIST_OUT: $($listOut.Trim())"
+            $listOut = (& $PlCliExe --json discover 2>&1 | Out-String)
+            Write-Host "PL_CLI_DISCOVER_RC=$LASTEXITCODE"
             if ($LASTEXITCODE -ne 0 -or $listOut -notmatch [regex]::Escape($comPort)) {
-                throw "pl-cli list failed or missing $comPort (rc=$LASTEXITCODE)"
+                Write-Host "PL_CLI_DISCOVER_OUT: $($listOut.Trim())"
+                throw "pl-cli discover failed or missing $comPort (rc=$LASTEXITCODE)"
             }
+            Write-Host "PL_CLI_DISCOVER_OK: found $comPort"
             $sendOut = (& $PlCliExe --json send "serial:${comPort}@115200,8N1,none" "@GET media.darkness" 2>&1 | Out-String)
             Write-Host "PL_CLI_VSERIAL_OUT: $($sendOut.Trim())"
             if ($LASTEXITCODE -ne 0 -or $sendOut -notmatch "media\.darkness=29") {
