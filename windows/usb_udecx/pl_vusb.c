@@ -2,9 +2,9 @@
  * PeripheralLink Virtual USB Host Controller Driver Core + KMDF/UdeCx Entry Points.
  *
  * The core state machine (`pl_vusb_*`) is unit-tested and fuzzed in user mode;
- * the KMDF + UdeCx WDK path (`PL_BUILD_WDK_KMDF`) compiles at /W4 /WX and links
- * unsigned (`pl_vusb.sys`) in CI against NuGet WDK (never loaded; broker URB
- * forwarding and VM runtime verification pending).
+ * the KMDF + UdeCx WDK path (`PL_BUILD_WDK_KMDF`) forwards endpoint URBs
+ * through a manual WDFQUEUE to the user-mode broker via `IOCTL_PL_POLL_EVENT`
+ * and `PL_USB_OP_COMPLETE_URB`, and compiles at /W4 /WX against NuGet WDK.
  *
  * Test USB identity policy: pid.codes VID 0x1209, PIDs 0x0001..0x000F
  * (for private testing only; not unique; must not be redistributed on physical hardware).
@@ -12,6 +12,103 @@
 
 #include "pl_vusb.h"
 #include <string.h>
+
+/* Microsoft OS 2.0 BOS Descriptor (40 bytes) for PL_VUSB_PERSONALITY_VENDOR_BULK (bcdUSB=0x0210):
+ * BOS Header (5) + USB 2.0 Extension Capability (7, required by USB 2.01+ / usbhub3)
+ * + Platform Capability (28, UUID {D8DD60DF-4589-4CC7-9CD2-659D9E648A9F}, Win 8.1+ 0x06030000,
+ *   wMSOSDescriptorSetTotalLength = 162 (0x00A2), bMS_VendorCode = 0x20). */
+static const uint8_t kMsOs20BosDesc[PL_VUSB_BOS_DESC_SIZE] = {
+    0x05u, 0x0Fu, 0x28u, 0x00u, 0x02u,
+    /* USB 2.0 Extension Device Capability (7 bytes, bDevCapabilityType = 0x02, bmAttributes = LPM 0x02) */
+    0x07u, 0x10u, 0x02u, 0x02u, 0x00u, 0x00u, 0x00u,
+    /* Platform Capability: MS OS 2.0 Descriptor Set Information (28 bytes) */
+    0x1Cu, 0x10u, 0x05u, 0x00u,
+    0xDFu, 0x60u, 0xDDu, 0xD8u, 0x89u, 0x45u, 0xC7u, 0x4Cu,
+    0x9Cu, 0xD2u, 0x65u, 0x9Du, 0x9Eu, 0x64u, 0x8Au, 0x9Fu,
+    0x00u, 0x00u, 0x03u, 0x06u,
+    0xA2u, 0x00u,
+    0x20u,
+    0x00u
+};
+
+/* Microsoft OS 2.0 Descriptor Set (162 bytes): Set Header (10) + Compatible ID "WINUSB" (20)
+ * + Registry Property DeviceInterfaceGUIDs = "{7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E24}\0\0" (132). */
+static const uint8_t kMsOs20DescriptorSet[PL_VUSB_MSOS20_SET_SIZE] = {
+    /* Set Header (10 bytes) */
+    0x0Au, 0x00u, 0x00u, 0x00u,
+    0x00u, 0x00u, 0x03u, 0x06u,
+    0xA2u, 0x00u,
+    /* Compatible ID Descriptor (20 bytes) */
+    0x14u, 0x00u, 0x03u, 0x00u,
+    'W', 'I', 'N', 'U', 'S', 'B', 0x00u, 0x00u,
+    0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+    /* Registry Property Descriptor (132 = 0x0084 bytes, REG_MULTI_SZ = 7) */
+    0x84u, 0x00u, 0x04u, 0x00u, 0x07u, 0x00u,
+    0x2Au, 0x00u, /* wPropertyNameLength = 42 ("DeviceInterfaceGUIDs\0" UTF-16LE) */
+    'D', 0, 'e', 0, 'v', 0, 'i', 0, 'c', 0, 'e', 0, 'I', 0, 'n', 0,
+    't', 0, 'e', 0, 'r', 0, 'f', 0, 'a', 0, 'c', 0, 'e', 0, 'G', 0,
+    'U', 0, 'I', 0, 'D', 0, 's', 0, 0, 0,
+    0x50u, 0x00u, /* wPropertyDataLength = 80 ("{7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E24}\0\0" UTF-16LE) */
+    '{', 0, '7', 0, 'A', 0, '4', 0, 'E', 0, '2', 0, 'F', 0, '1', 0,
+    '0', 0, '-', 0, '9', 0, 'C', 0, '3', 0, 'B', 0, '-', 0, '4', 0,
+    'D', 0, '8', 0, 'E', 0, '-', 0, 'A', 0, '5', 0, '1', 0, '2', 0,
+    '-', 0, '6', 0, 'F', 0, '8', 0, 'B', 0, '1', 0, 'C', 0, '4', 0,
+    'D', 0, '9', 0, 'E', 0, '2', 0, '4', 0, '}', 0, 0, 0, 0, 0
+};
+
+void pl_vusb_get_msos20_bos(_Out_writes_bytes_(PL_VUSB_BOS_DESC_SIZE) uint8_t* out) {
+    if (out != NULL) {
+        memcpy(out, kMsOs20BosDesc, sizeof(kMsOs20BosDesc));
+    }
+}
+
+void pl_vusb_get_msos20_set(_Out_writes_bytes_(PL_VUSB_MSOS20_SET_SIZE) uint8_t* out) {
+    if (out != NULL) {
+        memcpy(out, kMsOs20DescriptorSet, sizeof(kMsOs20DescriptorSet));
+    }
+}
+
+static void usb_push_event(PlVUsbControllerState* ctrl,
+                           uint16_t family_id,
+                           uint16_t op_code,
+                           uint64_t device_id,
+                           const uint8_t* data,
+                           size_t len) {
+    PlVUsbEventEntry* e;
+    size_t copy_len;
+    if (!ctrl) {
+        return;
+    }
+    if (ctrl->event_count >= PL_VUSB_MAX_EVENTS) {
+        ctrl->event_tail = (ctrl->event_tail + 1u) % PL_VUSB_MAX_EVENTS;
+        ctrl->event_count--;
+    }
+    e = &ctrl->events[ctrl->event_head];
+    memset(e, 0, sizeof(*e));
+    e->family_id = family_id;
+    e->op_code = op_code;
+    e->event_seq = ++ctrl->event_seq;
+    e->device_id = device_id;
+    copy_len = (len <= PL_VUSB_MAX_EVENT_PAYLOAD) ? len : PL_VUSB_MAX_EVENT_PAYLOAD;
+    if (copy_len > 0u && data != NULL) {
+        memcpy(e->payload, data, copy_len);
+    }
+    e->payload_len = copy_len;
+    ctrl->event_head = (ctrl->event_head + 1u) % PL_VUSB_MAX_EVENTS;
+    ctrl->event_count++;
+}
+
+bool pl_vusb_controller_pop_event(_Inout_ PlVUsbControllerState* ctrl,
+                                  _Out_ PlVUsbEventEntry* out) {
+    memset(out, 0, sizeof(*out));
+    if (!ctrl || ctrl->event_count == 0u) {
+        return false;
+    }
+    *out = ctrl->events[ctrl->event_tail];
+    ctrl->event_tail = (ctrl->event_tail + 1u) % PL_VUSB_MAX_EVENTS;
+    ctrl->event_count--;
+    return true;
+}
 
 /* Default synthetic IEEE 1284 Device ID for PL-REF-LP1 (USB Printer Class 0x07/0x01/0x02) */
 static const char kDefaultIeee1284Id[] =
@@ -246,16 +343,21 @@ static PlContractStatus usb_synthesize_descriptors(PlVUsbPortState* port,
             break;
         }
         case PL_VUSB_PERSONALITY_VENDOR_BULK: {
-            /* 32-byte Config: Vendor-Specific IF 0 (0xFF/0x00/0x00) + Bulk 0x01/0x81 */
+            /* USB 2.10 required for host OS to query BOS (0x0F) and MS OS 2.0 descriptors.
+             * UdeCx reports High-Speed (PORT_HIGH_SPEED) on USB 2.0 root-hub ports, and usbhub3
+             * strictly enforces USB 2.0/2.10 bulk wMaxPacketSize == 512 for bcdUSB >= 0x0201. */
+            dev[2] = 0x10u;
+            dev[3] = 0x02u;
+            /* 32-byte Config: Vendor-Specific IF 0 (0xFF/0x00/0x00) + High-Speed Bulk 0x01/0x81 (512B) */
             static const uint8_t kVendorCfg[32] = {
                 /* Configuration Descriptor (9) */
                 9u, 0x02u, 32u, 0u, 1u, 1u, 0u, 0xC0u, 50u,
                 /* Interface 0: Vendor Specific (9) */
                 9u, 0x04u, 0u, 0u, 2u, 0xFFu, 0x00u, 0x00u, 0u,
-                /* Endpoint 0x01 Bulk OUT, 64B (7) */
-                7u, 0x05u, 0x01u, 0x02u, 64u, 0u, 0u,
-                /* Endpoint 0x81 Bulk IN, 64B (7) */
-                7u, 0x05u, 0x81u, 0x02u, 64u, 0u, 0u
+                /* Endpoint 0x01 Bulk OUT, 512B high-speed (7) */
+                7u, 0x05u, 0x01u, 0x02u, 0x00u, 0x02u, 0u,
+                /* Endpoint 0x81 Bulk IN, 512B high-speed (7) */
+                7u, 0x05u, 0x81u, 0x02u, 0x00u, 0x02u, 0u
             };
             memcpy(cfg, kVendorCfg, sizeof(kVendorCfg));
             n = sizeof(kVendorCfg);
@@ -337,6 +439,7 @@ static size_t usb_encode_string_desc_ascii(const char* ascii, uint8_t* out, size
 
 /* --- Public Codecs & Descriptor Validation --- */
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_attach_payload_encode(const PlVUsbAttachPayload* in,
                                                uint8_t* out,
                                                size_t cap) {
@@ -364,6 +467,7 @@ PlContractStatus pl_vusb_attach_payload_encode(const PlVUsbAttachPayload* in,
     return PL_CSTATUS_OK;
 }
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_attach_payload_decode(const uint8_t* in,
                                                size_t len,
                                                PlVUsbAttachPayload* out) {
@@ -393,6 +497,7 @@ PlContractStatus pl_vusb_attach_payload_decode(const uint8_t* in,
     return PL_CSTATUS_OK;
 }
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_validate_descriptors(const uint8_t* dev_desc,
                                               size_t dev_len,
                                               const uint8_t* cfg_desc,
@@ -472,9 +577,12 @@ PlContractStatus pl_vusb_validate_descriptors(const uint8_t* dev_desc,
             if ((ep_addr & 0x0Fu) == 0u || mps == 0u || mps > 1024u) {
                 return PL_CSTATUS_INVALID_ARG;
             }
-            if (xfer == (uint8_t)PL_USB_XFER_BULK && mps > PL_VUSB_FS_BULK_MPS) {
-                /* Full-speed bulk endpoints are capped at 64 bytes */
-                return PL_CSTATUS_INVALID_ARG;
+            if (xfer == (uint8_t)PL_USB_XFER_BULK) {
+                uint16_t bcd_usb = pl_le16_read(dev_desc + 2u);
+                uint16_t max_bulk = (bcd_usb >= 0x0210u) ? PL_VUSB_HS_BULK_MPS : PL_VUSB_FS_BULK_MPS;
+                if (mps > max_bulk) {
+                    return PL_CSTATUS_INVALID_ARG;
+                }
             }
         }
         off = next_off;
@@ -488,6 +596,7 @@ PlContractStatus pl_vusb_validate_descriptors(const uint8_t* dev_desc,
 
 /* --- Controller Lifecycle & Port Operations --- */
 
+_Use_decl_annotations_
 void pl_vusb_controller_init(PlVUsbControllerState* ctrl, uint64_t controller_id) {
     uint8_t i;
     if (!ctrl) {
@@ -501,6 +610,7 @@ void pl_vusb_controller_init(PlVUsbControllerState* ctrl, uint64_t controller_id
     }
 }
 
+_Use_decl_annotations_
 PlVUsbPortState* pl_vusb_controller_find_port_by_device(PlVUsbControllerState* ctrl,
                                                         uint64_t device_id) {
     size_t i;
@@ -522,6 +632,7 @@ PlVUsbPortState* pl_vusb_controller_find_port_by_device(PlVUsbControllerState* c
     return NULL;
 }
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_controller_attach_port(PlVUsbControllerState* ctrl,
                                                 uint64_t device_id,
                                                 const PlVUsbAttachPayload* cfg,
@@ -595,7 +706,8 @@ PlContractStatus pl_vusb_controller_attach_port(PlVUsbControllerState* ctrl,
 
     /* Validate custom descriptors before mutating port state */
     if (cfg->dev_desc_len > 0u || cfg->cfg_desc_len > 0u) {
-        if (!custom_dev_desc || !custom_cfg_desc) {
+        if (!custom_dev_desc || !custom_cfg_desc ||
+            cfg->dev_desc_len != 18u || cfg->cfg_desc_len > PL_VUSB_MAX_CONFIG_DESC) {
             return PL_CSTATUS_INVALID_ARG;
         }
         st = pl_vusb_validate_descriptors(custom_dev_desc, (size_t)cfg->dev_desc_len,
@@ -641,7 +753,8 @@ PlContractStatus pl_vusb_controller_attach_port(PlVUsbControllerState* ctrl,
     /* Initialize HID protocol default (Report protocol = 1) */
     slot->hid_protocol = 1u;
 
-    if (cfg->dev_desc_len > 0u) {
+    if (cfg->dev_desc_len == 18u && custom_dev_desc && custom_cfg_desc &&
+        cfg->cfg_desc_len <= sizeof(slot->config_desc)) {
         memcpy(slot->device_desc, custom_dev_desc, 18u);
         memcpy(slot->config_desc, custom_cfg_desc, (size_t)cfg->cfg_desc_len);
         slot->config_desc_len = (size_t)cfg->cfg_desc_len;
@@ -670,6 +783,7 @@ PlContractStatus pl_vusb_controller_attach_port(PlVUsbControllerState* ctrl,
     return PL_CSTATUS_OK;
 }
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_controller_detach_device(PlVUsbControllerState* ctrl,
                                                   uint64_t device_id,
                                                   bool surprise_detach,
@@ -699,6 +813,7 @@ PlContractStatus pl_vusb_controller_detach_device(PlVUsbControllerState* ctrl,
     return PL_CSTATUS_OK;
 }
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_port_set_stall(PlVUsbPortState* port, uint8_t ep_addr, bool stalled) {
     PlVUsbEndpointState* ep;
     if (!port) {
@@ -715,6 +830,7 @@ PlContractStatus pl_vusb_port_set_stall(PlVUsbPortState* port, uint8_t ep_addr, 
     return PL_CSTATUS_OK;
 }
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_port_bus_reset(PlVUsbControllerState* ctrl, PlVUsbPortState* port) {
     size_t i;
     if (!ctrl || !port) {
@@ -897,6 +1013,18 @@ static PlContractStatus usb_handle_control_urb(PlVUsbPortState* port,
         }
     }
 
+    /* 3b. Microsoft OS 2.0 Vendor Descriptor Set request (VENDOR_BULK personality) */
+    if (port->personality == PL_VUSB_PERSONALITY_VENDOR_BULK &&
+        bmRequestType == 0xC0u && bRequest == PL_VUSB_MSOS20_VENDOR_CODE && wIndex == 0x0007u) {
+        size_t copy_len = usb_min_size(sizeof(kMsOs20DescriptorSet), max_in);
+        if (copy_len > 0u && out_data) {
+            memcpy(out_data, kMsOs20DescriptorSet, copy_len);
+        }
+        out_urb->actual_length = (uint32_t)copy_len;
+        out_urb->urb_status = PL_CSTATUS_OK;
+        return PL_CSTATUS_OK;
+    }
+
     /* 4. Standard USB 2.0 Device / Interface / Endpoint Requests */
     if (bmRequestType == 0x80u && bRequest == 0x06u) {
         /* GET_DESCRIPTOR */
@@ -947,6 +1075,15 @@ static PlContractStatus usb_handle_control_urb(PlVUsbPortState* port,
             size_t copy_len = usb_min_size(port->config_desc_len, max_in);
             if (copy_len > 0u && out_data) {
                 memcpy(out_data, port->config_desc, copy_len);
+            }
+            out_urb->actual_length = (uint32_t)copy_len;
+            out_urb->urb_status = PL_CSTATUS_OK;
+            return PL_CSTATUS_OK;
+        }
+        if (desc_type == 0x0Fu && port->personality == PL_VUSB_PERSONALITY_VENDOR_BULK) { /* BOS */
+            size_t copy_len = usb_min_size(sizeof(kMsOs20BosDesc), max_in);
+            if (copy_len > 0u && out_data) {
+                memcpy(out_data, kMsOs20BosDesc, copy_len);
             }
             out_urb->actual_length = (uint32_t)copy_len;
             out_urb->urb_status = PL_CSTATUS_OK;
@@ -1061,6 +1198,7 @@ static PlContractStatus usb_handle_control_urb(PlVUsbPortState* port,
 
 /* --- Unified URB Submission (Control, Bulk 64B Full-Speed, Interrupt) --- */
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_port_submit_urb(PlVUsbPortState* port,
                                          const PlUsbUrbHeader* req_urb,
                                          const uint8_t* req_data,
@@ -1214,7 +1352,7 @@ PlContractStatus pl_vusb_port_submit_urb(PlVUsbPortState* port,
             }
             size_t copy_len = usb_min_size(usb_min_size(port->intr_in_len, (size_t)req_urb->transfer_length),
                                            usb_min_size((size_t)mps, out_data_cap));
-            if (copy_len > 0u && out_data) {
+            if (copy_len > 0u && copy_len <= out_data_cap && copy_len <= sizeof(port->intr_in_buf) && out_data) {
                 memcpy(out_data, port->intr_in_buf, copy_len);
             }
             port->intr_in_ready = false;
@@ -1234,6 +1372,7 @@ PlContractStatus pl_vusb_port_submit_urb(PlVUsbPortState* port,
 
 /* --- Canonical PLK1 Wire Frame Handler --- */
 
+_Use_decl_annotations_
 PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                                                  const uint8_t* in_frame,
                                                  size_t in_len,
@@ -1290,7 +1429,8 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                     server_h.reserved = 0u;
                     server_h.max_payload_bytes = PL_CONTRACT_MAX_PAYLOAD;
                     server_h.fidelity_level = 4u; /* V4: UdeCx Virtual USB Host Controller */
-                    server_h.capability_mask = PL_CCAP_USB | PL_CCAP_FAULT_INJECT;
+                    server_h.capability_mask = PL_CCAP_USB | PL_CCAP_FAULT_INJECT |
+                                               PL_CCAP_CANCEL | PL_CCAP_EVENTS;
                     st2 = pl_contract_negotiate(&client_h, &server_h, &neg);
                     if (st2 == PL_CSTATUS_OK) {
                         st2 = pl_hello_encode(&neg, reply_buf, PL_VUSB_MAX_REPLY_BYTES);
@@ -1312,19 +1452,42 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                 break;
             }
             case PL_OP_CANCEL: {
-                PlCancelPayload cancel;
-                PlContractStatus st2 = pl_cancel_decode(payload, payload_len, &cancel);
-                if (st2 == PL_CSTATUS_OK) {
+                if (payload_len == 0u) {
                     ctrl->cancelled_requests++;
+                    resp.status = PL_CSTATUS_OK;
+                } else {
+                    PlCancelPayload cancel;
+                    PlContractStatus st2 = pl_cancel_decode(payload, payload_len, &cancel);
+                    if (st2 == PL_CSTATUS_OK) {
+                        ctrl->cancelled_requests++;
+                    }
+                    resp.status = st2;
                 }
-                resp.status = st2;
+                break;
+            }
+            case PL_OP_SESSION_CLOSE: {
+                ctrl->event_head = 0u;
+                ctrl->event_tail = 0u;
+                ctrl->event_count = 0u;
+                resp.status = PL_CSTATUS_OK;
                 break;
             }
             case PL_OP_DEVICE_REMOVE: {
-                uint32_t new_gen = 0u;
-                PlContractStatus st2 = pl_vusb_controller_detach_device(ctrl, req.device_id, true, &new_gen);
-                resp.device_generation = new_gen;
-                resp.status = st2;
+                if (req.device_id == 0u) {
+                    size_t i;
+                    for (i = 0u; i < PL_VUSB_MAX_PORTS; ++i) {
+                        if (ctrl->ports[i].attached) {
+                            (void)pl_vusb_controller_detach_device(ctrl, ctrl->ports[i].device_id, true, NULL);
+                        }
+                    }
+                    resp.device_generation = ctrl->next_generation;
+                    resp.status = PL_CSTATUS_OK;
+                } else {
+                    uint32_t new_gen = 0u;
+                    PlContractStatus st2 = pl_vusb_controller_detach_device(ctrl, req.device_id, true, &new_gen);
+                    resp.device_generation = new_gen;
+                    resp.status = st2;
+                }
                 break;
             }
             case PL_OP_FAULT_INJECT: {
@@ -1371,6 +1534,11 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
                     default:
                         resp.status = PL_CSTATUS_INVALID_ARG;
                         break;
+                }
+                if (resp.status == PL_CSTATUS_OK) {
+                    uint8_t ev[4];
+                    pl_le32_write(ev, fi.fault_code);
+                    usb_push_event(ctrl, PL_FAMILY_CONTROL, PL_OP_FAULT_INJECT, req.device_id, ev, sizeof(ev));
                 }
                 break;
             }
@@ -1560,10 +1728,16 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
  * Windows KMDF + UdeCx Virtual USB Host Controller Entry Points.
  * Compiled when WDK 10.0.26100+ with UdeCx 1.1 is installed (`PL_BUILD_WDK_KMDF`).
  *
- * IRQL & Security Invariants:
- *   - Control device enforces restrictive SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`.
- *   - All allocations touched at DISPATCH_LEVEL use `NonPagedPoolNx` (never executable pool).
- *   - Spinlocks are NEVER held across `WdfRequestCompleteWithInformation` or `UdecxUrbComplete*`.
+ * IRQL, Concurrency & Security Invariants:
+ *   - Unnamed PnP FDO inherits restrictive SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` from pl_vusb.inf.
+ *   - All allocations touched at DISPATCH_LEVEL use `NonPagedPoolNx` (`'Vusb'`, `'bLPu'`).
+ *   - Lock is parented to WDFDRIVER so it outlives device child disposal and is deleted in
+ *     EvtControllerDestroy. QueuesActive guards queue operations after EvtDeviceReleaseHardware /
+ *     EvtDeviceSurpriseRemoval.
+ *   - Endpoint URBs are forwarded into a manual WDFQUEUE (PendingUrbQueue) and delivered to the
+ *     user-mode broker over IOCTL_PL_POLL_EVENT as PL_USB_OP_SUBMIT_URB frames keyed by monotonic
+ *     request_id tokens. The broker finishes each URB via PL_USB_OP_COMPLETE_URB (same request_id).
+ *   - Spinlocks are NEVER held across WdfRequestCompleteWithInformation or UdecxUrbComplete*.
  */
 #include <ntddk.h>
 #include <wdf.h>
@@ -1572,6 +1746,7 @@ PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
 #include <usbdlib.h>
 #include <wdfusb.h>
 #include <udecx.h>
+#include <evntprov.h>
 #include <initguid.h>
 
 /* {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E03} — PL_GUID_VUSB_STR */
@@ -1579,12 +1754,48 @@ DEFINE_GUID(GUID_DEVINTERFACE_PL_VUSB_CTL,
             0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
             0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x03u);
 
-#define PL_VUSB_POOL_TAG 0x62737556UL /* 'Vusb' */
+/* {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E13} — ETW tracing provider */
+DEFINE_GUID(GUID_PL_VUSB_ETW_PROVIDER,
+            0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
+            0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x13u);
+
+#define PL_VUSB_POOL_TAG         0x62737556UL /* 'Vusb' */
+#define PL_VUSB_BROKER_POOL_TAG  0x75504C62UL /* 'bLPu' */
+#define PL_VUSB_MAX_PENDING_URBS 32u
+
+static REGHANDLE g_PlVUsbEtwRegHandle = 0;
+
+typedef struct _PL_VUSB_PENDING_URB {
+    BOOLEAN        InUse;
+    BOOLEAN        Delivered;
+    uint8_t        PortIndex;
+    uint8_t        Reserved0;
+    uint32_t       Generation;
+    uint64_t       DeviceId;
+    uint64_t       Token;
+    WDFREQUEST     Request;
+    WDFFILEOBJECT  OwnerFile;
+    PlUsbUrbHeader Header;
+    uint32_t       OutDataLen;
+    uint8_t        OutData[PL_VUSB_MAX_URB_DATA];
+} PL_VUSB_PENDING_URB;
+
+typedef struct _PL_VUSB_BROKER_STATE {
+    uint64_t            NextToken;
+    PL_VUSB_PENDING_URB Pending[PL_VUSB_MAX_PENDING_URBS];
+    uint8_t             ScratchPayload[PL_VUSB_MAX_REPLY_BYTES];
+} PL_VUSB_BROKER_STATE;
 
 typedef struct _PL_VUSB_CONTROLLER_WDF_CTX {
     WDFSPINLOCK            Lock;
+    WDFQUEUE               PollQueue;
+    WDFQUEUE               PendingUrbQueue;
+    BOOLEAN                QueuesActive;
+    BOOLEAN                Removing;
     PlVUsbControllerState* Core;
+    PL_VUSB_BROKER_STATE*  Broker;
     UDECXUSBDEVICE         PortDevices[PL_VUSB_MAX_PORTS];
+    WDFFILEOBJECT          PortOwners[PL_VUSB_MAX_PORTS];
 } PL_VUSB_CONTROLLER_WDF_CTX, *PPL_VUSB_CONTROLLER_WDF_CTX;
 
 typedef struct _PL_VUSB_EP_WDF_CTX {
@@ -1613,9 +1824,22 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VUSB_EP_QUEUE_CTX, PlVUsbGetEpQueueCtx)
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL_VUSB_UDE_DEV_CTX, PlVUsbGetUdeDevCtx)
 
 DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_UNLOAD EvtDriverUnload;
 static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE EvtDeviceReleaseHardware;
+static EVT_WDF_DEVICE_D0_ENTRY EvtDeviceD0Entry;
+static EVT_WDF_DEVICE_D0_EXIT EvtDeviceD0Exit;
+static EVT_WDF_DEVICE_QUERY_REMOVE EvtDeviceQueryRemove;
+static EVT_WDF_DEVICE_QUERY_STOP EvtDeviceQueryStop;
+static EVT_WDF_DEVICE_SURPRISE_REMOVAL EvtDeviceSurpriseRemoval;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtControllerCleanup;
+static EVT_WDF_OBJECT_CONTEXT_DESTROY EvtControllerDestroy;
+static EVT_WDF_FILE_CLEANUP EvtFileCleanup;
+static EVT_WDF_FILE_CLOSE EvtFileClose;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtCtlIoDeviceControl;
+static EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE EvtPollCanceledOnQueue;
+static EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE EvtPendingUrbCanceledOnQueue;
 static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL PlVUsbEvtEndpointIoInternalDeviceControl;
 static EVT_UDECX_USB_ENDPOINT_RESET EvtUdecxUsbEndpointReset;
 static EVT_UDECX_USB_DEVICE_DEFAULT_ENDPOINT_ADD EvtUsbDeviceDefaultEndpointAdd;
@@ -1623,6 +1847,444 @@ static EVT_UDECX_USB_DEVICE_ENDPOINT_ADD EvtUsbDeviceEndpointAdd;
 static EVT_UDECX_USB_DEVICE_ENDPOINTS_CONFIGURE EvtUsbDeviceEndpointsConfigure;
 static EVT_UDECX_WDF_DEVICE_QUERY_USB_CAPABILITY EvtUdecxWdfDeviceQueryUsbCapability;
 static EVT_UDECX_WDF_DEVICE_RESET EvtUdecxWdfDeviceReset;
+
+static VOID PlVUsbTrace(USHORT EventId,
+                        UCHAR Level,
+                        uint64_t RequestId,
+                        uint64_t DeviceId,
+                        uint32_t Code,
+                        LONG Status) {
+    EVENT_DESCRIPTOR desc;
+    EVENT_DATA_DESCRIPTOR data[4];
+
+    if (g_PlVUsbEtwRegHandle == 0) {
+        return;
+    }
+    memset(&desc, 0, sizeof(desc));
+    EventDescCreate(&desc, EventId, 0u, 0u, Level, 0u, 0u, 0x1ULL);
+    memset(data, 0, sizeof(data));
+    EventDataDescCreate(&data[0], &RequestId, sizeof(RequestId));
+    EventDataDescCreate(&data[1], &DeviceId, sizeof(DeviceId));
+    EventDataDescCreate(&data[2], &Code, sizeof(Code));
+    EventDataDescCreate(&data[3], &Status, sizeof(Status));
+    (void)EtwWrite(g_PlVUsbEtwRegHandle, &desc, NULL, 4u, data);
+}
+
+static VOID PlVUsbCompleteUrb(_In_ WDFREQUEST Request,
+                              NTSTATUS NtStatus,
+                              USBD_STATUS UsbdStatus,
+                              BOOLEAN UseUsbd,
+                              ULONG BytesCompleted) {
+    UdecxUrbSetBytesCompleted(Request, BytesCompleted);
+    if (UseUsbd) {
+        UdecxUrbComplete(Request, UsbdStatus);
+    } else {
+        UdecxUrbCompleteWithNtStatus(Request, NtStatus);
+    }
+}
+
+static ULONG PlVUsbCancelPollRequests(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
+                                      _In_opt_ WDFFILEOBJECT MatchFile) {
+    WDFREQUEST req = NULL;
+    ULONG cancelled = 0u;
+    WDFQUEUE queue = NULL;
+    NTSTATUS st;
+
+    if (ctx->Lock == NULL) {
+        return 0u;
+    }
+    WdfSpinLockAcquire(ctx->Lock);
+    if (ctx->QueuesActive && ctx->PollQueue != NULL) {
+        queue = ctx->PollQueue;
+    }
+    WdfSpinLockRelease(ctx->Lock);
+    if (queue == NULL) {
+        return 0u;
+    }
+
+    for (;;) {
+        req = NULL;
+        if (MatchFile != NULL) {
+            st = WdfIoQueueRetrieveRequestByFileObject(queue, MatchFile, &req);
+        } else {
+            st = WdfIoQueueRetrieveNextRequest(queue, &req);
+        }
+        if (!NT_SUCCESS(st) || req == NULL) {
+            break;
+        }
+        WdfRequestCompleteWithInformation(req, STATUS_CANCELLED, 0u);
+        cancelled++;
+    }
+    return cancelled;
+}
+
+static ULONG PlVUsbCancelPendingUrbs(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
+                                     uint8_t PortFilter,
+                                     uint8_t EpFilter,
+                                     _In_opt_ WDFFILEOBJECT FileFilter,
+                                     NTSTATUS NtStatus) {
+    WDFREQUEST toComplete[PL_VUSB_MAX_PENDING_URBS];
+    ULONG count = 0u;
+    WDFQUEUE queue = NULL;
+    WDFREQUEST prev = NULL;
+    WDFREQUEST cur = NULL;
+    NTSTATUS st;
+    ULONG i;
+    ULONG restarts = 0u;
+
+    if (ctx->Lock == NULL) {
+        return 0u;
+    }
+    WdfSpinLockAcquire(ctx->Lock);
+    if (ctx->QueuesActive && ctx->PendingUrbQueue != NULL && ctx->Broker != NULL) {
+        queue = ctx->PendingUrbQueue;
+    }
+    WdfSpinLockRelease(ctx->Lock);
+    if (queue == NULL) {
+        return 0u;
+    }
+
+    for (;;) {
+        BOOLEAN match = FALSE;
+        cur = NULL;
+        st = WdfIoQueueFindRequest(queue, prev, NULL, NULL, &cur);
+        if (prev != NULL) {
+            WdfObjectDereference(prev);
+            prev = NULL;
+        }
+        if (!NT_SUCCESS(st) || cur == NULL) {
+            if (st == STATUS_NOT_FOUND && restarts < 64u) {
+                restarts++;
+                prev = NULL;
+                if (count >= PL_VUSB_MAX_PENDING_URBS) {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+
+        WdfSpinLockAcquire(ctx->Lock);
+        if (ctx->Broker != NULL) {
+            for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+                PL_VUSB_PENDING_URB* slot = &ctx->Broker->Pending[i];
+                if (slot->InUse && slot->Request == cur) {
+                    if ((PortFilter == 0u || slot->PortIndex == PortFilter) &&
+                        (EpFilter == 0xFFu || slot->Header.endpoint_address == EpFilter) &&
+                        (FileFilter == NULL || slot->OwnerFile == FileFilter)) {
+                        match = TRUE;
+                    }
+                    break;
+                }
+            }
+        }
+        WdfSpinLockRelease(ctx->Lock);
+
+        if (match) {
+            WDFREQUEST retrieved = NULL;
+            NTSTATUS rst = WdfIoQueueRetrieveFoundRequest(queue, cur, &retrieved);
+            WdfObjectDereference(cur);
+            if (NT_SUCCESS(rst) && retrieved != NULL) {
+                BOOLEAN cleared = FALSE;
+                WdfSpinLockAcquire(ctx->Lock);
+                if (ctx->Broker != NULL) {
+                    for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+                        PL_VUSB_PENDING_URB* slot = &ctx->Broker->Pending[i];
+                        if (slot->InUse && slot->Request == retrieved &&
+                            (PortFilter == 0u || slot->PortIndex == PortFilter) &&
+                            (EpFilter == 0xFFu || slot->Header.endpoint_address == EpFilter) &&
+                            (FileFilter == NULL || slot->OwnerFile == FileFilter)) {
+                            slot->InUse = FALSE;
+                            cleared = TRUE;
+                            break;
+                        }
+                    }
+                }
+                WdfSpinLockRelease(ctx->Lock);
+                if (cleared) {
+                    if (count < PL_VUSB_MAX_PENDING_URBS) {
+                        toComplete[count++] = retrieved;
+                    } else {
+                        PlVUsbCompleteUrb(retrieved, NtStatus, 0, FALSE, 0u);
+                    }
+                } else {
+                    (void)WdfRequestRequeue(retrieved);
+                }
+            }
+            prev = NULL; /* Queue mutated; restart from head */
+            if (count >= PL_VUSB_MAX_PENDING_URBS) {
+                break;
+            }
+        } else {
+            prev = cur;
+        }
+    }
+
+    for (i = 0u; i < count; ++i) {
+        PlVUsbCompleteUrb(toComplete[i], NtStatus, 0, FALSE, 0u);
+    }
+    return count;
+}
+
+static VOID PlVUsbDrainPollQueue(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx) {
+    ULONG iter;
+
+    if (ctx->Lock == NULL) {
+        return;
+    }
+
+    for (iter = 0u; iter < (PL_VUSB_MAX_PENDING_URBS + PL_VUSB_MAX_EVENTS); ++iter) {
+        WDFREQUEST pollReq = NULL;
+        PVOID outBuf = NULL;
+        size_t outLen = 0u;
+        size_t written = 0u;
+        NTSTATUS compStatus = STATUS_SUCCESS;
+        BOOLEAN haveWork = FALSE;
+        ULONG bestIdx = PL_VUSB_MAX_PENDING_URBS;
+        uint64_t bestToken = 0u;
+        ULONG i;
+
+        WdfSpinLockAcquire(ctx->Lock);
+        if (!ctx->QueuesActive || ctx->Removing || ctx->PollQueue == NULL ||
+            ctx->Core == NULL || ctx->Broker == NULL) {
+            WdfSpinLockRelease(ctx->Lock);
+            break;
+        }
+
+        for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+            PL_VUSB_PENDING_URB* slot = &ctx->Broker->Pending[i];
+            if (slot->InUse && !slot->Delivered) {
+                if (bestIdx == PL_VUSB_MAX_PENDING_URBS || slot->Token < bestToken) {
+                    bestIdx = i;
+                    bestToken = slot->Token;
+                }
+            }
+        }
+        if (bestIdx < PL_VUSB_MAX_PENDING_URBS || ctx->Core->event_count > 0u) {
+            haveWork = TRUE;
+        }
+        if (!haveWork || !NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->PollQueue, &pollReq)) || pollReq == NULL) {
+            WdfSpinLockRelease(ctx->Lock);
+            break;
+        }
+
+        if (!NT_SUCCESS(WdfRequestRetrieveOutputBuffer(pollReq, PL_CONTRACT_HEADER_SIZE, &outBuf, &outLen)) ||
+            outBuf == NULL) {
+            compStatus = STATUS_BUFFER_TOO_SMALL;
+        } else if (bestIdx < PL_VUSB_MAX_PENDING_URBS) {
+            PL_VUSB_PENDING_URB* slot = &ctx->Broker->Pending[bestIdx];
+            size_t payloadLen = PL_USB_URB_HEADER_SIZE + (size_t)slot->OutDataLen;
+            if (payloadLen > PL_VUSB_MAX_REPLY_BYTES || outLen < PL_CONTRACT_HEADER_SIZE + payloadLen) {
+                compStatus = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                PlContractHeader hdr;
+                pl_contract_header_init(&hdr, PL_FAMILY_USB, PL_USB_OP_SUBMIT_URB,
+                                        slot->Token, 0u, slot->DeviceId);
+                hdr.flags = PL_CFLAG_EVENT;
+                hdr.device_generation = slot->Generation;
+                hdr.event_seq = ++ctx->Core->event_seq;
+                if (pl_usb_urb_header_encode(&slot->Header, ctx->Broker->ScratchPayload,
+                                             PL_VUSB_MAX_REPLY_BYTES) == PL_CSTATUS_OK) {
+                    if (slot->OutDataLen > 0u) {
+                        memcpy(ctx->Broker->ScratchPayload + PL_USB_URB_HEADER_SIZE,
+                               slot->OutData, slot->OutDataLen);
+                    }
+                    if (pl_contract_encode_frame(&hdr, ctx->Broker->ScratchPayload, payloadLen,
+                                                 (uint8_t*)outBuf, outLen, &written) == PL_CSTATUS_OK) {
+                        slot->Delivered = TRUE;
+                        compStatus = STATUS_SUCCESS;
+                    } else {
+                        compStatus = STATUS_BUFFER_TOO_SMALL;
+                    }
+                } else {
+                    compStatus = STATUS_INTERNAL_ERROR;
+                }
+            }
+        } else {
+            PlVUsbEventEntry ev;
+            if (pl_vusb_controller_pop_event(ctx->Core, &ev)) {
+                PlContractHeader hdr;
+                pl_contract_header_init(&hdr, ev.family_id, ev.op_code, 0u, 0u, ev.device_id);
+                hdr.flags = PL_CFLAG_EVENT;
+                hdr.event_seq = ev.event_seq;
+                if (pl_contract_encode_frame(&hdr, ev.payload, ev.payload_len,
+                                             (uint8_t*)outBuf, outLen, &written) == PL_CSTATUS_OK) {
+                    compStatus = STATUS_SUCCESS;
+                } else {
+                    compStatus = STATUS_BUFFER_TOO_SMALL;
+                }
+            } else {
+                compStatus = STATUS_CANCELLED;
+            }
+        }
+        WdfSpinLockRelease(ctx->Lock);
+
+        WdfRequestCompleteWithInformation(pollReq, compStatus, written);
+        if (!NT_SUCCESS(compStatus)) {
+            break;
+        }
+    }
+}
+
+static BOOLEAN PlVUsbCompleteUrbByToken(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
+                                        uint64_t Token,
+                                        _In_ const PlUsbUrbHeader* CompUrb,
+                                        _In_reads_bytes_opt_(InDataLen) const uint8_t* InData,
+                                        size_t InDataLen) {
+    WDFQUEUE queue = NULL;
+    WDFREQUEST targetReq = NULL;
+    WDFREQUEST prev = NULL;
+    WDFREQUEST cur = NULL;
+    WDFREQUEST retrieved = NULL;
+    BOOLEAN isIn = FALSE;
+    ULONG i;
+    ULONG restarts = 0u;
+
+    if (Token == 0u || ctx->Lock == NULL) {
+        return FALSE;
+    }
+
+    WdfSpinLockAcquire(ctx->Lock);
+    if (ctx->QueuesActive && ctx->PendingUrbQueue != NULL && ctx->Broker != NULL) {
+        queue = ctx->PendingUrbQueue;
+        for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+            if (ctx->Broker->Pending[i].InUse && ctx->Broker->Pending[i].Token == Token) {
+                targetReq = ctx->Broker->Pending[i].Request;
+                break;
+            }
+        }
+    }
+    WdfSpinLockRelease(ctx->Lock);
+
+    if (queue == NULL || targetReq == NULL) {
+        return FALSE;
+    }
+
+    for (;;) {
+        NTSTATUS st;
+        cur = NULL;
+        st = WdfIoQueueFindRequest(queue, prev, NULL, NULL, &cur);
+        if (prev != NULL) {
+            WdfObjectDereference(prev);
+            prev = NULL;
+        }
+        if (!NT_SUCCESS(st) || cur == NULL) {
+            if (st == STATUS_NOT_FOUND && restarts < 16u) {
+                restarts++;
+                prev = NULL;
+                continue;
+            }
+            return FALSE;
+        }
+        if (cur == targetReq) {
+            NTSTATUS rst = WdfIoQueueRetrieveFoundRequest(queue, cur, &retrieved);
+            WdfObjectDereference(cur);
+            if (!NT_SUCCESS(rst) || retrieved == NULL) {
+                return FALSE;
+            }
+            break;
+        }
+        prev = cur;
+    }
+
+    /* Confirm slot token under Lock to guard against WDFREQUEST handle ABA */
+    {
+        BOOLEAN matched = FALSE;
+        WdfSpinLockAcquire(ctx->Lock);
+        if (ctx->Broker != NULL) {
+            for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+                PL_VUSB_PENDING_URB* slot = &ctx->Broker->Pending[i];
+                if (slot->InUse && slot->Token == Token && slot->Request == retrieved) {
+                    isIn = (slot->Header.transfer_type == (uint8_t)PL_USB_XFER_CONTROL)
+                         ? ((slot->Header.setup_packet[0] & 0x80u) != 0u)
+                         : ((slot->Header.endpoint_address & 0x80u) != 0u);
+                    slot->InUse = FALSE;
+                    matched = TRUE;
+                    break;
+                }
+            }
+        }
+        WdfSpinLockRelease(ctx->Lock);
+        if (!matched) {
+            (void)WdfRequestRequeue(retrieved);
+            return FALSE;
+        }
+    }
+
+    /* Copy IN bytes and complete UdeCx URB strictly outside spinlock */
+    {
+        ULONG bytesDone = CompUrb->actual_length;
+        if (isIn && CompUrb->urb_status == PL_CSTATUS_OK && InDataLen > 0u && InData != NULL) {
+            PUCHAR urbBuf = NULL;
+            ULONG urbBufLen = 0u;
+            if (NT_SUCCESS(UdecxUrbRetrieveBuffer(retrieved, &urbBuf, &urbBufLen)) && urbBuf != NULL) {
+                size_t copyLen = usb_min_size(InDataLen, (size_t)urbBufLen);
+                if (copyLen > (size_t)bytesDone) {
+                    copyLen = (size_t)bytesDone;
+                }
+                if (copyLen > 0u) {
+                    memcpy(urbBuf, InData, copyLen);
+                }
+                bytesDone = (ULONG)copyLen;
+            } else {
+                bytesDone = 0u;
+            }
+        }
+        if (CompUrb->urb_status == PL_CSTATUS_OK) {
+            PlVUsbCompleteUrb(retrieved, STATUS_SUCCESS, 0, FALSE, bytesDone);
+        } else if (CompUrb->urb_status == PL_CSTATUS_STALLED) {
+            PlVUsbCompleteUrb(retrieved, STATUS_UNSUCCESSFUL, USBD_STATUS_STALL_PID, TRUE, 0u);
+        } else if (CompUrb->urb_status == PL_CSTATUS_DEVICE_REMOVED) {
+            PlVUsbCompleteUrb(retrieved, STATUS_DEVICE_REMOVED, 0, FALSE, 0u);
+        } else if (CompUrb->urb_status == PL_CSTATUS_CANCELLED) {
+            PlVUsbCompleteUrb(retrieved, STATUS_CANCELLED, 0, FALSE, 0u);
+        } else {
+            PlVUsbCompleteUrb(retrieved, STATUS_UNSUCCESSFUL, 0, FALSE, 0u);
+        }
+    }
+    return TRUE;
+}
+
+_Use_decl_annotations_
+static VOID EvtPollCanceledOnQueue(WDFQUEUE Queue, WDFREQUEST Request) {
+    UNREFERENCED_PARAMETER(Queue);
+    WdfRequestCompleteWithInformation(Request, STATUS_CANCELLED, 0u);
+}
+
+_Use_decl_annotations_
+static VOID EvtPendingUrbCanceledOnQueue(WDFQUEUE Queue, WDFREQUEST Request) {
+    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(device);
+    BOOLEAN notify = FALSE;
+    ULONG i;
+
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        if (ctx->Broker != NULL) {
+            for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+                if (ctx->Broker->Pending[i].InUse && ctx->Broker->Pending[i].Request == Request) {
+                    if (ctx->Broker->Pending[i].Delivered && ctx->Core != NULL) {
+                        PlCancelPayload cp;
+                        uint8_t cpRaw[PL_CANCEL_PAYLOAD_SIZE];
+                        cp.target_request_id = ctx->Broker->Pending[i].Token;
+                        if (pl_cancel_encode(&cp, cpRaw, sizeof(cpRaw)) == PL_CSTATUS_OK) {
+                            usb_push_event(ctx->Core, PL_FAMILY_CONTROL, PL_OP_CANCEL,
+                                           ctx->Broker->Pending[i].DeviceId, cpRaw, sizeof(cpRaw));
+                            notify = TRUE;
+                        }
+                    }
+                    ctx->Broker->Pending[i].InUse = FALSE;
+                    break;
+                }
+            }
+        }
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    PlVUsbCompleteUrb(Request, STATUS_CANCELLED, 0, FALSE, 0u);
+    if (notify) {
+        PlVUsbDrainPollQueue(ctx);
+    }
+}
 
 _Use_decl_annotations_
 static VOID EvtUdecxUsbEndpointReset(UDECXUSBENDPOINT UdecxUsbEndpoint, WDFREQUEST Request) {
@@ -1636,6 +2298,7 @@ static VOID EvtUdecxUsbEndpointReset(UDECXUSBENDPOINT UdecxUsbEndpoint, WDFREQUE
     }
     WdfSpinLockRelease(ctrlCtx->Lock);
 
+    (void)PlVUsbCancelPendingUrbs(ctrlCtx, epCtx->PortIndex, epCtx->EndpointAddress, NULL, STATUS_CANCELLED);
     WdfRequestComplete(Request, STATUS_SUCCESS);
 }
 
@@ -1649,56 +2312,95 @@ static VOID PlVUsbEvtEndpointIoInternalDeviceControl(WDFQUEUE Queue, WDFREQUEST 
 
     PPL_VUSB_EP_QUEUE_CTX qCtx = PlVUsbGetEpQueueCtx(Queue);
     PPL_VUSB_CONTROLLER_WDF_CTX ctrlCtx = PlVUsbGetControllerCtx(qCtx->ControllerDevice);
-
     PlUsbUrbHeader reqUrb;
-    PlUsbUrbHeader outUrb;
     PUCHAR transferBuf = NULL;
     ULONG transferLen = 0u;
     WDF_USB_CONTROL_SETUP_PACKET setupPkt;
-    PlContractStatus cst = PL_CSTATUS_INVALID_ARG;
+    BOOLEAN isIn = FALSE;
+    uint32_t outCopyLen = 0u;
     NTSTATUS ntStatus = STATUS_SUCCESS;
+    ULONG freeIdx = PL_VUSB_MAX_PENDING_URBS;
+    ULONG i;
 
     memset(&reqUrb, 0, sizeof(reqUrb));
-    memset(&outUrb, 0, sizeof(outUrb));
     reqUrb.endpoint_address = qCtx->EndpointAddress;
     reqUrb.transfer_type = qCtx->TransferType;
 
     if (qCtx->TransferType == (uint8_t)PL_USB_XFER_CONTROL) {
         ntStatus = UdecxUrbRetrieveControlSetupPacket(Request, &setupPkt);
-        if (NT_SUCCESS(ntStatus)) {
-            memcpy(reqUrb.setup_packet, setupPkt.Generic.Bytes, 8u);
+        if (!NT_SUCCESS(ntStatus)) {
+            PlVUsbCompleteUrb(Request, STATUS_INVALID_PARAMETER, 0, FALSE, 0u);
+            return;
         }
+        memcpy(reqUrb.setup_packet, setupPkt.Generic.Bytes, 8u);
+        isIn = ((reqUrb.setup_packet[0] & 0x80u) != 0u);
+    } else {
+        isIn = ((qCtx->EndpointAddress & 0x80u) != 0u);
     }
-    if (!NT_SUCCESS(UdecxUrbRetrieveBuffer(Request, &transferBuf, &transferLen)) || !transferBuf) {
+
+    if (!NT_SUCCESS(UdecxUrbRetrieveBuffer(Request, &transferBuf, &transferLen)) || transferBuf == NULL) {
         transferBuf = NULL;
         transferLen = 0u;
     }
     reqUrb.transfer_length = (transferLen <= PL_VUSB_MAX_URB_DATA) ? transferLen : PL_VUSB_MAX_URB_DATA;
+    if (!isIn && transferBuf != NULL && reqUrb.transfer_length > 0u) {
+        outCopyLen = reqUrb.transfer_length;
+    }
 
-    if (NT_SUCCESS(ntStatus) && qCtx->PortIndex >= 1u && qCtx->PortIndex <= PL_VUSB_MAX_PORTS) {
-        WdfSpinLockAcquire(ctrlCtx->Lock);
-        if (ctrlCtx->Core != NULL) {
-            cst = pl_vusb_port_submit_urb(&ctrlCtx->Core->ports[qCtx->PortIndex - 1u],
-                                          &reqUrb,
-                                          transferBuf, (size_t)reqUrb.transfer_length,
-                                          &outUrb,
-                                          transferBuf, (size_t)reqUrb.transfer_length);
-        } else {
-            cst = PL_CSTATUS_DEVICE_REMOVED;
-        }
+    if (qCtx->PortIndex < 1u || qCtx->PortIndex > PL_VUSB_MAX_PORTS || ctrlCtx->Lock == NULL) {
+        PlVUsbCompleteUrb(Request, STATUS_DEVICE_REMOVED, 0, FALSE, 0u);
+        return;
+    }
+
+    WdfSpinLockAcquire(ctrlCtx->Lock);
+    if (!ctrlCtx->QueuesActive || ctrlCtx->Removing || ctrlCtx->PendingUrbQueue == NULL ||
+        ctrlCtx->Core == NULL || ctrlCtx->Broker == NULL ||
+        !ctrlCtx->Core->ports[qCtx->PortIndex - 1u].attached) {
         WdfSpinLockRelease(ctrlCtx->Lock);
+        PlVUsbCompleteUrb(Request, STATUS_DEVICE_REMOVED, 0, FALSE, 0u);
+        return;
     }
 
-    UdecxUrbSetBytesCompleted(Request, outUrb.actual_length);
-    if (cst == PL_CSTATUS_OK) {
-        UdecxUrbCompleteWithNtStatus(Request, STATUS_SUCCESS);
-    } else if (cst == PL_CSTATUS_STALLED) {
-        UdecxUrbComplete(Request, USBD_STATUS_STALL_PID);
-    } else if (cst == PL_CSTATUS_DEVICE_REMOVED) {
-        UdecxUrbCompleteWithNtStatus(Request, STATUS_DEVICE_REMOVED);
-    } else {
-        UdecxUrbCompleteWithNtStatus(Request, STATUS_UNSUCCESSFUL);
+    for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
+        if (!ctrlCtx->Broker->Pending[i].InUse) {
+            freeIdx = i;
+            break;
+        }
     }
+    if (freeIdx >= PL_VUSB_MAX_PENDING_URBS) {
+        WdfSpinLockRelease(ctrlCtx->Lock);
+        PlVUsbCompleteUrb(Request, STATUS_INSUFFICIENT_RESOURCES, 0, FALSE, 0u);
+        return;
+    }
+
+    {
+        PL_VUSB_PENDING_URB* slot = &ctrlCtx->Broker->Pending[freeIdx];
+        PlVUsbPortState* port = &ctrlCtx->Core->ports[qCtx->PortIndex - 1u];
+        slot->InUse = TRUE;
+        slot->Delivered = FALSE;
+        slot->PortIndex = qCtx->PortIndex;
+        slot->Reserved0 = 0u;
+        slot->Generation = port->generation;
+        slot->DeviceId = port->device_id;
+        slot->Token = ++ctrlCtx->Broker->NextToken;
+        slot->Request = Request;
+        slot->OwnerFile = ctrlCtx->PortOwners[qCtx->PortIndex - 1u];
+        slot->Header = reqUrb;
+        slot->OutDataLen = outCopyLen;
+        if (outCopyLen > 0u) {
+            memcpy(slot->OutData, transferBuf, outCopyLen);
+        }
+        ntStatus = WdfRequestForwardToIoQueue(Request, ctrlCtx->PendingUrbQueue);
+        if (!NT_SUCCESS(ntStatus)) {
+            slot->InUse = FALSE;
+            WdfSpinLockRelease(ctrlCtx->Lock);
+            PlVUsbCompleteUrb(Request, ntStatus, 0, FALSE, 0u);
+            return;
+        }
+    }
+    WdfSpinLockRelease(ctrlCtx->Lock);
+
+    PlVUsbDrainPollQueue(ctrlCtx);
 }
 
 static NTSTATUS PlVUsbCreateAndAttachEndpoint(WDFDEVICE ControllerDevice,
@@ -1739,7 +2441,9 @@ static NTSTATUS PlVUsbCreateAndAttachEndpoint(WDFDEVICE ControllerDevice,
     epCtx->EndpointAddress = EndpointAddress;
     epCtx->TransferType = TransferType;
 
-    WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchSequential);
+    /* Parallel, non-power-managed queue: multiple URBs forward concurrently into PendingUrbQueue */
+    WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchParallel);
+    qCfg.PowerManaged = WdfFalse;
     qCfg.EvtIoInternalDeviceControl = PlVUsbEvtEndpointIoInternalDeviceControl;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, PL_VUSB_EP_QUEUE_CTX);
     qAttrs.ParentObject = epObj;
@@ -1806,7 +2510,6 @@ static VOID EvtUsbDeviceEndpointsConfigure(UDECXUSBDEVICE UdecxUsbDevice,
     ULONG i;
 
     if (Params != NULL) {
-        /* Release endpoints torn down by configuration/alternate-setting changes */
         for (i = 0u; i < Params->ReleasedEndpointsCount; ++i) {
             UDECXUSBENDPOINT relEp = Params->ReleasedEndpoints[i];
             if (relEp != NULL) {
@@ -1837,6 +2540,9 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     PPL_VUSB_CONTROLLER_WDF_CTX ctrlCtx = PlVUsbGetControllerCtx(ControllerDevice);
     uint8_t devDescCopy[18];
     uint8_t cfgDescCopy[PL_VUSB_MAX_CONFIG_DESC];
+    uint8_t strBuf[128];
+    PlVUsbPersonality personality = PL_VUSB_PERSONALITY_NONE;
+    uint8_t speed = (uint8_t)PL_VUSB_SPEED_FULL;
     size_t cfgDescLen = 0u;
     PUDECXUSBDEVICE_INIT devInit = NULL;
     UDECXUSBDEVICE udeDevice = NULL;
@@ -1858,6 +2564,8 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
         cfgDescLen = sizeof(cfgDescCopy);
     }
     memcpy(cfgDescCopy, ctrlCtx->Core->ports[PortIndex - 1u].config_desc, cfgDescLen);
+    personality = ctrlCtx->Core->ports[PortIndex - 1u].personality;
+    speed = ctrlCtx->Core->ports[PortIndex - 1u].speed;
     WdfSpinLockRelease(ctrlCtx->Lock);
 
     devInit = UdecxUsbDeviceInitAllocate(ControllerDevice);
@@ -1865,7 +2573,11 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    UdecxUsbDeviceInitSetSpeed(devInit, UdecxUsbFullSpeed);
+    UdecxUsbDeviceInitSetSpeed(devInit,
+                               (speed == (uint8_t)PL_VUSB_SPEED_HIGH ||
+                                personality == PL_VUSB_PERSONALITY_VENDOR_BULK)
+                                   ? UdecxUsbHighSpeed
+                                   : UdecxUsbFullSpeed);
     UdecxUsbDeviceInitSetEndpointsType(devInit, UdecxEndpointTypeDynamic);
 
     UDECX_USB_DEVICE_CALLBACKS_INIT(&stateCbs);
@@ -1874,9 +2586,31 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     stateCbs.EvtUsbDeviceEndpointsConfigure = EvtUsbDeviceEndpointsConfigure;
     UdecxUsbDeviceInitSetStateChangeCallbacks(devInit, &stateCbs);
 
-    status = UdecxUsbDeviceInitAddDescriptor(devInit, devDescCopy, (USHORT)sizeof(devDescCopy));
-    if (NT_SUCCESS(status)) {
-        status = UdecxUsbDeviceInitAddDescriptor(devInit, cfgDescCopy, (USHORT)cfgDescLen);
+    status = STATUS_SUCCESS;
+    /* Serve VENDOR_BULK (bcdUSB=0x0210 + MS OS 2.0 BOS) descriptors dynamically on EP0
+     * so udecx.sys forwards GET_DESCRIPTOR (including BOS 0x0F) and MS OS 2.0 vendor
+     * requests directly to the broker. */
+    if (personality != PL_VUSB_PERSONALITY_VENDOR_BULK) {
+        status = UdecxUsbDeviceInitAddDescriptor(devInit, devDescCopy, (USHORT)sizeof(devDescCopy));
+        if (NT_SUCCESS(status)) {
+            status = UdecxUsbDeviceInitAddDescriptor(devInit, cfgDescCopy, (USHORT)cfgDescLen);
+        }
+        if (NT_SUCCESS(status)) {
+            strBuf[0] = 4u; strBuf[1] = 0x03u; strBuf[2] = 0x09u; strBuf[3] = 0x04u;
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, 4u, 0u);
+        }
+        if (NT_SUCCESS(status)) {
+            size_t slen = usb_encode_string_desc_ascii("PeripheralLink Virtualization Lab", strBuf, sizeof(strBuf));
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 1u);
+        }
+        if (NT_SUCCESS(status)) {
+            size_t slen = usb_encode_string_desc_ascii(usb_product_name_for_personality(personality), strBuf, sizeof(strBuf));
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 2u);
+        }
+        if (NT_SUCCESS(status)) {
+            size_t slen = usb_encode_string_desc_ascii("PL-VUSB-0001", strBuf, sizeof(strBuf));
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 3u);
+        }
     }
     if (NT_SUCCESS(status)) {
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, PL_VUSB_UDE_DEV_CTX);
@@ -1884,6 +2618,7 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     }
     if (!NT_SUCCESS(status)) {
         if (devInit) UdecxUsbDeviceInitFree(devInit);
+        PlVUsbTrace(10u, 2u, 0u, PortIndex, (uint32_t)personality, status);
         return status;
     }
 
@@ -1902,6 +2637,7 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     } else {
         WdfObjectDelete(udeDevice);
     }
+    PlVUsbTrace(11u, NT_SUCCESS(status) ? 4u : 2u, 0u, PortIndex, (uint32_t)personality, status);
     return status;
 }
 
@@ -1916,12 +2652,145 @@ static VOID PlVUsbWdfPlugOutPort(WDFDEVICE ControllerDevice, uint8_t PortIndex) 
     WdfSpinLockAcquire(ctrlCtx->Lock);
     udeDevice = ctrlCtx->PortDevices[PortIndex - 1u];
     ctrlCtx->PortDevices[PortIndex - 1u] = NULL;
+    ctrlCtx->PortOwners[PortIndex - 1u] = NULL;
     WdfSpinLockRelease(ctrlCtx->Lock);
 
+    (void)PlVUsbCancelPendingUrbs(ctrlCtx, PortIndex, 0xFFu, NULL, STATUS_DEVICE_REMOVED);
+
     if (udeDevice != NULL) {
-        /* UdecxUsbDevicePlugOutAndDelete must run outside spinlock */
         (void)UdecxUsbDevicePlugOutAndDelete(udeDevice);
     }
+    PlVUsbTrace(12u, 4u, 0u, PortIndex, 0u, STATUS_SUCCESS);
+}
+
+_Use_decl_annotations_
+static VOID EvtFileCleanup(WDFFILEOBJECT FileObject) {
+    WDFDEVICE device;
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx;
+    uint8_t portsToUnplug[PL_VUSB_MAX_PORTS];
+    ULONG unplugCount = 0u;
+    ULONG i;
+
+    if (FileObject == NULL) {
+        return;
+    }
+    device = WdfFileObjectGetDevice(FileObject);
+    ctx = PlVUsbGetControllerCtx(device);
+    if (ctx->Lock == NULL) {
+        return;
+    }
+
+    (void)PlVUsbCancelPollRequests(ctx, FileObject);
+    (void)PlVUsbCancelPendingUrbs(ctx, 0u, 0xFFu, FileObject, STATUS_DEVICE_REMOVED);
+
+    WdfSpinLockAcquire(ctx->Lock);
+    for (i = 0u; i < PL_VUSB_MAX_PORTS; ++i) {
+        if (ctx->PortOwners[i] == FileObject) {
+            portsToUnplug[unplugCount++] = (uint8_t)(i + 1u);
+            if (ctx->Core != NULL && ctx->Core->ports[i].attached) {
+                (void)pl_vusb_controller_detach_device(ctx->Core, ctx->Core->ports[i].device_id, true, NULL);
+            }
+        }
+    }
+    WdfSpinLockRelease(ctx->Lock);
+
+    for (i = 0u; i < unplugCount; ++i) {
+        PlVUsbWdfPlugOutPort(device, portsToUnplug[i]);
+    }
+    PlVUsbTrace(20u, 4u, 0u, 0u, unplugCount, STATUS_SUCCESS);
+}
+
+_Use_decl_annotations_
+static VOID EvtFileClose(WDFFILEOBJECT FileObject) {
+    UNREFERENCED_PARAMETER(FileObject);
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, WDFCMRESLIST ResourcesTranslated) {
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(Device);
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->QueuesActive = TRUE;
+        ctx->Removing = FALSE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    PlVUsbTrace(1u, 4u, 0u, 0u, 0u, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated) {
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(Device);
+    uint8_t portIdx;
+
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->Removing = TRUE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    (void)PlVUsbCancelPollRequests(ctx, NULL);
+    (void)PlVUsbCancelPendingUrbs(ctx, 0u, 0xFFu, NULL, STATUS_DEVICE_REMOVED);
+
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->QueuesActive = FALSE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    for (portIdx = 1u; portIdx <= PL_VUSB_MAX_PORTS; ++portIdx) {
+        PlVUsbWdfPlugOutPort(Device, portIdx);
+    }
+    PlVUsbTrace(2u, 4u, 0u, 0u, 0u, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
+    UNREFERENCED_PARAMETER(Device);
+    PlVUsbTrace(3u, 4u, 0u, 0u, (uint32_t)PreviousState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(Device);
+    if (TargetState != WdfPowerDeviceD0) {
+        (void)PlVUsbCancelPendingUrbs(ctx, 0u, 0xFFu, NULL, STATUS_CANCELLED);
+    }
+    PlVUsbTrace(4u, 4u, 0u, 0u, (uint32_t)TargetState, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDeviceQueryRemove(WDFDEVICE Device) {
+    UNREFERENCED_PARAMETER(Device);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDeviceQueryStop(WDFDEVICE Device) {
+    UNREFERENCED_PARAMETER(Device);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static VOID EvtDeviceSurpriseRemoval(WDFDEVICE Device) {
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(Device);
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->Removing = TRUE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    (void)PlVUsbCancelPollRequests(ctx, NULL);
+    (void)PlVUsbCancelPendingUrbs(ctx, 0u, 0xFFu, NULL, STATUS_DEVICE_REMOVED);
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->QueuesActive = FALSE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    PlVUsbTrace(5u, 4u, 0u, 0u, 0u, STATUS_SUCCESS);
 }
 
 _Use_decl_annotations_
@@ -1929,7 +2798,15 @@ static VOID EvtControllerCleanup(WDFOBJECT DeviceObject) {
     WDFDEVICE device = (WDFDEVICE)DeviceObject;
     PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(device);
     PlVUsbControllerState* coreToFree = NULL;
+    PL_VUSB_BROKER_STATE* brokerToFree = NULL;
     uint8_t portIdx;
+
+    if (ctx->Lock != NULL) {
+        WdfSpinLockAcquire(ctx->Lock);
+        ctx->QueuesActive = FALSE;
+        ctx->Removing = TRUE;
+        WdfSpinLockRelease(ctx->Lock);
+    }
     for (portIdx = 1u; portIdx <= PL_VUSB_MAX_PORTS; ++portIdx) {
         PlVUsbWdfPlugOutPort(device, portIdx);
     }
@@ -1937,13 +2814,40 @@ static VOID EvtControllerCleanup(WDFOBJECT DeviceObject) {
         WdfSpinLockAcquire(ctx->Lock);
         coreToFree = ctx->Core;
         ctx->Core = NULL;
+        brokerToFree = ctx->Broker;
+        ctx->Broker = NULL;
         WdfSpinLockRelease(ctx->Lock);
     } else {
         coreToFree = ctx->Core;
         ctx->Core = NULL;
+        brokerToFree = ctx->Broker;
+        ctx->Broker = NULL;
+    }
+    if (brokerToFree != NULL) {
+        ExFreePoolWithTag(brokerToFree, PL_VUSB_BROKER_POOL_TAG);
     }
     if (coreToFree != NULL) {
         ExFreePoolWithTag(coreToFree, PL_VUSB_POOL_TAG);
+    }
+}
+
+_Use_decl_annotations_
+static VOID EvtControllerDestroy(WDFOBJECT DeviceObject) {
+    WDFDEVICE device = (WDFDEVICE)DeviceObject;
+    PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(device);
+    if (ctx->Lock != NULL) {
+        WDFSPINLOCK lock = ctx->Lock;
+        ctx->Lock = NULL;
+        WdfObjectDelete(lock);
+    }
+}
+
+_Use_decl_annotations_
+static VOID EvtDriverUnload(WDFDRIVER Driver) {
+    UNREFERENCED_PARAMETER(Driver);
+    if (g_PlVUsbEtwRegHandle != 0) {
+        (void)EtwUnregister(g_PlVUsbEtwRegHandle);
+        g_PlVUsbEtwRegHandle = 0;
     }
 }
 
@@ -1965,6 +2869,7 @@ _Use_decl_annotations_
 static VOID EvtUdecxWdfDeviceReset(WDFDEVICE UdecxWdfDevice) {
     PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(UdecxWdfDevice);
     size_t i;
+    (void)PlVUsbCancelPendingUrbs(ctx, 0u, 0xFFu, NULL, STATUS_CANCELLED);
     WdfSpinLockAcquire(ctx->Lock);
     if (ctx->Core != NULL) {
         for (i = 0u; i < PL_VUSB_MAX_PORTS; ++i) {
@@ -1986,16 +2891,48 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     size_t bytesReturned = 0u;
 
+    if (IoControlCode == IOCTL_PL_POLL_EVENT) {
+        if (OutputBufferLength < PL_CONTRACT_HEADER_SIZE) {
+            WdfRequestCompleteWithInformation(Request, STATUS_BUFFER_TOO_SMALL, 0u);
+            return;
+        }
+        WdfSpinLockAcquire(ctx->Lock);
+        if (!ctx->QueuesActive || ctx->Removing || ctx->PollQueue == NULL) {
+            WdfSpinLockRelease(ctx->Lock);
+            WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_REMOVED, 0u);
+            return;
+        }
+        status = WdfRequestForwardToIoQueue(Request, ctx->PollQueue);
+        WdfSpinLockRelease(ctx->Lock);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestCompleteWithInformation(Request, status, 0u);
+            return;
+        }
+        PlVUsbDrainPollQueue(ctx);
+        return;
+    }
+
+    if (IoControlCode == IOCTL_PL_CANCEL_ALL) {
+        WDFFILEOBJECT fo = WdfRequestGetFileObject(Request);
+        (void)PlVUsbCancelPollRequests(ctx, fo);
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0u);
+        return;
+    }
+
     if (IoControlCode == IOCTL_PL_TRANSACT) {
         PVOID inBuf = NULL;
         PVOID outBuf = NULL;
         PlContractHeader reqHdr;
         PlContractHeader respHdr;
+        const uint8_t* reqPayload = NULL;
+        size_t reqPayloadLen = 0u;
         bool reqHdrOk = false;
         bool isDetachOp = false;
+        bool isControllerRemove = false;
         uint8_t preDetachPort = 0u;
         uint8_t plugPort = 0u;
         uint8_t unplugPort = 0u;
+        WDFFILEOBJECT callerFile = WdfRequestGetFileObject(Request);
 
         status = WdfRequestRetrieveInputBuffer(Request, PL_CONTRACT_HEADER_SIZE, &inBuf, NULL);
         if (NT_SUCCESS(status)) {
@@ -2004,15 +2941,48 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         if (NT_SUCCESS(status)) {
             PlContractStatus cst;
 
-            /*
-             * METHOD_BUFFERED aliasing invariant: inBuf == outBuf (single SystemBuffer).
-             * Decode the incoming request header BEFORE pl_vusb_controller_handle_frame
-             * overwrites outBuf with the response frame.
-             */
-            reqHdrOk = (pl_contract_decode_header((const uint8_t*)inBuf, InputBufferLength, &reqHdr) == PL_CSTATUS_OK);
+            reqHdrOk = (pl_contract_validate_frame((const uint8_t*)inBuf, InputBufferLength,
+                                                   &reqHdr, &reqPayload, &reqPayloadLen) == PL_CSTATUS_OK);
+
+            /* Handle broker completion of a queued UdeCx URB before touching aliased outBuf */
+            if (reqHdrOk && reqHdr.family_id == PL_FAMILY_USB &&
+                reqHdr.op_code == PL_USB_OP_COMPLETE_URB && reqHdr.request_id != 0u &&
+                reqPayloadLen >= PL_USB_URB_HEADER_SIZE) {
+                PlUsbUrbHeader compUrb;
+                if (pl_usb_urb_header_decode(reqPayload, reqPayloadLen, &compUrb) == PL_CSTATUS_OK) {
+                    const uint8_t* inData = (reqPayloadLen > PL_USB_URB_HEADER_SIZE)
+                                          ? (reqPayload + PL_USB_URB_HEADER_SIZE)
+                                          : NULL;
+                    size_t inDataLen = reqPayloadLen - PL_USB_URB_HEADER_SIZE;
+                    {
+                        BOOLEAN done = PlVUsbCompleteUrbByToken(ctx, reqHdr.request_id, &compUrb, inData, inDataLen);
+                        PlContractHeader ack;
+                        pl_contract_header_init(&ack, PL_FAMILY_USB, PL_USB_OP_COMPLETE_URB,
+                                                reqHdr.request_id, reqHdr.session_id, reqHdr.device_id);
+                        ack.flags = PL_CFLAG_RESPONSE;
+                        ack.status = done ? PL_CSTATUS_OK : PL_CSTATUS_NOT_FOUND;
+                        if (ctx->Lock != NULL) {
+                            WdfSpinLockAcquire(ctx->Lock);
+                            if (ctx->Core != NULL) {
+                                ack.event_seq = ++ctx->Core->event_seq;
+                            }
+                            WdfSpinLockRelease(ctx->Lock);
+                        }
+                        cst = pl_contract_encode_frame(&ack, NULL, 0u, (uint8_t*)outBuf,
+                                                       OutputBufferLength, &bytesReturned);
+                        WdfRequestCompleteWithInformation(
+                            Request, (cst == PL_CSTATUS_OK) ? STATUS_SUCCESS : STATUS_BUFFER_TOO_SMALL,
+                            bytesReturned);
+                        return;
+                    }
+                }
+            }
+
             isDetachOp = reqHdrOk &&
                 ((reqHdr.family_id == PL_FAMILY_USB && reqHdr.op_code == PL_USB_OP_DETACH_DEVICE) ||
                  (reqHdr.family_id == PL_FAMILY_CONTROL && reqHdr.op_code == PL_OP_DEVICE_REMOVE));
+            isControllerRemove = reqHdrOk && reqHdr.family_id == PL_FAMILY_CONTROL &&
+                                 reqHdr.op_code == PL_OP_DEVICE_REMOVE && reqHdr.device_id == 0u;
 
             WdfSpinLockAcquire(ctx->Lock);
             if (ctx->Core == NULL) {
@@ -2037,6 +3007,9 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                         reqHdr.op_code == PL_USB_OP_ATTACH_DEVICE &&
                         bytesReturned >= PL_CONTRACT_HEADER_SIZE + 1u) {
                         plugPort = ((const uint8_t*)outBuf)[PL_CONTRACT_HEADER_SIZE];
+                        if (plugPort >= 1u && plugPort <= PL_VUSB_MAX_PORTS) {
+                            ctx->PortOwners[plugPort - 1u] = callerFile;
+                        }
                     } else if (isDetachOp && preDetachPort >= 1u && preDetachPort <= PL_VUSB_MAX_PORTS) {
                         unplugPort = preDetachPort;
                     }
@@ -2045,10 +3018,29 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             WdfSpinLockRelease(ctx->Lock);
 
             if (plugPort >= 1u && plugPort <= PL_VUSB_MAX_PORTS) {
-                (void)PlVUsbWdfPlugInPort(device, plugPort);
+                NTSTATUS plugSt = PlVUsbWdfPlugInPort(device, plugPort);
+                if (!NT_SUCCESS(plugSt)) {
+                    WdfSpinLockAcquire(ctx->Lock);
+                    ctx->PortOwners[plugPort - 1u] = NULL;
+                    if (ctx->Core != NULL) {
+                        (void)pl_vusb_controller_detach_device(ctx->Core, reqHdr.device_id, true, NULL);
+                    }
+                    WdfSpinLockRelease(ctx->Lock);
+                    cst = PL_CSTATUS_IO_ERROR;
+                }
             }
             if (unplugPort >= 1u && unplugPort <= PL_VUSB_MAX_PORTS) {
                 PlVUsbWdfPlugOutPort(device, unplugPort);
+            }
+            if (isControllerRemove) {
+                uint8_t p;
+                for (p = 1u; p <= PL_VUSB_MAX_PORTS; ++p) {
+                    PlVUsbWdfPlugOutPort(device, p);
+                }
+                (void)PlVUsbCancelPollRequests(ctx, NULL);
+                WdfDeviceSetFailed(device, WdfDeviceFailedAttemptRestart);
+            } else {
+                PlVUsbDrainPollQueue(ctx);
             }
             status = (cst == PL_CSTATUS_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
         }
@@ -2061,13 +3053,15 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 
 _Use_decl_annotations_
 static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
-    UNREFERENCED_PARAMETER(Driver);
     WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_FILEOBJECT_CONFIG fileCfg;
     WDFDEVICE device = NULL;
     UDECX_WDF_DEVICE_CONFIG udeCfg;
     WDF_IO_QUEUE_CONFIG qCfg;
     PPL_VUSB_CONTROLLER_WDF_CTX ctx;
     PlVUsbControllerState* core = NULL;
+    PL_VUSB_BROKER_STATE* broker = NULL;
     NTSTATUS status;
 
     status = UdecxInitializeWdfDeviceInit(DeviceInit);
@@ -2075,23 +3069,34 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    /*
-     * Unnamed UdeCx PnP FDO inherits HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
-     * from [PlVUsb_Security_AddReg] in pl_vusb.inf; calling WdfDeviceInitAssignSDDLString
-     * on an unnamed FDO fails PnP add with CM_PROB_FAILED_ADD (STATUS_INVALID_SECURITY_DESCR).
-     */
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
+    pnp.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
+    pnp.EvtDeviceD0Entry = EvtDeviceD0Entry;
+    pnp.EvtDeviceD0Exit = EvtDeviceD0Exit;
+    pnp.EvtDeviceQueryRemove = EvtDeviceQueryRemove;
+    pnp.EvtDeviceQueryStop = EvtDeviceQueryStop;
+    pnp.EvtDeviceSurpriseRemoval = EvtDeviceSurpriseRemoval;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
+    /* Leave EvtDeviceFileCreate NULL so UdeCx handles creates normally; track cleanup on close */
+    WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, NULL, EvtFileClose, EvtFileCleanup);
+    fileCfg.FileObjectClass = WdfFileObjectWdfCannotUseFsContexts | WdfFileObjectCanBeOptional;
+    fileCfg.AutoForwardCleanupClose = WdfUseDefault;
+    WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileCfg, WDF_NO_OBJECT_ATTRIBUTES);
+
+    /* Unnamed UdeCx PnP FDO inherits HKR,,Security from pl_vusb.inf [PlVUsb_Security_AddReg]. */
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, PL_VUSB_CONTROLLER_WDF_CTX);
     attrs.EvtCleanupCallback = EvtControllerCleanup;
+    attrs.EvtDestroyCallback = EvtControllerDestroy;
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
     ctx = PlVUsbGetControllerCtx(device);
-    ctx->Lock = NULL;
-    ctx->Core = NULL;
-    memset(ctx->PortDevices, 0, sizeof(ctx->PortDevices));
+    memset(ctx, 0, sizeof(*ctx));
+
     core = (PlVUsbControllerState*)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(PlVUsbControllerState), PL_VUSB_POOL_TAG);
     if (core == NULL) {
@@ -2100,10 +3105,19 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     memset(core, 0, sizeof(*core));
     pl_vusb_controller_init(core, 1u);
     ctx->Core = core;
+
+    broker = (PL_VUSB_BROKER_STATE*)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(PL_VUSB_BROKER_STATE), PL_VUSB_BROKER_POOL_TAG);
+    if (broker == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(broker, 0, sizeof(*broker));
+    ctx->Broker = broker;
+
     {
         WDF_OBJECT_ATTRIBUTES lockAttrs;
         WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
-        lockAttrs.ParentObject = device;
+        lockAttrs.ParentObject = Driver;
         status = WdfSpinLockCreate(&lockAttrs, &ctx->Lock);
     }
     if (!NT_SUCCESS(status)) {
@@ -2125,16 +3139,45 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
+    WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchManual);
+    qCfg.PowerManaged = WdfFalse;
+    qCfg.EvtIoCanceledOnQueue = EvtPollCanceledOnQueue;
+    status = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->PollQueue);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchManual);
+    qCfg.PowerManaged = WdfFalse;
+    qCfg.EvtIoCanceledOnQueue = EvtPendingUrbCanceledOnQueue;
+    status = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->PendingUrbQueue);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
     qCfg.PowerManaged = WdfFalse;
     qCfg.EvtIoDeviceControl = EvtCtlIoDeviceControl;
-    return WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    status = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
+    if (NT_SUCCESS(status)) {
+        ctx->QueuesActive = TRUE;
+    }
+    return status;
 }
 
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG cfg;
+    NTSTATUS status;
+
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDriverDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    cfg.EvtDriverUnload = EvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    if (NT_SUCCESS(status)) {
+        if (!NT_SUCCESS(EtwRegister(&GUID_PL_VUSB_ETW_PROVIDER, NULL, NULL, &g_PlVUsbEtwRegHandle))) {
+            g_PlVUsbEtwRegHandle = 0;
+        }
+    }
+    return status;
 }
 #endif /* PL_BUILD_WDK_KMDF */
