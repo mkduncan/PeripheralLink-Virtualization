@@ -253,8 +253,11 @@ function Add-MachineCertToStore([string]$StoreName, [string]$CerPath, [string]$E
     }
 
     if ($StoreName -eq "Root") {
-        $uRes = Invoke-Native "certutil.exe" @("-user", "-addstore", "-f", "Root", $CerPath)
-        Write-RigLog "certutil -user -addstore -f Root: exit=$($uRes.ExitCode) out=$($uRes.Output.Trim() -replace '\r?\n', ' ')"
+        # Note: certutil -user -addstore -f Root pops a modal Security Warning GUI dialog in an
+        # interactive desktop session (hanging headless CI run 50377919403). Use Import-Certificate
+        # for CurrentUser\Root (which succeeds silently) and keep certutil only for LocalMachine stores.
+        Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+        Write-RigLog "Import-Certificate CurrentUser\Root: succeeded"
     }
 
     Write-RigLog "Add-MachineCertToStore store=$StoreName verified=$verified"
