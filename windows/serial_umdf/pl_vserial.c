@@ -1927,9 +1927,9 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
             PSERIAL_TIMEOUTS to = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(SERIAL_TIMEOUTS), (PVOID*)&to, NULL);
             if (NT_SUCCESS(status)) {
-                if (to->ReadIntervalTimeout == MAXULONG &&
-                    to->ReadTotalTimeoutMultiplier == MAXULONG &&
-                    to->ReadTotalTimeoutConstant == MAXULONG) {
+                if (to->ReadIntervalTimeout == MAXDWORD &&
+                    to->ReadTotalTimeoutMultiplier == MAXDWORD &&
+                    to->ReadTotalTimeoutConstant == MAXDWORD) {
                     status = STATUS_INVALID_PARAMETER;
                 } else {
                     ctx->Core->read_interval_timeout = to->ReadIntervalTimeout;
@@ -2149,14 +2149,14 @@ static VOID EvtIoRead(WDFQUEUE Queue, WDFREQUEST Request, size_t Length) {
             WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, got);
             return;
         }
-        /* Immediate return mode: ReadIntervalTimeout=MAXULONG, mult=0, const=0 */
-        if (rInt == MAXULONG && rMult == 0u && rConst == 0u) {
+        /* Immediate return mode: ReadIntervalTimeout=MAXDWORD, mult=0, const=0 */
+        if (rInt == MAXDWORD && rMult == 0u && rConst == 0u) {
             WdfWaitLockRelease(ctx->Lock);
             WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, got);
             return;
         }
-        /* Return-immediately-if-any mode: ReadIntervalTimeout=MAXULONG, mult=MAXULONG, 0 < const < MAXULONG */
-        if (rInt == MAXULONG && rMult == MAXULONG && rConst > 0u && rConst < MAXULONG) {
+        /* Return-immediately-if-any mode: ReadIntervalTimeout=MAXDWORD, mult=MAXDWORD, 0 < const < MAXDWORD */
+        if (rInt == MAXDWORD && rMult == MAXDWORD && rConst > 0u && rConst < MAXDWORD) {
             if (got > 0u) {
                 WdfWaitLockRelease(ctx->Lock);
                 WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, got);
@@ -2197,7 +2197,7 @@ static VOID EvtIoRead(WDFQUEUE Queue, WDFREQUEST Request, size_t Length) {
                 }
                 hasTotal = TRUE;
             }
-            if (rInt > 0u && rInt != MAXULONG) {
+            if (rInt > 0u && rInt != MAXDWORD) {
                 hasInterval = TRUE;
             }
 

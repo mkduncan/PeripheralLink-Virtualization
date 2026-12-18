@@ -48,6 +48,9 @@
 #ifndef _Out_writes_bytes_
 #define _Out_writes_bytes_(size)
 #endif
+#ifndef _Out_writes_bytes_opt_
+#define _Out_writes_bytes_opt_(size)
+#endif
 #ifndef _Out_writes_bytes_to_
 #define _Out_writes_bytes_to_(size, count)
 #endif
