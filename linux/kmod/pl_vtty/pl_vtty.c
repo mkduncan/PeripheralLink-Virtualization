@@ -55,7 +55,7 @@ struct pl_vtty_end {
 
 struct pl_vtty_pair {
 	spinlock_t lock; /* protects both ends' state and modem lines */
-	struct pl_vtty_end end[2];
+	struct pl_vtty_end *end[2];
 };
 
 static struct tty_driver *pl_vtty_driver;
@@ -124,7 +124,7 @@ static int pl_vtty_open(struct tty_struct *tty, struct file *filp)
 		return -ENODEV;
 
 	pair = &pl_vtty_pairs[idx / 2u];
-	ep = &pair->end[idx % 2u];
+	ep = pair->end[idx % 2u];
 	tty->driver_data = ep;
 
 	spin_lock_irqsave(&pair->lock, flags);
@@ -601,21 +601,31 @@ static int __init pl_vtty_init(void)
 		struct pl_vtty_pair *p = &pl_vtty_pairs[i];
 
 		spin_lock_init(&p->lock);
-		p->end[0].pair = p;
-		p->end[0].peer = &p->end[1];
-		p->end[0].index = i * 2u;
-		init_waitqueue_head(&p->end[0].msr_wait);
-		tty_port_init(&p->end[0].port);
-		p->end[0].port.ops = &pl_vtty_port_ops;
-		tty_port_link_device(&p->end[0].port, drv, i * 2u);
+		p->end[0] = kzalloc(sizeof(*p->end[0]), GFP_KERNEL);
+		p->end[1] = kzalloc(sizeof(*p->end[1]), GFP_KERNEL);
+		if (!p->end[0] || !p->end[1]) {
+			kfree(p->end[0]);
+			kfree(p->end[1]);
+			p->end[0] = NULL;
+			p->end[1] = NULL;
+			ret = -ENOMEM;
+			goto err_destroy_ports;
+		}
+		p->end[0]->pair = p;
+		p->end[0]->peer = p->end[1];
+		p->end[0]->index = i * 2u;
+		init_waitqueue_head(&p->end[0]->msr_wait);
+		tty_port_init(&p->end[0]->port);
+		p->end[0]->port.ops = &pl_vtty_port_ops;
+		tty_port_link_device(&p->end[0]->port, drv, i * 2u);
 
-		p->end[1].pair = p;
-		p->end[1].peer = &p->end[0];
-		p->end[1].index = i * 2u + 1u;
-		init_waitqueue_head(&p->end[1].msr_wait);
-		tty_port_init(&p->end[1].port);
-		p->end[1].port.ops = &pl_vtty_port_ops;
-		tty_port_link_device(&p->end[1].port, drv, i * 2u + 1u);
+		p->end[1]->pair = p;
+		p->end[1]->peer = p->end[0];
+		p->end[1]->index = i * 2u + 1u;
+		init_waitqueue_head(&p->end[1]->msr_wait);
+		tty_port_init(&p->end[1]->port);
+		p->end[1]->port.ops = &pl_vtty_port_ops;
+		tty_port_link_device(&p->end[1]->port, drv, i * 2u + 1u);
 	}
 
 	ret = tty_register_driver(drv);
@@ -623,7 +633,7 @@ static int __init pl_vtty_init(void)
 		goto err_destroy_ports;
 
 	for (i = 0; i < total; ++i) {
-		struct pl_vtty_end *ep = &pl_vtty_pairs[i / 2u].end[i % 2u];
+		struct pl_vtty_end *ep = pl_vtty_pairs[i / 2u].end[i % 2u];
 		struct device *dev;
 
 		dev = tty_port_register_device(&ep->port, drv, i, NULL);
@@ -643,8 +653,14 @@ static int __init pl_vtty_init(void)
 err_unreg_driver:
 	tty_unregister_driver(drv);
 err_destroy_ports:
-	for (i = 0; i < total; ++i)
-		tty_port_destroy(&pl_vtty_pairs[i / 2u].end[i % 2u].port);
+	for (i = 0; i < total; ++i) {
+		struct pl_vtty_end *ep = pl_vtty_pairs[i / 2u].end[i % 2u];
+
+		if (ep) {
+			tty_port_destroy(&ep->port);
+			kfree(ep);
+		}
+	}
 	tty_driver_kref_put(drv);
 err_free_pairs:
 	kfree(pl_vtty_pairs);
@@ -659,7 +675,7 @@ static void __exit pl_vtty_exit(void)
 	unsigned int i;
 
 	for (i = 0; i < total; ++i) {
-		struct pl_vtty_end *ep = &pl_vtty_pairs[i / 2u].end[i % 2u];
+		struct pl_vtty_end *ep = pl_vtty_pairs[i / 2u].end[i % 2u];
 		struct tty_struct *tty;
 		unsigned long flags;
 
@@ -677,8 +693,12 @@ static void __exit pl_vtty_exit(void)
 	}
 
 	tty_unregister_driver(pl_vtty_driver);
-	for (i = 0; i < total; ++i)
-		tty_port_destroy(&pl_vtty_pairs[i / 2u].end[i % 2u].port);
+	for (i = 0; i < total; ++i) {
+		struct pl_vtty_end *ep = pl_vtty_pairs[i / 2u].end[i % 2u];
+
+		tty_port_destroy(&ep->port);
+		kfree(ep);
+	}
 	tty_driver_kref_put(pl_vtty_driver);
 	kfree(pl_vtty_pairs);
 	pl_vtty_driver = NULL;

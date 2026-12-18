@@ -164,7 +164,7 @@ if [ -d "$VIRT_ROOT/linux/kmod/pl_vtty" ] && [ -d "$CACHE_DIR/kbuild" ]; then
     echo "--- Building pl_vtty.ko & pl_vtty_kunit.ko with sparse (C=2) ---"
     make -C "$CACHE_DIR/kbuild" M="$VTTY_BUILD" ARCH=x86 PL_VTTY_BUILD_KUNIT=1 C=2 CHECK=sparse CF="-D__CHECK_ENDIAN__" modules \
         2>&1 | tee "$OUT_DIR/pl-vtty-kbuild-sparse.log"
-    if grep -E 'pl_vtty.*:(warning|error):' "$OUT_DIR/pl-vtty-kbuild-sparse.log"; then
+    if grep -E 'pl_vtty.*:[[:space:]]*(warning|error):' "$OUT_DIR/pl-vtty-kbuild-sparse.log"; then
         echo "ERROR: sparse/compiler diagnostic in pl_vtty" >&2
         exit 1
     fi

@@ -85,18 +85,35 @@ int main(int argc, char** argv) {
     g = m1->query("get_modem_lines", pl::JsonValue::object(), pl::Deadline::from_ms(500));
     CHECK(g && g->find("cts")->as_bool());
 
-    /* Break signaling via SDK */
+    /* Break signaling via SDK (raw termios delivers TTY_BREAK as a single 0x00 byte) */
     auto brk = m0->query("send_break", pl::JsonValue::object(), pl::Deadline::from_ms(500));
     CHECK(brk && brk->find("break_sent")->as_bool());
+    {
+        uint8_t brk_byte = 0xFFu;
+        auto br = s1->read(std::as_writable_bytes(std::span<uint8_t>(&brk_byte, 1u)), pl::Deadline::from_ms(1000));
+        CHECK(br && *br == 1u && brk_byte == 0x00u);
+    }
 
     /* Bidirectional data round-trip via SDK stream */
     const std::string ping = "SDK-PLVTTY-PING\r\n";
     std::vector<uint8_t> tx(ping.begin(), ping.end());
     auto w = s0->write(std::as_bytes(std::span<const uint8_t>(tx)), pl::Deadline::from_ms(1000));
     CHECK(w && *w == tx.size());
+    std::vector<uint8_t> acc;
+    acc.reserve(tx.size());
     std::vector<uint8_t> rx(64, 0u);
-    auto r = s1->read(std::as_writable_bytes(std::span<uint8_t>(rx)), pl::Deadline::from_ms(1500));
-    CHECK(r && *r == tx.size() && std::memcmp(rx.data(), tx.data(), tx.size()) == 0);
+    const auto dl = pl::Deadline::from_ms(1500);
+    while (acc.size() < tx.size() && !dl.expired()) {
+        auto r = s1->read(std::as_writable_bytes(std::span<uint8_t>(rx)), dl);
+        if (!r) {
+            break;
+        }
+        acc.insert(acc.end(), rx.begin(), rx.begin() + static_cast<std::ptrdiff_t>(*r));
+    }
+    if (acc.size() != tx.size() || std::memcmp(acc.data(), tx.data(), tx.size()) != 0) {
+        std::cerr << "DATA MISMATCH got=" << acc.size() << " want=" << tx.size() << "\n";
+        return 1;
+    }
 
     (void)(*d0)->close();
     (void)(*d1)->close();
