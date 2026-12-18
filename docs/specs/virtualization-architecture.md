@@ -162,7 +162,7 @@ Project B defines an open `PlVirtBackendAdapter` interface per operating system 
      `D:P(A;;GA;;;SY)(A;;GA;;;BA)` (LocalSystem + Built-in Administrators only; extensible with a dedicated virtual-device service SID — **never** `WD`/Everyone or `AU`/Authenticated Users).
    - Arbitrary physical memory access, raw port I/O, and unsigned driver self-loading are strictly forbidden.
 4. **ETW & WPP Tracing:**
-   - `pl_vhid` emits ETW diagnostics (`GUID_PL_VHID_ETW_PROVIDER`, `7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E15`) via `EtwRegister`/`EtwWrite` across driver lifecycle, PnP/power, session cleanup, IOCTLs, and VHF async callbacks (`session_id`, `request_id`, `device_id`, `device_generation`, op code, and `NTSTATUS`). Adding matching ETW providers across `pl_vserial`, `pl_vnet`, and `pl_vusb` (plus optional WPP trace headers) remains pending.
+   - `pl_vhid` (`GUID_PL_VHID_ETW_PROVIDER`, `7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E15`) via `EtwRegister`/`EtwWrite` and `pl_vserial` (`GUID_PL_VSERIAL_ETW_PROVIDER`, `7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E12`) via `EventRegister`/`EventWrite` emit ETW diagnostics across driver lifecycle, PnP/power, session cleanup, IOCTLs, and async callbacks. Adding matching ETW providers across `pl_vnet` and `pl_vusb` (plus optional WPP trace headers) remains pending.
 5. **Verification & Static Analysis (VM Only):**
    - SAL 2.0 annotations + MSVC `/analyze` + CodeQL driver suites (`mustfix.qls`, `recommended.qls` — replacing deprecated Static Driver Verifier).
    - Runtime Driver Verifier (Standard Settings, Special Pool, Pool Tracking, Force IRQL Checking, I/O Verification, Deadlock Detection) + WDF Verifier enabled **strictly inside disposable snapshot-capable Windows VMs**.
