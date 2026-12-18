@@ -20,7 +20,7 @@ for tool in qemu-system-x86_64 qemu-img cloud-localds ssh scp ssh-keygen curl py
     command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: Missing required tool: $tool" >&2; exit 1; }
 done
 
-for bin in pl_pty_bridge test_virt_serial_net test_virt_usb_hid test_virt_qemu_qmp; do
+for bin in pl_pty_bridge pl_qemu_cli test_virt_serial_net test_virt_usb_hid test_virt_qemu_qmp; do
     test -x "$BUILD_DIR/$bin" || { echo "ERROR: Missing built binary: $BUILD_DIR/$bin" >&2; exit 1; }
 done
 
@@ -44,7 +44,9 @@ if [ ! -f "$IMG_PATH" ]; then
     echo "Verified $IMG_NAME SHA-256: $ACTUAL_SHA"
 fi
 
-rm -f "$WORK_DIR/guest-disk.qcow2" "$WORK_DIR/cidata.iso" "$WORK_DIR/id_ed25519" "$WORK_DIR/id_ed25519.pub"
+QMP_SOCK="$WORK_DIR/qmp.sock"
+QGA_SOCK="$WORK_DIR/qga.sock"
+rm -f "$WORK_DIR/guest-disk.qcow2" "$WORK_DIR/cidata.iso" "$WORK_DIR/id_ed25519" "$WORK_DIR/id_ed25519.pub" "$QMP_SOCK" "$QGA_SOCK"
 qemu-img create -f qcow2 -F qcow2 -b "$IMG_PATH" "$WORK_DIR/guest-disk.qcow2" 10G
 ssh-keygen -t ed25519 -N "" -f "$WORK_DIR/id_ed25519" >/dev/null
 PUB_KEY="$(cat "$WORK_DIR/id_ed25519.pub")"
@@ -77,20 +79,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== Booting Ubuntu 24.04 cloud guest under KVM ==="
-qemu-system-x86_64 \
-    -enable-kvm \
-    -cpu host \
-    -smp 2 \
-    -m 2048 \
-    -nographic \
-    -serial "file:$OUT_DIR/cloud-guest-serial.log" \
-    -drive "file=$WORK_DIR/guest-disk.qcow2,if=virtio,format=qcow2" \
-    -drive "file=$WORK_DIR/cidata.iso,if=virtio,media=cdrom,readonly=on" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-    -device virtio-net-pci,netdev=net0 \
-    >/dev/null 2>&1 &
-QEMU_PID=$!
+echo "=== Booting Ubuntu 24.04 cloud guest under KVM via pl_qemu_cli ==="
+LAUNCH_JSON="$("$BUILD_DIR/pl_qemu_cli" launch \
+    --machine pc \
+    --accel kvm \
+    --cpu host \
+    --smp 2 \
+    --memory 2048 \
+    --no-snapshot \
+    --disk "$WORK_DIR/guest-disk.qcow2" \
+    --cdrom "$WORK_DIR/cidata.iso" \
+    --console-log "$OUT_DIR/cloud-guest-serial.log" \
+    --run-dir "$OUT_DIR/qemu-run" \
+    --qmp-unix "$QMP_SOCK" \
+    --qga-unix "$QGA_SOCK" \
+    --ssh-host-port "$SSH_PORT" \
+    --slirp-outbound)"
+echo "LAUNCH_JSON=$LAUNCH_JSON"
+QEMU_PID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pid"])' "$LAUNCH_JSON")"
+test -n "$QEMU_PID" && kill -0 "$QEMU_PID"
 
 SSH_OPTS=(
     -o BatchMode=yes
@@ -133,7 +140,7 @@ PKGS=()
 if ! sudo modinfo hci_vhci >/dev/null 2>&1 || ! sudo modinfo mac80211_hwsim >/dev/null 2>&1; then
     PKGS+=("linux-modules-extra-$(uname -r)")
 fi
-for bin_pkg in btvirt:bluez-test-tools bluetoothctl:bluez hostapd:hostapd wpa_supplicant:wpasupplicant iw:iw; do
+for bin_pkg in qemu-ga:qemu-guest-agent btvirt:bluez-test-tools bluetoothctl:bluez hostapd:hostapd wpa_supplicant:wpasupplicant iw:iw; do
     bin="${bin_pkg%%:*}"
     pkg="${bin_pkg##*:}"
     if [ "$bin" = "btvirt" ]; then
@@ -148,6 +155,7 @@ if [ "${#PKGS[@]}" -gt 0 ]; then
     sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${PKGS[@]}"
 fi
+sudo systemctl enable --now qemu-guest-agent
 for m in libcomposite uhid hci_vhci mac80211_hwsim; do
     sudo modinfo "$m" >/dev/null
 done
@@ -284,14 +292,45 @@ scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=E
     -i "$WORK_DIR/id_ed25519" -P "$SSH_PORT" \
     "pltest@127.0.0.1:/tmp/pl-guest-results/*" "$OUT_DIR/"
 
-echo "=== Powering off guest cleanly ==="
-ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "sudo poweroff" >/dev/null 2>&1 || true
+echo "=== Exercising real QEMU QGA + QMP hot-plug (serial/USB/NIC), snapshot & reset via pl_qemu_cli ==="
+"$BUILD_DIR/pl_qemu_cli" qmp-status --qmp-unix "$QMP_SOCK" | tee "$OUT_DIR/qmp-status.json"
+"$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms 60000
+QGA_PRE="$("$BUILD_DIR/pl_qemu_cli" qga-exec --qga-unix "$QGA_SOCK" -- /bin/uname -sr)"
+echo "QGA_PRE=$QGA_PRE"
+HOTPLUG_JSON="$("$BUILD_DIR/pl_qemu_cli" hotplug-test \
+    --qmp-unix "$QMP_SOCK" \
+    --serial-file "$OUT_DIR/hotplug-serial.log" \
+    --diag-dir "$OUT_DIR/qemu-orchestrator-diag")"
+echo "HOTPLUG_JSON=$HOTPLUG_JSON"
+"$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms 120000
+QGA_POST="$("$BUILD_DIR/pl_qemu_cli" qga-exec --qga-unix "$QGA_SOCK" -- /bin/echo pl-qga-post-reset-ok)"
+echo "QGA_POST=$QGA_POST"
+python3 - "$OUT_DIR/qemu-real-qmp-qga-summary.json" "$LAUNCH_JSON" "$QGA_PRE" "$HOTPLUG_JSON" "$QGA_POST" <<'PY'
+import json, sys
+out_path, launch_s, pre_s, hp_s, post_s = sys.argv[1:6]
+summary = {
+    "status": "pass",
+    "launch": json.loads(launch_s),
+    "qga_pre": json.loads(pre_s),
+    "hotplug_snapshot_reset": json.loads(hp_s),
+    "qga_post_reset": json.loads(post_s),
+}
+assert summary["qga_pre"]["exit_code"] == 0 and "Linux" in summary["qga_pre"]["stdout"]
+assert summary["hotplug_snapshot_reset"]["ok"] is True
+assert summary["qga_post_reset"]["exit_code"] == 0 and "pl-qga-post-reset-ok" in summary["qga_post_reset"]["stdout"]
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
+    f.write("\n")
+PY
+
+echo "=== Stopping guest via pl_qemu_cli quit ==="
+"$BUILD_DIR/pl_qemu_cli" quit --qmp-unix "$QMP_SOCK"
 for _ in $(seq 1 30); do
     if ! kill -0 "$QEMU_PID" 2>/dev/null; then
         QEMU_PID=""
         break
     fi
-    sleep 2
+    sleep 1
 done
 
 grep -q 'Hypervisor detected: KVM' "$OUT_DIR/cloud-guest-serial.log" || { echo "ERROR: cloud-guest-serial.log does not show KVM" >&2; exit 1; }

@@ -76,7 +76,7 @@ jobs:
           retention-days: 14
 
   ubuntu-cloud-guest-kvm:
-    name: Ubuntu 24.04 Cloud Guest over QEMU/KVM + SSH (V3 UHID/BT & V4 Wi-Fi Scripts + Project Checks)
+    name: Ubuntu 24.04 Cloud Guest via pl_qemu_cli (KVM, QMP/QGA/Hot-Plug/Snapshot + V3/V4 Scripts)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -635,6 +635,23 @@ std::expected<void, QmpError> validate_launch_config(const QemuLaunchConfig& cfg
     if (!cfg.disk_image_path.empty() && !is_safe_option_token(cfg.disk_image_path)) {
         return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid disk_image_path"});
     }
+    if (!cfg.cdrom_iso_path.empty() && !is_safe_option_token(cfg.cdrom_iso_path)) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid cdrom_iso_path"});
+    }
+    if (!cfg.cpu_model.empty() && !is_safe_option_token(cfg.cpu_model)) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid cpu_model"});
+    }
+    if (cfg.enable_guest_agent) {
+        if (cfg.guest_agent.transport == QmpTransport::TcpLoopback) {
+            if (!is_loopback_host(cfg.guest_agent.host) || cfg.guest_agent.port == 0) {
+                return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {},
+                    "Guest agent TCP endpoint must bind strictly to loopback with non-zero port"});
+            }
+        } else if (!is_safe_option_token(cfg.guest_agent.unix_path)) {
+            return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {},
+                "Invalid guest agent Unix domain socket path"});
+        }
+    }
     if (!cfg.kernel_path.empty() && contains_control_chars(cfg.kernel_path)) {
         return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid kernel_path"});
     }
@@ -708,7 +725,21 @@ std::expected<std::vector<std::string>, QmpError> build_qemu_argv(const QemuLaun
     if (cfg.snapshot_overlay) argv.push_back("-snapshot");
 
     argv.push_back("-machine");
-    argv.push_back(cfg.enable_kvm ? (cfg.machine + ",accel=kvm") : cfg.machine);
+    std::string machine_arg = cfg.machine;
+    if (cfg.accelerator == QemuAccelerator::Kvm ||
+        (cfg.accelerator == QemuAccelerator::Auto && cfg.enable_kvm)) {
+        machine_arg += ",accel=kvm";
+    } else if (cfg.accelerator == QemuAccelerator::Whpx) {
+        machine_arg += ",accel=whpx";
+    } else if (cfg.accelerator == QemuAccelerator::Tcg) {
+        machine_arg += ",accel=tcg";
+    }
+    argv.push_back(std::move(machine_arg));
+
+    if (!cfg.cpu_model.empty()) {
+        argv.push_back("-cpu");
+        argv.push_back(cfg.cpu_model);
+    }
 
     argv.push_back("-m");
     argv.push_back(std::to_string(cfg.memory_mb));
@@ -726,6 +757,10 @@ std::expected<std::vector<std::string>, QmpError> build_qemu_argv(const QemuLaun
     if (!cfg.disk_image_path.empty()) {
         argv.push_back("-drive");
         argv.push_back("file=" + cfg.disk_image_path + ",if=virtio,format=qcow2");
+    }
+    if (!cfg.cdrom_iso_path.empty()) {
+        argv.push_back("-drive");
+        argv.push_back("file=" + cfg.cdrom_iso_path + ",if=virtio,media=cdrom,readonly=on");
     }
     if (!cfg.kernel_path.empty()) {
         argv.push_back("-kernel");
@@ -747,16 +782,52 @@ std::expected<std::vector<std::string>, QmpError> build_qemu_argv(const QemuLaun
         argv.push_back("chardev:plcon0");
     }
 
-    /* Stock 16550A Serial UART controllers */
+    bool need_vser = cfg.enable_virtio_serial || cfg.enable_guest_agent;
+    for (const auto& s : cfg.serial_devices) {
+        if (s.bus_type == QemuSerialSpec::BusType::VirtioSerialPort) {
+            need_vser = true;
+            break;
+        }
+    }
+    if (need_vser) {
+        argv.push_back("-device");
+        argv.push_back("virtio-serial-pci,id=plvser0");
+    }
+    if (cfg.enable_guest_agent) {
+        argv.push_back("-chardev");
+        if (cfg.guest_agent.transport == QmpTransport::TcpLoopback) {
+            argv.push_back(build_chardev_cli_arg("plqga0", ChardevBackendKind::TcpSocket,
+                                                 cfg.guest_agent.host, cfg.guest_agent.port, {}, true, false));
+        } else {
+            argv.push_back(build_chardev_cli_arg("plqga0", ChardevBackendKind::UnixSocket,
+                                                 {}, 0, cfg.guest_agent.unix_path, true, false));
+        }
+        argv.push_back("-device");
+        argv.push_back("virtserialport,bus=plvser0.0,chardev=plqga0,name=org.qemu.guest_agent.0");
+    }
+
+    /* Stock 16550A / Virtio Serial controllers */
     for (const auto& s : cfg.serial_devices) {
         argv.push_back("-chardev");
         argv.push_back(build_chardev_cli_arg(s.chardev_id, s.backend, s.host, s.port, s.path, s.server, s.wait));
         argv.push_back("-device");
-        std::string dev = (s.bus_type == QemuSerialSpec::BusType::IsaSerial) ? "isa-serial" : "pci-serial";
+        std::string dev;
+        if (s.bus_type == QemuSerialSpec::BusType::IsaSerial) {
+            dev = "isa-serial";
+        } else if (s.bus_type == QemuSerialSpec::BusType::VirtioSerialPort) {
+            dev = "virtserialport";
+        } else {
+            dev = "pci-serial";
+        }
         dev += ",id=" + s.id + ",chardev=" + s.chardev_id;
         if (s.bus_type == QemuSerialSpec::BusType::IsaSerial) {
             if (s.iobase != 0) dev += ",iobase=" + format_hex_u32(s.iobase);
             if (s.irq != 0) dev += ",irq=" + std::to_string(s.irq);
+        } else if (s.bus_type == QemuSerialSpec::BusType::VirtioSerialPort) {
+            dev += ",bus=" + (s.bus.empty() ? std::string("plvser0.0") : s.bus);
+            if (!s.virtio_port_name.empty()) dev += ",name=" + s.virtio_port_name;
+        } else if (!s.bus.empty()) {
+            dev += ",bus=" + s.bus;
         }
         argv.push_back(std::move(dev));
     }
@@ -791,11 +862,11 @@ std::expected<std::vector<std::string>, QmpError> build_qemu_argv(const QemuLaun
         argv.push_back(std::move(dev));
     }
 
-    /* Isolated Network Interface Cards (ALWAYS restrict=on, NEVER host-bridged) */
+    /* User-mode SLIRP Network Interface Cards (restrict=on by default, NEVER host-bridged) */
     for (const auto& n : cfg.nic_devices) {
         argv.push_back("-netdev");
         std::string netdev = "user,id=" + n.netdev_id +
-                             ",restrict=on,net=" + n.subnet +
+                             (n.allow_slirp_outbound ? ",restrict=off,net=" : ",restrict=on,net=") + n.subnet +
                              ",dhcpstart=" + n.dhcp_start;
         if (n.loopback_hostfwd_host_port != 0 && n.loopback_hostfwd_guest_port != 0) {
             netdev += ",hostfwd=tcp:127.0.0.1:" + std::to_string(n.loopback_hostfwd_host_port) +
@@ -806,6 +877,9 @@ std::expected<std::vector<std::string>, QmpError> build_qemu_argv(const QemuLaun
         argv.push_back("-device");
         std::string dev = (n.model == QemuNicSpec::Model::VirtioNetPci) ? "virtio-net-pci" : "e1000e";
         dev += ",id=" + n.id + ",netdev=" + n.netdev_id + ",mac=" + n.mac_address;
+        if (!n.bus.empty()) {
+            dev += ",bus=" + n.bus;
+        }
         argv.push_back(std::move(dev));
     }
 
@@ -1890,10 +1964,18 @@ std::expected<void, QmpError> PlQemuOrchestrator::attach_serial_uart(
 
     QmpJson::Object props;
     props.emplace("chardev", QmpJson(spec.chardev_id));
-    std::string_view driver = (spec.bus_type == QemuSerialSpec::BusType::IsaSerial) ? "isa-serial" : "pci-serial";
+    std::string_view driver;
     if (spec.bus_type == QemuSerialSpec::BusType::IsaSerial) {
+        driver = "isa-serial";
         if (spec.iobase != 0) props.emplace("iobase", QmpJson(spec.iobase));
         if (spec.irq != 0) props.emplace("irq", QmpJson(spec.irq));
+    } else if (spec.bus_type == QemuSerialSpec::BusType::VirtioSerialPort) {
+        driver = "virtserialport";
+        props.emplace("bus", QmpJson(spec.bus.empty() ? std::string("plvser0.0") : spec.bus));
+        if (!spec.virtio_port_name.empty()) props.emplace("name", QmpJson(spec.virtio_port_name));
+    } else {
+        driver = "pci-serial";
+        if (!spec.bus.empty()) props.emplace("bus", QmpJson(spec.bus));
     }
     auto dr = device_add(driver, spec.id, props, timeout);
     if (!dr) {
@@ -1987,6 +2069,9 @@ std::expected<void, QmpError> PlQemuOrchestrator::attach_isolated_nic(
     QmpJson::Object props;
     props.emplace("netdev", QmpJson(spec.netdev_id));
     props.emplace("mac", QmpJson(spec.mac_address));
+    if (!spec.bus.empty()) {
+        props.emplace("bus", QmpJson(spec.bus));
+    }
     std::string_view driver = (spec.model == QemuNicSpec::Model::VirtioNetPci) ? "virtio-net-pci" : "e1000e";
     auto dr = device_add(driver, spec.id, props, timeout);
     if (!dr) {
@@ -2148,6 +2233,582 @@ void PlQemuOrchestrator::cleanup() noexcept {
     disconnect();
     terminate_process(std::chrono::milliseconds{1500});
     attached_devices_.clear();
+}
+
+int64_t PlQemuOrchestrator::detach_process() noexcept {
+    int64_t pid = process_pid_;
+#if defined(_WIN32)
+    if (process_handle_ != 0) {
+        ::CloseHandle(reinterpret_cast<HANDLE>(process_handle_));
+        process_handle_ = 0;
+    }
+#else
+    process_handle_ = 0;
+#endif
+    process_pid_ = -1;
+    return pid;
+}
+
+std::expected<QmpEvent, QmpError> PlQemuOrchestrator::wait_for_event(
+    std::string_view event_name,
+    std::chrono::milliseconds timeout) {
+    if (event_name.empty() || contains_control_chars(event_name)) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid event_name"});
+    }
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (it->name == event_name) {
+            QmpEvent ev = std::move(*it);
+            events_.erase(it);
+            return ev;
+        }
+    }
+    if (!is_connected()) {
+        return std::unexpected(QmpError{QmpErrorCode::NotConnected, 0, {}, "Not connected to QMP"});
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{1});
+    constexpr int kMaxLines = 256;
+    for (int i = 0; i < kMaxLines; ++i) {
+        auto line = read_line(deadline);
+        if (!line) return std::unexpected(line.error());
+        record_transcript("rx", *line);
+
+        auto parsed = parse_qmp_json(*line);
+        if (!parsed) return std::unexpected(parsed.error());
+        if (!parsed->is_object()) continue;
+
+        if (parsed->find("event") != nullptr) {
+            record_event(*parsed, *line);
+            if (!events_.empty() && events_.back().name == event_name) {
+                QmpEvent ev = std::move(events_.back());
+                events_.pop_back();
+                return ev;
+            }
+        }
+    }
+    return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {},
+        "Exceeded maximum messages while waiting for QMP event"});
+}
+
+/* ---------- Base64 Helpers (RFC 4648, used by QGA) ---------- */
+
+std::string base64_encode(std::string_view input) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2u) / 3u) * 4u);
+    size_t i = 0;
+    while (i + 3u <= input.size()) {
+        uint32_t n = (static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1u])) << 8) |
+                     static_cast<uint32_t>(static_cast<unsigned char>(input[i + 2u]));
+        out.push_back(kTable[(n >> 18) & 0x3Fu]);
+        out.push_back(kTable[(n >> 12) & 0x3Fu]);
+        out.push_back(kTable[(n >> 6) & 0x3Fu]);
+        out.push_back(kTable[n & 0x3Fu]);
+        i += 3u;
+    }
+    size_t rem = input.size() - i;
+    if (rem == 1u) {
+        uint32_t n = static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16;
+        out.push_back(kTable[(n >> 18) & 0x3Fu]);
+        out.push_back(kTable[(n >> 12) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2u) {
+        uint32_t n = (static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1u])) << 8);
+        out.push_back(kTable[(n >> 18) & 0x3Fu]);
+        out.push_back(kTable[(n >> 12) & 0x3Fu]);
+        out.push_back(kTable[(n >> 6) & 0x3Fu]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::expected<std::string, QmpError> base64_decode(std::string_view input) {
+    auto decode_char = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+        if (c >= '0' && c <= '9') return 52 + (c - '0');
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+
+    std::string clean;
+    clean.reserve(input.size());
+    for (unsigned char c : input) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        clean.push_back(static_cast<char>(c));
+    }
+    if ((clean.size() % 4u) != 0u) {
+        return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {},
+            "Invalid base64 length"});
+    }
+    std::string out;
+    out.reserve((clean.size() / 4u) * 3u);
+    for (size_t i = 0; i < clean.size(); i += 4u) {
+        bool pad2 = (clean[i + 2u] == '=');
+        bool pad3 = (clean[i + 3u] == '=');
+        if ((pad2 && !pad3) || ((pad2 || pad3) && (i + 4u != clean.size()))) {
+            return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {},
+                "Invalid base64 padding"});
+        }
+        int v0 = decode_char(static_cast<unsigned char>(clean[i]));
+        int v1 = decode_char(static_cast<unsigned char>(clean[i + 1u]));
+        int v2 = pad2 ? 0 : decode_char(static_cast<unsigned char>(clean[i + 2u]));
+        int v3 = pad3 ? 0 : decode_char(static_cast<unsigned char>(clean[i + 3u]));
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+            return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {},
+                "Invalid base64 character"});
+        }
+        uint32_t n = (static_cast<uint32_t>(v0) << 18) |
+                     (static_cast<uint32_t>(v1) << 12) |
+                     (static_cast<uint32_t>(v2) << 6) |
+                     static_cast<uint32_t>(v3);
+        out.push_back(static_cast<char>((n >> 16) & 0xFFu));
+        if (!pad2) out.push_back(static_cast<char>((n >> 8) & 0xFFu));
+        if (!pad3) out.push_back(static_cast<char>(n & 0xFFu));
+    }
+    return out;
+}
+
+/* ---------- QEMU Guest Agent (QGA) Client ---------- */
+
+namespace {
+
+std::expected<intptr_t, QmpError> connect_raw_endpoint(
+    const QmpEndpoint& endpoint,
+    std::chrono::steady_clock::time_point deadline) {
+#if defined(_WIN32)
+    const auto& wsa = ensure_winsock();
+    if (!wsa.initialized) {
+        return std::unexpected(QmpError{QmpErrorCode::SocketError, wsa.last_error, {}, "WSAStartup failed"});
+    }
+#endif
+    if (endpoint.transport == QmpTransport::UnixDomain) {
+#if defined(_WIN32)
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {},
+            "Unix domain QGA sockets are supported on POSIX hosts; use TcpLoopback on Windows"});
+#else
+        if (endpoint.unix_path.empty() || endpoint.unix_path.size() >= sizeof(sockaddr_un::sun_path)) {
+            return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {},
+                "Invalid or overly long QGA Unix domain socket path"});
+        }
+        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return std::unexpected(QmpError{QmpErrorCode::SocketError, errno, {}, "socket(AF_UNIX) failed"});
+        }
+        set_nonblocking(fd, true);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, endpoint.unix_path.data(), endpoint.unix_path.size() + 1);
+        int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+        if (rc != 0 && errno != EINPROGRESS) {
+            int err = errno;
+            ::close(fd);
+            return std::unexpected(QmpError{QmpErrorCode::SocketError, err, {}, "connect() to QGA Unix socket failed"});
+        }
+        if (rc != 0) {
+            auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+            pollfd pfd{fd, POLLOUT, 0};
+            int pr = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem.count())));
+            if (pr <= 0) {
+                int err = (pr == 0) ? 0 : errno;
+                ::close(fd);
+                return std::unexpected(QmpError{
+                    pr == 0 ? QmpErrorCode::Timeout : QmpErrorCode::SocketError,
+                    err, {}, pr == 0 ? "Timed out connecting to QGA Unix socket" : "poll() failed"});
+            }
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+                ::close(fd);
+                return std::unexpected(QmpError{QmpErrorCode::SocketError, so_err, {}, "Async QGA connect failed"});
+            }
+        }
+        return static_cast<intptr_t>(fd);
+#endif
+    }
+
+    if (endpoint.host.empty() || endpoint.port == 0) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {},
+            "QGA TCP endpoint requires non-empty host and non-zero port"});
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    std::string port_str = std::to_string(endpoint.port);
+    addrinfo* res = nullptr;
+    int gai = ::getaddrinfo(endpoint.host.c_str(), port_str.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+        return std::unexpected(QmpError{QmpErrorCode::SocketError, gai, {}, "Failed to resolve QGA TCP endpoint"});
+    }
+    intptr_t sock_h = -1;
+    int last_err = 0;
+    bool timed_out = false;
+    for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+#if defined(_WIN32)
+        SOCKET s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (s == INVALID_SOCKET) { last_err = last_socket_error(); continue; }
+        set_nonblocking(s, true);
+        if (::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) != 0) {
+            int err = last_socket_error();
+            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                last_err = err; ::closesocket(s); continue;
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) { timed_out = true; ::closesocket(s); break; }
+            auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+            timeval tv{static_cast<long>(rem_us / 1000000), static_cast<long>(rem_us % 1000000)};
+            fd_set wfds, efds;
+            FD_ZERO(&wfds); FD_ZERO(&efds);
+            FD_SET(s, &wfds); FD_SET(s, &efds);
+            int sr = ::select(0, nullptr, &wfds, &efds, &tv);
+            if (sr <= 0) {
+                timed_out = (sr == 0);
+                if (sr < 0) last_err = last_socket_error();
+                ::closesocket(s);
+                if (timed_out) break;
+                continue;
+            }
+            int so_err = 0;
+            int slen = static_cast<int>(sizeof(so_err));
+            if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &slen) != 0 || so_err != 0) {
+                last_err = so_err ? so_err : last_socket_error();
+                ::closesocket(s);
+                continue;
+            }
+        }
+        sock_h = from_native_socket(s);
+        break;
+#else
+        int fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) { last_err = errno; continue; }
+        set_nonblocking(fd, true);
+        if (::connect(fd, p->ai_addr, p->ai_addrlen) != 0) {
+            if (errno != EINPROGRESS) { last_err = errno; ::close(fd); continue; }
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) { timed_out = true; ::close(fd); break; }
+            auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            pollfd pfd{fd, POLLOUT, 0};
+            int pr = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem_ms)));
+            if (pr <= 0) {
+                timed_out = (pr == 0);
+                if (pr < 0) last_err = errno;
+                ::close(fd);
+                if (timed_out) break;
+                continue;
+            }
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+                last_err = so_err ? so_err : errno;
+                ::close(fd);
+                continue;
+            }
+        }
+        sock_h = static_cast<intptr_t>(fd);
+        break;
+#endif
+    }
+    ::freeaddrinfo(res);
+    if (sock_h == -1) {
+        return std::unexpected(QmpError{
+            timed_out ? QmpErrorCode::Timeout : QmpErrorCode::SocketError,
+            last_err, {}, timed_out ? "Timed out connecting to QGA TCP endpoint" : "Failed to connect to QGA TCP endpoint"});
+    }
+    return sock_h;
+}
+
+std::expected<void, QmpError> send_all_raw(
+    intptr_t& sock_h,
+    std::string_view payload,
+    std::chrono::steady_clock::time_point deadline) {
+    size_t sent = 0;
+    while (sent < payload.size()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out writing to QGA socket"});
+        }
+#if defined(_WIN32)
+        SOCKET s = to_native_socket(sock_h);
+        auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        timeval tv{static_cast<long>(rem_us / 1000000), static_cast<long>(rem_us % 1000000)};
+        fd_set wfds; FD_ZERO(&wfds); FD_SET(s, &wfds);
+        int sr = ::select(0, nullptr, &wfds, nullptr, &tv);
+        if (sr == 0) return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out writing QGA"});
+        if (sr < 0) { close_native_socket(sock_h); return std::unexpected(QmpError{QmpErrorCode::SocketError, last_socket_error(), {}, "select() write failed"}); }
+        int chunk = static_cast<int>(std::min<size_t>(payload.size() - sent, 32768u));
+        int n = ::send(s, payload.data() + sent, chunk, 0);
+        if (n <= 0) {
+            int err = last_socket_error();
+            if (err == WSAEWOULDBLOCK) continue;
+            close_native_socket(sock_h);
+            return std::unexpected(QmpError{QmpErrorCode::Disconnected, err, {}, "QGA peer closed during send()"});
+        }
+        sent += static_cast<size_t>(n);
+#else
+        int fd = to_native_socket(sock_h);
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        pollfd pfd{fd, POLLOUT, 0};
+        int pr = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem_ms)));
+        if (pr == 0) return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out writing QGA"});
+        if (pr < 0) { if (errno == EINTR) continue; close_native_socket(sock_h); return std::unexpected(QmpError{QmpErrorCode::SocketError, errno, {}, "poll() write failed"}); }
+#  ifdef MSG_NOSIGNAL
+        constexpr int kFlags = MSG_NOSIGNAL;
+#  else
+        constexpr int kFlags = 0;
+#  endif
+        ssize_t n = ::send(fd, payload.data() + sent, payload.size() - sent, kFlags);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            int err = (n < 0) ? errno : 0;
+            close_native_socket(sock_h);
+            return std::unexpected(QmpError{QmpErrorCode::Disconnected, err, {}, "QGA peer closed during send()"});
+        }
+        sent += static_cast<size_t>(n);
+#endif
+    }
+    return {};
+}
+
+std::expected<std::string, QmpError> read_line_raw(
+    intptr_t& sock_h,
+    std::string& rx_buf,
+    std::chrono::steady_clock::time_point deadline) {
+    constexpr size_t kMaxQgaLineBytes = 4u * 1024u * 1024u;
+    while (true) {
+        size_t nl = rx_buf.find('\n');
+        if (nl != std::string::npos) {
+            std::string line = rx_buf.substr(0, nl);
+            rx_buf.erase(0, nl + 1u);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            return line;
+        }
+        if (rx_buf.size() > kMaxQgaLineBytes) {
+            close_native_socket(sock_h);
+            return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {}, "QGA response exceeded size limit"});
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out reading QGA response"});
+        }
+        char buf[4096];
+#if defined(_WIN32)
+        SOCKET s = to_native_socket(sock_h);
+        auto rem_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        timeval tv{static_cast<long>(rem_us / 1000000), static_cast<long>(rem_us % 1000000)};
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(s, &rfds);
+        int sr = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (sr == 0) return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out reading QGA response"});
+        if (sr < 0) { int err = last_socket_error(); close_native_socket(sock_h); return std::unexpected(QmpError{QmpErrorCode::SocketError, err, {}, "select() read failed"}); }
+        int n = ::recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n <= 0) {
+            if (n < 0 && last_socket_error() == WSAEWOULDBLOCK) continue;
+            int err = (n < 0) ? last_socket_error() : 0;
+            close_native_socket(sock_h);
+            return std::unexpected(QmpError{QmpErrorCode::Disconnected, err, {}, "QGA peer closed connection"});
+        }
+        rx_buf.append(buf, static_cast<size_t>(n));
+#else
+        int fd = to_native_socket(sock_h);
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        pollfd pfd{fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem_ms)));
+        if (pr == 0) return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out reading QGA response"});
+        if (pr < 0) { if (errno == EINTR) continue; int err = errno; close_native_socket(sock_h); return std::unexpected(QmpError{QmpErrorCode::SocketError, err, {}, "poll() read failed"}); }
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            int err = (n < 0) ? errno : 0;
+            close_native_socket(sock_h);
+            return std::unexpected(QmpError{QmpErrorCode::Disconnected, err, {}, "QGA peer closed connection"});
+        }
+        rx_buf.append(buf, static_cast<size_t>(n));
+#endif
+    }
+}
+
+} // namespace
+
+PlQemuGuestAgent::PlQemuGuestAgent() {
+#if defined(_WIN32)
+    (void)ensure_winsock();
+#endif
+}
+
+PlQemuGuestAgent::~PlQemuGuestAgent() {
+    disconnect();
+}
+
+std::expected<void, QmpError> PlQemuGuestAgent::connect(
+    const QmpEndpoint& endpoint,
+    std::chrono::milliseconds timeout) {
+    if (is_connected()) {
+        return std::unexpected(QmpError{QmpErrorCode::AlreadyConnected, 0, {}, "QGA already connected"});
+    }
+    if (timeout.count() <= 0) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "QGA timeout must be positive"});
+    }
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    auto sock = connect_raw_endpoint(endpoint, deadline);
+    if (!sock) return std::unexpected(sock.error());
+    socket_handle_ = *sock;
+    rx_buffer_.clear();
+    return {};
+}
+
+void PlQemuGuestAgent::disconnect() noexcept {
+    close_native_socket(socket_handle_);
+    rx_buffer_.clear();
+}
+
+bool PlQemuGuestAgent::is_connected() const noexcept {
+    return socket_handle_ != -1;
+}
+
+std::expected<QmpJson, QmpError> PlQemuGuestAgent::execute(
+    std::string_view command,
+    const QmpJson* arguments,
+    std::chrono::milliseconds timeout) {
+    if (!is_connected()) {
+        return std::unexpected(QmpError{QmpErrorCode::NotConnected, 0, {}, "Not connected to QGA"});
+    }
+    if (command.empty() || contains_control_chars(command)) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid QGA command name"});
+    }
+    QmpJson::Object req;
+    req.emplace("execute", QmpJson(std::string(command)));
+    if (arguments != nullptr) {
+        if (!arguments->is_object()) {
+            return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {},
+                "QGA 'arguments' must be a JSON object"});
+        }
+        req.emplace("arguments", *arguments);
+    }
+    std::string wire = serialize_qmp_json(QmpJson(std::move(req)));
+    wire.push_back('\n');
+
+    auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{1});
+    if (auto sr = send_all_raw(socket_handle_, wire, deadline); !sr) {
+        return std::unexpected(sr.error());
+    }
+    auto line = read_line_raw(socket_handle_, rx_buffer_, deadline);
+    if (!line) return std::unexpected(line.error());
+
+    auto parsed = parse_qmp_json(*line);
+    if (!parsed) return std::unexpected(parsed.error());
+    if (!parsed->is_object()) {
+        return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {}, "QGA reply is not a JSON object"});
+    }
+    if (const QmpJson* ret = parsed->find("return")) {
+        return *ret;
+    }
+    if (const QmpJson* err = parsed->find("error")) {
+        std::string cls = "UnknownError";
+        std::string desc = "QGA command failed";
+        if (err->is_object()) {
+            if (const QmpJson* c = err->find("class"); c && c->as_string()) cls = std::string(*c->as_string());
+            if (const QmpJson* d = err->find("desc"); d && d->as_string()) desc = std::string(*d->as_string());
+        }
+        return std::unexpected(QmpError{QmpErrorCode::QmpCommandError, 0, std::move(cls), std::move(desc)});
+    }
+    return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {}, "QGA reply lacked 'return' or 'error'"});
+}
+
+std::expected<void, QmpError> PlQemuGuestAgent::ping(std::chrono::milliseconds timeout) {
+    auto res = execute("guest-ping", nullptr, timeout);
+    if (!res) return std::unexpected(res.error());
+    return {};
+}
+
+std::expected<QgaExecResult, QmpError> PlQemuGuestAgent::exec(
+    std::string_view path,
+    std::span<const std::string> args,
+    std::span<const std::string> env,
+    std::string_view input_data,
+    bool capture_output,
+    std::chrono::milliseconds timeout) {
+    if (path.empty() || contains_control_chars(path)) {
+        return std::unexpected(QmpError{QmpErrorCode::InvalidArgument, 0, {}, "Invalid QGA exec path"});
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{1});
+
+    QmpJson::Object exec_args;
+    exec_args.emplace("path", QmpJson(std::string(path)));
+    if (!args.empty()) {
+        QmpJson::Array arr;
+        arr.reserve(args.size());
+        for (const auto& a : args) arr.emplace_back(a);
+        exec_args.emplace("arg", QmpJson(std::move(arr)));
+    }
+    if (!env.empty()) {
+        QmpJson::Array arr;
+        arr.reserve(env.size());
+        for (const auto& e : env) arr.emplace_back(e);
+        exec_args.emplace("env", QmpJson(std::move(arr)));
+    }
+    if (!input_data.empty()) {
+        exec_args.emplace("input-data", QmpJson(base64_encode(input_data)));
+    }
+    exec_args.emplace("capture-output", QmpJson(capture_output));
+
+    QmpJson exec_json(std::move(exec_args));
+    auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    auto started = execute("guest-exec", &exec_json, std::max(rem, std::chrono::milliseconds{1}));
+    if (!started) return std::unexpected(started.error());
+    const QmpJson* pid_j = started->find("pid");
+    if (!pid_j || !pid_j->as_int()) {
+        return std::unexpected(QmpError{QmpErrorCode::ProtocolError, 0, {}, "guest-exec response missing integer 'pid'"});
+    }
+    int64_t pid = *pid_j->as_int();
+
+    QmpJson::Object st_args;
+    st_args.emplace("pid", QmpJson(pid));
+    QmpJson st_json(std::move(st_args));
+
+    while (true) {
+        rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (rem.count() <= 0) {
+            return std::unexpected(QmpError{QmpErrorCode::Timeout, 0, {}, "Timed out waiting for guest-exec exit"});
+        }
+        auto st = execute("guest-exec-status", &st_json, rem);
+        if (!st) return std::unexpected(st.error());
+        const QmpJson* exited_j = st->find("exited");
+        if (exited_j && exited_j->as_bool() && *exited_j->as_bool()) {
+            QgaExecResult out;
+            out.exited = true;
+            if (const QmpJson* ec = st->find("exitcode"); ec && ec->as_int()) {
+                out.exit_code = static_cast<int>(*ec->as_int());
+            }
+            if (const QmpJson* sig = st->find("signal"); sig && sig->as_int()) {
+                out.signal = static_cast<int>(*sig->as_int());
+            }
+            if (const QmpJson* ot = st->find("out-truncated"); ot && ot->as_bool()) {
+                out.out_truncated = *ot->as_bool();
+            }
+            if (const QmpJson* et = st->find("err-truncated"); et && et->as_bool()) {
+                out.err_truncated = *et->as_bool();
+            }
+            if (const QmpJson* od = st->find("out-data"); od && od->as_string()) {
+                auto dec = base64_decode(*od->as_string());
+                if (!dec) return std::unexpected(dec.error());
+                out.stdout_data = std::move(*dec);
+            }
+            if (const QmpJson* ed = st->find("err-data"); ed && ed->as_string()) {
+                auto dec = base64_decode(*ed->as_string());
+                if (!dec) return std::unexpected(dec.error());
+                out.stderr_data = std::move(*dec);
+            }
+            return out;
+        }
+        auto sleep_for = std::min(rem, std::chrono::milliseconds{50});
+        std::this_thread::sleep_for(sleep_for);
+    }
 }
 
 } // namespace pl::virt::qemu
