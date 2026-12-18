@@ -5,6 +5,11 @@
       "repo": "mkduncan/PeripheralLink-Contract",
       "tag": "v0.1.1",
       "sha": "8bb74238532795fb55e602a442074c77f0585664"
+    },
+    {
+      "repo": "mkduncan/PeripheralLink",
+      "tag": "main-23949a3",
+      "sha": "23949a3216cdc5c8cd0745c82178c5a301434f98"
     }
   ]
 }

@@ -165,9 +165,13 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+            /Fo"$env:RUNNER_TEMP\pl_vusb_hosted_ser.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj" `
+            "$env:RUNNER_TEMP\pl_vusb_hosted_ser.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vserial on Hosted windows-2025
@@ -236,9 +240,13 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+            /Fo"$env:RUNNER_TEMP\pl_vusb_hosted_hid.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj" `
+            "$env:RUNNER_TEMP\pl_vusb_hosted_hid.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vhid on Hosted windows-2025
@@ -306,9 +314,13 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+            /Fo"$env:RUNNER_TEMP\pl_vusb_hosted_net.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj" `
+            "$env:RUNNER_TEMP\pl_vusb_hosted_net.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vnet on Hosted windows-2025
@@ -331,7 +343,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vusb:
-    name: "Hosted Windows 2025: pl_vusb UdeCx Load & Handshake (Framework Verifier Enabled)"
+    name: "Hosted Windows 2025: pl_vusb UdeCx 5-Personality Bind, WinUSB Bulk & Cancel/Removal (Framework Verifier)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -376,9 +388,13 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+            /Fo"$env:RUNNER_TEMP\pl_vusb_hosted_usb.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj" `
+            "$env:RUNNER_TEMP\pl_vusb_hosted_usb.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vusb on Hosted windows-2025

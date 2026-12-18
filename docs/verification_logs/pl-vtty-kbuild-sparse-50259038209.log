@@ -1,0 +1,12 @@
+make: Entering directory '/tmp/pl-debug-kernel-cache/kbuild'
+  CC [M]  /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty.o
+  CHECK   /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty.c
+  CC [M]  /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_kunit.o
+  CHECK   /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_kunit.c
+  MODPOST /tmp/pl-debug-kernel-work/pl_vtty/Module.symvers
+  CC [M]  /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty.mod.o
+  CC [M]  /tmp/pl-debug-kernel-work/pl_vtty/.module-common.o
+  LD [M]  /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty.ko
+  CC [M]  /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_kunit.mod.o
+  LD [M]  /tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_kunit.ko
+make: Leaving directory '/tmp/pl-debug-kernel-cache/kbuild'

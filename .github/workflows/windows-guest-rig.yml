@@ -72,9 +72,13 @@ jobs:
           cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
             PeripheralLink-Contract\src\pl_contract_wire.c `
             /Fo"$env:RUNNER_TEMP\pl_contract_wire_guest.obj"
-          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf `
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+            /Fo"$env:RUNNER_TEMP\pl_vusb_guest.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_guest.obj" `
+            "$env:RUNNER_TEMP\pl_vusb_guest.obj" `
             /Fe:"$stageRoot\tools\hosted_driver_load.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
           $allowed = @(

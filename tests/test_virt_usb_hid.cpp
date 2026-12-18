@@ -129,7 +129,7 @@ void test_vusb_hello_and_personalities() {
     auto ctrl = std::make_unique<PlVUsbControllerState>();
     pl_vusb_controller_init(ctrl.get(), 1u);
 
-    /* 1. HELLO negotiation confirms V4 fidelity & USB capability without unimplemented CANCEL/EVENTS */
+    /* 1. HELLO negotiation confirms V4 fidelity & USB + FAULT_INJECT + CANCEL + EVENTS capabilities */
     PlHelloPayload client_h{1u, 1u, 0u, 0u, 65536u, 4u, PL_CCAP_USB | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
     uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
     CHECK(pl_hello_encode(&client_h, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
@@ -137,8 +137,9 @@ void test_vusb_hello_and_personalities() {
     CHECK(hres.transport_status == PL_CSTATUS_OK && hres.resp.status == PL_CSTATUS_OK);
     PlHelloPayload neg{};
     CHECK(pl_hello_decode(hres.payload.data(), hres.payload.size(), &neg) == PL_CSTATUS_OK);
-    CHECK(neg.fidelity_level == 4u && (neg.capability_mask & PL_CCAP_USB) != 0u);
-    CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
+    CHECK(neg.fidelity_level == 4u &&
+          (neg.capability_mask & (PL_CCAP_USB | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS)) ==
+          (PL_CCAP_USB | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS));
 
     /* 2. Reject disallowed VID (including unassigned 0xFFFF) and out-of-range PID (> 0x000F) */
     auto bad_vid = attach_personality(ctrl.get(), 2u, 999u, PL_VUSB_PERSONALITY_PRINTER, 0u, 0xFFFFu, 0x0001u);
@@ -456,6 +457,34 @@ void test_vusb_printer_ops_bulk_stall_faults_and_detach() {
         CHECK(pl_vusb_controller_handle_frame(ctrl.get(), shared.data(), in_len, shared.data(), shared.size(), &out_len) == PL_CSTATUS_OK);
         CHECK(pl_contract_validate_frame(shared.data(), out_len, &resp_h, nullptr, nullptr) == PL_CSTATUS_OK);
         CHECK(resp_h.status == PL_CSTATUS_OK && resp_h.device_generation > alias_gen);
+    }
+
+    /* 7. MS OS 2.0 BOS + Descriptor Set (VENDOR_BULK bcdUSB=0x0210), empty CANCEL, SESSION_CLOSE, DEVICE_REMOVE(0) */
+    {
+        auto va = attach_personality(ctrl.get(), req++, 601u, PL_VUSB_PERSONALITY_VENDOR_BULK);
+        CHECK(va.resp.status == PL_CSTATUS_OK);
+        PlVUsbPortState* vp = pl_vusb_controller_find_port_by_device(ctrl.get(), 601u);
+        CHECK(vp != nullptr && vp->device_desc[2] == 0x10u && vp->device_desc[3] == 0x02u);
+
+        auto bos = submit_control_urb(ctrl.get(), req++, 601u, va.resp.device_generation, 0x80u, 0x06u, 0x0F00u, 0u, 64u);
+        CHECK(bos.resp.status == PL_CSTATUS_OK && bos.payload.size() == PL_USB_URB_HEADER_SIZE + PL_VUSB_BOS_DESC_SIZE);
+        const uint8_t* bos_p = bos.payload.data() + PL_USB_URB_HEADER_SIZE;
+        CHECK(bos_p[0] == 5u && bos_p[1] == 0x0Fu && pl_le16_read(bos_p + 2u) == PL_VUSB_BOS_DESC_SIZE && bos_p[4] == 2u);
+        CHECK(bos_p[5] == 7u && bos_p[6] == 0x10u && bos_p[7] == 0x02u);
+        CHECK(pl_le16_read(bos_p + 36u) == PL_VUSB_MSOS20_SET_SIZE && bos_p[38] == PL_VUSB_MSOS20_VENDOR_CODE);
+
+        auto msos = submit_control_urb(ctrl.get(), req++, 601u, va.resp.device_generation,
+                                       0xC0u, PL_VUSB_MSOS20_VENDOR_CODE, 0x0000u, 0x0007u, 256u);
+        CHECK(msos.resp.status == PL_CSTATUS_OK && msos.payload.size() == PL_USB_URB_HEADER_SIZE + PL_VUSB_MSOS20_SET_SIZE);
+        const uint8_t* ms_p = msos.payload.data() + PL_USB_URB_HEADER_SIZE;
+        CHECK(pl_le16_read(ms_p + 8u) == PL_VUSB_MSOS20_SET_SIZE && std::memcmp(ms_p + 14u, "WINUSB", 6) == 0);
+
+        auto c0 = send_vusb_frame(ctrl.get(), PL_FAMILY_CONTROL, PL_OP_CANCEL, req++, 0u, 0u, nullptr, 0u);
+        CHECK(c0.resp.status == PL_CSTATUS_OK);
+        auto sc = send_vusb_frame(ctrl.get(), PL_FAMILY_CONTROL, PL_OP_SESSION_CLOSE, req++, 0u, 0u, nullptr, 0u);
+        CHECK(sc.resp.status == PL_CSTATUS_OK && ctrl->event_count == 0u);
+        auto dr0 = send_vusb_frame(ctrl.get(), PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, req++, 0u, 0u, nullptr, 0u);
+        CHECK(dr0.resp.status == PL_CSTATUS_OK && !vp->attached);
     }
 }
 

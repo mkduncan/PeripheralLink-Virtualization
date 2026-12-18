@@ -1,0 +1,125 @@
+[+0ms] install_and_test_enter:pl_vusb
+[+625ms] vusb:1_ping
+[+625ms] vusb:2_poll_cancel
+[+656ms] vusb:3_broker_start
+[+718ms] vusb:4_printer
+[+875ms] vusb:ep0 dev=101 setup=80 06 EE 03 00 00 12 00 st=-12 len=0
+[+937ms] vusb:child printer bound=1 svc=usbprint prob=0 inst=USB\VID_1209&PID_0001\PL-VUSB-0001
+[+1000ms] vusb:4_cdc_acm
+[+1171ms] vusb:ep0 dev=102 setup=80 06 EE 03 00 00 12 00 st=-12 len=0
+[+1421ms] vusb:child cdc_acm bound=1 svc=usbser prob=0 inst=USB\VID_1209&PID_0002\PL-VUSB-0001
+[+1437ms] vusb:4_hid
+[+1609ms] vusb:ep0 dev=103 setup=80 06 EE 03 00 00 12 00 st=-12 len=0
+[+1656ms] vusb:child hid bound=1 svc=HidUsb prob=0 inst=USB\VID_1209&PID_0003\PL-VUSB-0001
+[+1875ms] vusb:4_winusb
+[+2031ms] vusb:ep0 dev=104 setup=80 06 00 01 00 00 40 00 st=0 len=18 data=120110020000004009120400000101020301
+[+2046ms] vusb:ep0 dev=104 setup=80 06 00 01 00 00 12 00 st=0 len=18 data=120110020000004009120400000101020301
+[+2062ms] vusb:ep0 dev=104 setup=80 06 00 02 00 00 FF 00 st=0 len=32 data=09022000010100C0320904000002FF0000000705010200020007058102000200
+[+2078ms] vusb:ep0 dev=104 setup=80 06 00 0F 00 00 FF 00 st=0 len=40 data=050F280002071002020000001C100500DF60DDD88945C74C9CD2659D9E648A9F
+[+2078ms] vusb:ep0 dev=104 setup=C0 20 00 00 07 00 A2 00 st=0 len=162 data=0A00000000000306A2001400030057494E555342000000000000000000008400
+[+2093ms] vusb:ep0 dev=104 setup=80 06 03 03 09 04 FF 00 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+2093ms] vusb:ep0 dev=104 setup=80 06 00 03 00 00 FF 00 st=0 len=4 data=04030904
+[+2109ms] vusb:ep0 dev=104 setup=80 06 02 03 09 04 FF 00 st=0 len=22 data=160350004C002D00560042004C004B002D0030003100
+[+2156ms] vusb:ep0 dev=104 setup=80 00 00 00 00 00 02 00 st=0 len=2 data=0100
+[+2296ms] vusb:child winusb bound=1 svc=WINUSB prob=0 inst=USB\VID_1209&PID_0004\PL-VUSB-0001
+[+2296ms] vusb:4_winusb_io
+[+2515ms] vusb:winusb_empty_read ok=0 err=121
+[+2531ms] vusb:urbs_cancelled_events=1
+[+2734ms] vusb:4_composite
+[+2906ms] vusb:ep0 dev=105 setup=80 06 EE 03 00 00 12 00 st=-12 len=0
+[+2906ms] vusb:ep0 dev=105 setup=80 06 03 03 09 04 FF 00 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+2921ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 FF 00 st=0 len=22 data=160350004C002D00560043004D0050002D0030003100
+[+2968ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 04 00 st=0 len=4 data=16035000
+[+2984ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 16 00 st=0 len=22 data=160350004C002D00560043004D0050002D0030003100
+[+3000ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 04 00 st=0 len=4 data=16035000
+[+3015ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 16 00 st=0 len=22 data=160350004C002D00560043004D0050002D0030003100
+[+3031ms] vusb:ep0 dev=105 setup=80 06 03 03 09 04 03 01 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+3046ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 F1 03 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3078ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 00 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3093ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 00 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3109ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 02 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3125ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 00 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3140ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 00 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3156ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 00 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+3156ms] vusb:child composite bound=1 svc=usbccgp prob=0 inst=USB\VID_1209&PID_0005\PL-VUSB-0001
+[+3171ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 04 00 st=0 len=4 data=16035000
+[+3203ms] vusb:5_file_cleanup
+[+3359ms] vusb:ep0 dev=106 setup=80 06 00 01 00 00 40 00 st=0 len=18 data=120110020000004009120400000101020301
+[+3375ms] vusb:ep0 dev=106 setup=80 06 00 01 00 00 12 00 st=0 len=18 data=120110020000004009120400000101020301
+[+3390ms] vusb:ep0 dev=106 setup=80 06 00 02 00 00 FF 00 st=0 len=32 data=09022000010100C0320904000002FF0000000705010200020007058102000200
+[+3390ms] vusb:ep0 dev=106 setup=80 06 00 0F 00 00 FF 00 st=0 len=40 data=050F280002071002020000001C100500DF60DDD88945C74C9CD2659D9E648A9F
+[+3406ms] vusb:ep0 dev=106 setup=C0 20 00 00 07 00 A2 00 st=0 len=162 data=0A00000000000306A2001400030057494E555342000000000000000000008400
+[+3406ms] vusb:ep0 dev=106 setup=80 06 03 03 09 04 FF 00 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+3421ms] vusb:ep0 dev=106 setup=80 06 00 03 00 00 FF 00 st=0 len=4 data=04030904
+[+3421ms] vusb:ep0 dev=106 setup=80 06 02 03 09 04 FF 00 st=0 len=22 data=160350004C002D00560042004C004B002D0030003100
+[+3437ms] vusb:ep0 dev=106 setup=80 00 00 00 00 00 02 00 st=0 len=2 data=0100
+[+3828ms] vusb:6_broker_stop
+[+3828ms] vusb:7_surprise_remove
+[+4343ms] vusb:7_restart
+[+4359ms] restart_devnode_enter
+[+4375ms] restart_devnode_disable_attempt=0 prob=43 st=25175041
+[+4625ms] restart_devnode_enable
+[+5000ms] restart_devnode_started_attempt=1
+[+5015ms] final_close_ctl_enter
+[+5015ms] final_close_ctl_exit
+[+5031ms] install_and_test_after_tests:bound=[usbprint,usbser,HidUsb,WINUSB,usbccgp];winusb_bulk=1;winusb_to_cancel=1;urbs=62/58;cancels=1;cleanup_surprise_ok
+[+0ms] test_only_enter:pl_vusb
+[+16ms] vusb:1_ping
+[+32ms] vusb:2_poll_cancel
+[+63ms] vusb:3_broker_start
+[+125ms] vusb:4_printer
+[+328ms] vusb:child printer bound=1 svc=usbprint prob=0 inst=USB\VID_1209&PID_0001\PL-VUSB-0001
+[+563ms] vusb:4_cdc_acm
+[+766ms] vusb:child cdc_acm bound=1 svc=usbser prob=0 inst=USB\VID_1209&PID_0002\PL-VUSB-0001
+[+985ms] vusb:4_hid
+[+1203ms] vusb:child hid bound=1 svc=HidUsb prob=0 inst=USB\VID_1209&PID_0003\PL-VUSB-0001
+[+1422ms] vusb:4_winusb
+[+1578ms] vusb:ep0 dev=104 setup=80 06 00 01 00 00 40 00 st=0 len=18 data=120110020000004009120400000101020301
+[+1594ms] vusb:ep0 dev=104 setup=80 06 00 01 00 00 12 00 st=0 len=18 data=120110020000004009120400000101020301
+[+1625ms] vusb:ep0 dev=104 setup=80 06 00 02 00 00 FF 00 st=0 len=32 data=09022000010100C0320904000002FF0000000705010200020007058102000200
+[+1625ms] vusb:ep0 dev=104 setup=80 06 00 0F 00 00 FF 00 st=0 len=40 data=050F280002071002020000001C100500DF60DDD88945C74C9CD2659D9E648A9F
+[+1641ms] vusb:ep0 dev=104 setup=C0 20 00 00 07 00 A2 00 st=0 len=162 data=0A00000000000306A2001400030057494E555342000000000000000000008400
+[+1657ms] vusb:ep0 dev=104 setup=80 06 03 03 09 04 FF 00 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+1672ms] vusb:ep0 dev=104 setup=80 06 00 03 00 00 FF 00 st=0 len=4 data=04030904
+[+1672ms] vusb:ep0 dev=104 setup=80 06 02 03 09 04 FF 00 st=0 len=22 data=160350004C002D00560042004C004B002D0030003100
+[+1703ms] vusb:ep0 dev=104 setup=80 00 00 00 00 00 02 00 st=0 len=2 data=0100
+[+1844ms] vusb:child winusb bound=1 svc=WINUSB prob=0 inst=USB\VID_1209&PID_0004\PL-VUSB-0001
+[+1860ms] vusb:4_winusb_io
+[+2078ms] vusb:winusb_empty_read ok=0 err=121
+[+2094ms] vusb:urbs_cancelled_events=1
+[+2313ms] vusb:4_composite
+[+2485ms] vusb:ep0 dev=105 setup=80 06 03 03 09 04 FF 00 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+2500ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 FF 00 st=0 len=22 data=160350004C002D00560043004D0050002D0030003100
+[+2563ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 04 00 st=0 len=4 data=16035000
+[+2594ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 16 00 st=0 len=22 data=160350004C002D00560043004D0050002D0030003100
+[+2610ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 04 00 st=0 len=4 data=16035000
+[+2625ms] vusb:ep0 dev=105 setup=80 06 02 03 09 04 16 00 st=0 len=22 data=160350004C002D00560043004D0050002D0030003100
+[+2657ms] vusb:ep0 dev=105 setup=80 06 03 03 09 04 03 01 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+2688ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 F1 03 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+2719ms] vusb:ep0 dev=105 setup=A1 00 00 00 00 00 00 04 st=0 len=100 data=00644D46473A5065726970686572616C4C696E6B3B4D444C3A504C2D5245462D
+[+2735ms] vusb:child composite bound=1 svc=usbccgp prob=0 inst=USB\VID_1209&PID_0005\PL-VUSB-0001
+[+2735ms] vusb:ep0 dev=105 setup=A1 21 00 00 01 00 07 00 st=0 len=7 data=00C20100000008
+[+2985ms] vusb:5_file_cleanup
+[+3125ms] vusb:ep0 dev=106 setup=80 06 00 01 00 00 40 00 st=0 len=18 data=120110020000004009120400000101020301
+[+3157ms] vusb:ep0 dev=106 setup=80 06 00 01 00 00 12 00 st=0 len=18 data=120110020000004009120400000101020301
+[+3157ms] vusb:ep0 dev=106 setup=80 06 00 02 00 00 FF 00 st=0 len=32 data=09022000010100C0320904000002FF0000000705010200020007058102000200
+[+3172ms] vusb:ep0 dev=106 setup=80 06 00 0F 00 00 FF 00 st=0 len=40 data=050F280002071002020000001C100500DF60DDD88945C74C9CD2659D9E648A9F
+[+3188ms] vusb:ep0 dev=106 setup=C0 20 00 00 07 00 A2 00 st=0 len=162 data=0A00000000000306A2001400030057494E555342000000000000000000008400
+[+3188ms] vusb:ep0 dev=106 setup=80 06 03 03 09 04 FF 00 st=0 len=26 data=1A0350004C002D0056005500530042002D003000300030003100
+[+3203ms] vusb:ep0 dev=106 setup=80 06 00 03 00 00 FF 00 st=0 len=4 data=04030904
+[+3203ms] vusb:ep0 dev=106 setup=80 06 02 03 09 04 FF 00 st=0 len=22 data=160350004C002D00560042004C004B002D0030003100
+[+3235ms] vusb:ep0 dev=106 setup=80 00 00 00 00 00 02 00 st=0 len=2 data=0100
+[+3610ms] vusb:6_broker_stop
+[+3610ms] vusb:7_surprise_remove
+[+4125ms] vusb:7_restart
+[+4141ms] restart_devnode_enter
+[+4157ms] restart_devnode_disable_attempt=0 prob=43 st=25175041
+[+4438ms] restart_devnode_enable
+[+4860ms] restart_devnode_started_attempt=1
+[+4860ms] final_close_ctl_enter
+[+4875ms] final_close_ctl_exit
+[+0ms] remove_enter:pl_vusb
+[+16ms] remove_di_uninstall_call:ROOT\PERIPHERALLINK_VUSBCONTROLLER\0000
+[+1375ms] remove_di_uninstall_ret=true
+[+1391ms] remove_no_more_devnode
+[+1391ms] remove_exit

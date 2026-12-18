@@ -1,0 +1,24 @@
+-------------------------------------------
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty.c
+-------------------------------------------
+total: 0 errors, 0 warnings, 0 checks, 714 lines checked
+
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty.c has no obvious style problems and is ready for submission.
+-------------------------------------------------
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_kunit.c
+-------------------------------------------------
+total: 0 errors, 0 warnings, 0 checks, 105 lines checked
+
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_kunit.c has no obvious style problems and is ready for submission.
+------------------------------------------------
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_uapi.h
+------------------------------------------------
+total: 0 errors, 0 warnings, 0 checks, 74 lines checked
+
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_uapi.h has no obvious style problems and is ready for submission.
+------------------------------------------------
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_wire.h
+------------------------------------------------
+total: 0 errors, 0 warnings, 0 checks, 206 lines checked
+
+/tmp/pl-debug-kernel-work/pl_vtty/pl_vtty_wire.h has no obvious style problems and is ready for submission.
