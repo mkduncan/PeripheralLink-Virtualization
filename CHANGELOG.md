@@ -4,7 +4,12 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+Pre-1.0 completion of all four Windows WDF virtual drivers (all proved in Server 2025 Eval KVM guests), out-of-tree Linux `pl_vtty` null-modem TTY kernel module (`GPL-2.0-only`), live QEMU QMP/QGA orchestrator (`pl_qemu_cli`), pinned sibling checkouts across all workflows, text-only crash-dump analysis, and unsigned Windows driver package release archives.
+
 ### Changed
+- Bumped project version in `CMakeLists.txt` (`0.1.1` -> `0.2.0`) and all four Windows `.inf` `DriverVer` lines (`12/10/2026,0.1.1.0` -> `12/18/2026,0.2.0.0`).
 - Fixed an intermittent `pl_vusb` SDK WinUSB V4 hang (`main` `c7bdb42` hosted run `50282829527` job `155093171430`, `1` failure in `4` runs without fix): (1) updated `send_ioctl_sync_ov` in `rigs/windows/hosted_driver_load.cpp` to return the completed payload instead of discarding it when `GetOverlappedResult` succeeds after `WAIT_TIMEOUT` (and raised `PlVUsbBroker::run_loop` poll timeout from `100` ms to `1000` ms, still woken by `CancelIoEx`), and (2) updated `PlVUsbCancelPendingUrbs` in `windows/usb_udecx/pl_vusb.c` to emit `PL_OP_CANCEL` and call `PlVUsbDrainPollQueue` for already-delivered URBs (matching `EvtPendingUrbCanceledOnQueue`) so `EvtUdecxUsbEndpointReset` does not leave stale held tokens in the broker. Added `dev=104` bulk/hold/cancel trace lines and a 5-iteration repeat loop around `test_windows_winusb_v4.exe` (`40` s per iteration, `winusb_iters=5/5`). Also fixed a `pl_vusb` loopback ring leak caught by iteration 2 of that repeat loop (`50287961011`): `pl_vusb_port_submit_urb` pushed Bulk OUT bytes into the undrained `bulk_out_ring` even when `port->bulk_loopback` was enabled, capping cumulative loopback at `PL_VUSB_RING_BYTES` (`8,192` B) before returning `PL_CSTATUS_NO_MEMORY` (`-14`); loopback Bulk OUT now pushes directly into `bulk_in_ring`, guarded by `test_vusb_loopback_sustained_past_ring_size()` (`32` KiB = `4x` ring size).
 - Pinned every cross-repo `actions/checkout` across all workflows (`ci.yml`, `fuzz.yml`, `windows-driver-rig.yml`, `windows-guest-rig.yml`, `linux-guest-rig.yml`, `release.yml`) to `siblings.lock` (`PeripheralLink-Contract` `8bb7423`, `PeripheralLink` `3485783`), printing and verifying `git rev-parse HEAD` in each job.
 - Updated `linux/wifi/pl_wifi_virt.sh` MAC addresses from `02:50:4c:57:01:01`/`02:01` to RFC 7042 documentation range `00:00:5e:00:53:40`/`41`.
