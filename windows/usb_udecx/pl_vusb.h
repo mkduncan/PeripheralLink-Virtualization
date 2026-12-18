@@ -98,7 +98,7 @@ extern "C" {
 #define PL_VUSB_EP0_MPS_PRINTER    8u
 #define PL_VUSB_EP0_MPS_DEFAULT    64u
 #define PL_VUSB_MSOS20_VENDOR_CODE UINT8_C(0x20)
-#define PL_VUSB_BOS_DESC_SIZE      33u
+#define PL_VUSB_BOS_DESC_SIZE      40u
 #define PL_VUSB_MSOS20_SET_SIZE    162u
 
 /* Restrictive control-plane SDDL: SYSTEM + Built-in Administrators only */

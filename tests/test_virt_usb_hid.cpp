@@ -469,8 +469,9 @@ void test_vusb_printer_ops_bulk_stall_faults_and_detach() {
         auto bos = submit_control_urb(ctrl.get(), req++, 601u, va.resp.device_generation, 0x80u, 0x06u, 0x0F00u, 0u, 64u);
         CHECK(bos.resp.status == PL_CSTATUS_OK && bos.payload.size() == PL_USB_URB_HEADER_SIZE + PL_VUSB_BOS_DESC_SIZE);
         const uint8_t* bos_p = bos.payload.data() + PL_USB_URB_HEADER_SIZE;
-        CHECK(bos_p[0] == 5u && bos_p[1] == 0x0Fu && pl_le16_read(bos_p + 2u) == PL_VUSB_BOS_DESC_SIZE);
-        CHECK(pl_le16_read(bos_p + 29u) == PL_VUSB_MSOS20_SET_SIZE && bos_p[31] == PL_VUSB_MSOS20_VENDOR_CODE);
+        CHECK(bos_p[0] == 5u && bos_p[1] == 0x0Fu && pl_le16_read(bos_p + 2u) == PL_VUSB_BOS_DESC_SIZE && bos_p[4] == 2u);
+        CHECK(bos_p[5] == 7u && bos_p[6] == 0x10u && bos_p[7] == 0x02u);
+        CHECK(pl_le16_read(bos_p + 36u) == PL_VUSB_MSOS20_SET_SIZE && bos_p[38] == PL_VUSB_MSOS20_VENDOR_CODE);
 
         auto msos = submit_control_urb(ctrl.get(), req++, 601u, va.resp.device_generation,
                                        0xC0u, PL_VUSB_MSOS20_VENDOR_CODE, 0x0000u, 0x0007u, 256u);

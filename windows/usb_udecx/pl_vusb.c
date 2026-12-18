@@ -13,11 +13,15 @@
 #include "pl_vusb.h"
 #include <string.h>
 
-/* Microsoft OS 2.0 BOS Descriptor (33 bytes) for PL_VUSB_PERSONALITY_VENDOR_BULK (bcdUSB=0x0210).
- * Platform Capability UUID: {D8DD60DF-4589-4CC7-9CD2-659D9E648A9F}, Win 8.1+ (0x06030000),
- * wMSOSDescriptorSetTotalLength = 162 (0x00A2), bMS_VendorCode = 0x20. */
+/* Microsoft OS 2.0 BOS Descriptor (40 bytes) for PL_VUSB_PERSONALITY_VENDOR_BULK (bcdUSB=0x0210):
+ * BOS Header (5) + USB 2.0 Extension Capability (7, required by USB 2.01+ / usbhub3)
+ * + Platform Capability (28, UUID {D8DD60DF-4589-4CC7-9CD2-659D9E648A9F}, Win 8.1+ 0x06030000,
+ *   wMSOSDescriptorSetTotalLength = 162 (0x00A2), bMS_VendorCode = 0x20). */
 static const uint8_t kMsOs20BosDesc[PL_VUSB_BOS_DESC_SIZE] = {
-    0x05u, 0x0Fu, 0x21u, 0x00u, 0x01u,
+    0x05u, 0x0Fu, 0x28u, 0x00u, 0x02u,
+    /* USB 2.0 Extension Device Capability (7 bytes, bDevCapabilityType = 0x02, bmAttributes = 0) */
+    0x07u, 0x10u, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u,
+    /* Platform Capability: MS OS 2.0 Descriptor Set Information (28 bytes) */
     0x1Cu, 0x10u, 0x05u, 0x00u,
     0xDFu, 0x60u, 0xDDu, 0xD8u, 0x89u, 0x45u, 0xC7u, 0x4Cu,
     0x9Cu, 0xD2u, 0x65u, 0x9Du, 0x9Eu, 0x64u, 0x8Au, 0x9Fu,

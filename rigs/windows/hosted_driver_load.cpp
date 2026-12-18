@@ -3040,6 +3040,20 @@ struct PlVUsbBroker {
                 c.deviceId = deviceId;
                 std::vector<uint8_t> buf(PL_VUSB_MAX_URB_DATA, 0u);
                 (void)pl_vusb_port_submit_urb(port, &reqUrb, reqData, reqDataLen, &c.hdr, buf.data(), buf.size());
+                if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_CONTROL) &&
+                    (deviceId >= 104u || c.hdr.urb_status != PL_CSTATUS_OK)) {
+                    char msg[160]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "vusb:ep0 dev=%llu setup=%02X %02X %02X %02X %02X %02X %02X %02X st=%d len=%u",
+                                  static_cast<unsigned long long>(deviceId),
+                                  reqUrb.setup_packet[0], reqUrb.setup_packet[1],
+                                  reqUrb.setup_packet[2], reqUrb.setup_packet[3],
+                                  reqUrb.setup_packet[4], reqUrb.setup_packet[5],
+                                  reqUrb.setup_packet[6], reqUrb.setup_packet[7],
+                                  static_cast<int>(c.hdr.urb_status),
+                                  static_cast<unsigned>(c.hdr.actual_length));
+                    trace_log(msg);
+                }
                 if (isIn && c.hdr.actual_length > 0u) {
                     size_t n = (c.hdr.actual_length <= buf.size()) ? static_cast<size_t>(c.hdr.actual_length) : buf.size();
                     c.data.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
@@ -3265,6 +3279,26 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                   " prob=" + std::to_string(childProb) +
                   " inst=" + utf8_from_wide(childInst.c_str()));
         if (!bound) {
+            HDEVINFO hAll = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+            if (hAll != INVALID_HANDLE_VALUE) {
+                SP_DEVINFO_DATA d{};
+                d.cbSize = sizeof(d);
+                for (DWORD i = 0; SetupDiEnumDeviceInfo(hAll, i, &d); ++i) {
+                    wchar_t idB[MAX_DEVICE_ID_LEN]{}, svcB[128]{};
+                    if (CM_Get_Device_IDW(d.DevInst, idB, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+                        std::wstring idU = to_upper_w(idB);
+                        if (idU.find(L"1209") != std::wstring::npos || idU.find(L"0000") != std::wstring::npos) {
+                            (void)SetupDiGetDeviceRegistryPropertyW(hAll, &d, SPDRP_SERVICE, nullptr,
+                                                                    reinterpret_cast<PBYTE>(svcB), sizeof(svcB), nullptr);
+                            ULONG ds = 0, dp = 0;
+                            (void)CM_Get_DevNode_Status(&ds, &dp, d.DevInst, 0);
+                            trace_log(std::string("vusb:usb_node id=") + utf8_from_wide(idB) +
+                                      " svc=" + utf8_from_wide(svcB) + " prob=" + std::to_string(dp));
+                        }
+                    }
+                }
+                SetupDiDestroyDeviceInfoList(hAll);
+            }
             return fail_with(std::string("bind_mismatch_") + tc.label +
                              "_got_svc=" + utf8_from_wide(childSvc.c_str()) +
                              "_prob=" + std::to_string(childProb) +
