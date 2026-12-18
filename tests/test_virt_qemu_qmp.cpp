@@ -755,12 +755,121 @@ void test_qmp_error_and_fault_handling() {
     }
 }
 
+void test_accelerator_base64_and_mock_qga() {
+    /* 1. Accelerator selection in build_qemu_argv (KVM, WHPX, TCG, Auto) */
+    {
+        QemuLaunchConfig cfg;
+        cfg.machine = "q35";
+        cfg.accelerator = QemuAccelerator::Kvm;
+        auto a_kvm = build_qemu_argv(cfg);
+        CHECK(a_kvm.has_value());
+        CHECK(std::find(a_kvm->begin(), a_kvm->end(), "q35,accel=kvm") != a_kvm->end());
+
+        cfg.accelerator = QemuAccelerator::Whpx;
+        auto a_whpx = build_qemu_argv(cfg);
+        CHECK(a_whpx.has_value());
+        CHECK(std::find(a_whpx->begin(), a_whpx->end(), "q35,accel=whpx") != a_whpx->end());
+
+        cfg.accelerator = QemuAccelerator::Tcg;
+        auto a_tcg = build_qemu_argv(cfg);
+        CHECK(a_tcg.has_value());
+        CHECK(std::find(a_tcg->begin(), a_tcg->end(), "q35,accel=tcg") != a_tcg->end());
+
+        cfg.accelerator = QemuAccelerator::Auto;
+        cfg.enable_kvm = false;
+        auto a_auto = build_qemu_argv(cfg);
+        CHECK(a_auto.has_value());
+        CHECK(std::find(a_auto->begin(), a_auto->end(), "q35") != a_auto->end());
+
+        cfg.enable_guest_agent = true;
+        cfg.guest_agent = QmpEndpoint{QmpTransport::TcpLoopback, "127.0.0.1", 4449, {}};
+        auto a_qga = build_qemu_argv(cfg);
+        CHECK(a_qga.has_value());
+        CHECK(std::find(a_qga->begin(), a_qga->end(), "virtio-serial-pci,id=plvser0") != a_qga->end());
+        CHECK(std::find(a_qga->begin(), a_qga->end(),
+            "virtserialport,bus=plvser0.0,chardev=plqga0,name=org.qemu.guest_agent.0") != a_qga->end());
+    }
+
+    /* 2. Base64 RFC 4648 encode/decode + invalid padding/length */
+    CHECK(base64_encode("") == "");
+    CHECK(base64_encode("f") == "Zg==");
+    CHECK(base64_encode("fo") == "Zm8=");
+    CHECK(base64_encode("foo") == "Zm9v");
+    CHECK(base64_encode("hello-qga\n") == "aGVsbG8tcWdhCg==");
+    auto d1 = base64_decode("aGVsbG8tcWdhCg==");
+    CHECK(d1.has_value() && *d1 == "hello-qga\n");
+    CHECK(!base64_decode("abc").has_value());
+    CHECK(!base64_decode("a=bc").has_value());
+    CHECK(!base64_decode("!!!!").has_value());
+
+    /* 3. PlQemuGuestAgent ping + exec over mock loopback TCP */
+    {
+        PlQemuGuestAgent ensure_wsa;
+        NativeSock listen_s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(listen_s != kInvalidSock);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(listen_s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(listen_s, 1) == 0);
+#if defined(_WIN32)
+        int alen = static_cast<int>(sizeof(addr));
+#else
+        socklen_t alen = sizeof(addr);
+#endif
+        CHECK(::getsockname(listen_s, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+        uint16_t port = ntohs(addr.sin_port);
+
+        std::thread srv([listen_s]() {
+            NativeSock c = ::accept(listen_s, nullptr, nullptr);
+            close_sock(listen_s);
+            if (c == kInvalidSock) return;
+            std::string buf, line;
+            int status_polls = 0;
+            while (recv_line(c, buf, line, 3000)) {
+                auto parsed = parse_qmp_json(line);
+                if (!parsed || !parsed->find("execute") || !parsed->find("execute")->as_string()) break;
+                auto cmd = *parsed->find("execute")->as_string();
+                if (cmd == "guest-ping") {
+                    send_text(c, "{\"return\":{}}\n");
+                } else if (cmd == "guest-exec") {
+                    send_text(c, "{\"return\":{\"pid\":4242}}\n");
+                } else if (cmd == "guest-exec-status") {
+                    if (++status_polls == 1) {
+                        send_text(c, "{\"return\":{\"exited\":false}}\n");
+                    } else {
+                        send_text(c, "{\"return\":{\"exited\":true,\"exitcode\":0,\"out-data\":\"aGVsbG8tcWdhCg==\"}}\n");
+                    }
+                } else {
+                    send_text(c, "{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"nope\"}}\n");
+                }
+            }
+            close_sock(c);
+        });
+
+        PlQemuGuestAgent qga;
+        CHECK(qga.connect(QmpEndpoint{QmpTransport::TcpLoopback, "127.0.0.1", port, {}}).has_value());
+        CHECK(qga.ping().has_value());
+        std::vector<std::string> args = {"hello-qga"};
+        auto er = qga.exec("/bin/echo", args);
+        CHECK(er.has_value());
+        if (er) {
+            CHECK(er->exited && er->exit_code == 0);
+            CHECK(er->stdout_data == "hello-qga\n");
+        }
+        qga.disconnect();
+        srv.join();
+    }
+}
+
 } // namespace
 
 int main() {
     test_launch_cli_builder_and_security_guards();
     test_full_qmp_lifecycle_end_to_end();
     test_qmp_error_and_fault_handling();
+    test_accelerator_base64_and_mock_qga();
 
     if (g_fail > 0) {
         std::cerr << "Virtualization QEMU QMP Orchestrator tests FAILED (" << g_fail << ")\n";

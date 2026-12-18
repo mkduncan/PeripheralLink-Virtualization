@@ -60,6 +60,10 @@ else()
 endif()
 pl_virt_apply_flags(pl_qemu_orchestrator)
 
+add_executable(pl_qemu_cli qemu/pl_qemu_cli.cpp)
+target_link_libraries(pl_qemu_cli PRIVATE pl_qemu_orchestrator)
+pl_virt_apply_flags(pl_qemu_cli)
+
 if(UNIX AND NOT APPLE)
     add_executable(pl_pty_bridge linux/serial/pl_pty_bridge.cpp)
     pl_virt_apply_flags(pl_pty_bridge)
@@ -98,6 +102,7 @@ include(GNUInstallDirs)
 install(TARGETS pl_virt_cores pl_qemu_orchestrator
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+install(TARGETS pl_qemu_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(UNIX AND NOT APPLE)
     install(TARGETS pl_pty_bridge RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()

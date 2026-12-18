@@ -153,11 +153,13 @@ enum class ChardevBackendKind {
 };
 
 struct QemuSerialSpec {
-    enum class BusType { IsaSerial, PciSerial };
+    enum class BusType { IsaSerial, PciSerial, VirtioSerialPort };
 
     std::string id{"plser0"};
     std::string chardev_id{"plser0_chr"};
     BusType bus_type{BusType::IsaSerial};
+    std::string bus;
+    std::string virtio_port_name;
     ChardevBackendKind backend{ChardevBackendKind::TcpSocket};
     std::string host{"127.0.0.1"};
     uint16_t port{19201};
@@ -206,15 +208,37 @@ struct QemuNicSpec {
     std::string mac_address{"02:50:4c:51:00:01"};
     /* Must remain true: PeripheralLink NEVER bridges virtual NICs onto physical networks. */
     bool isolated_user_net{true};
+    /* Explicit opt-in for user-mode SLIRP outbound NAT (e.g. ephemeral CI package installs); never bridged. */
+    bool allow_slirp_outbound{false};
+    std::string bus;
     std::string subnet{"192.0.2.0/24"};
     std::string dhcp_start{"192.0.2.15"};
     uint16_t loopback_hostfwd_host_port{0};
     uint16_t loopback_hostfwd_guest_port{0};
 };
 
+enum class QemuAccelerator {
+    Auto,
+    Kvm,
+    Whpx,
+    Tcg
+};
+
+struct QgaExecResult {
+    bool exited{false};
+    int exit_code{-1};
+    std::optional<int> signal;
+    std::string stdout_data;
+    std::string stderr_data;
+    bool out_truncated{false};
+    bool err_truncated{false};
+};
+
 struct QemuLaunchConfig {
     std::string qemu_binary{"qemu-system-x86_64"};
     std::string machine{"q35"};
+    std::string cpu_model;
+    QemuAccelerator accelerator{QemuAccelerator::Auto};
     uint32_t memory_mb{512};
     uint32_t smp_cpus{2};
     bool enable_kvm{false};
@@ -223,6 +247,7 @@ struct QemuLaunchConfig {
     bool nographic{true};
 
     std::string disk_image_path;
+    std::string cdrom_iso_path;
     std::string kernel_path;
     std::string initrd_path;
     std::string kernel_append;
@@ -230,6 +255,10 @@ struct QemuLaunchConfig {
     std::string console_log_path;
 
     QmpEndpoint qmp;
+
+    bool enable_virtio_serial{false};
+    bool enable_guest_agent{false};
+    QmpEndpoint guest_agent;
 
     bool enable_xhci{true};
     std::string xhci_id{"xhci0"};
@@ -371,6 +400,14 @@ public:
     [[nodiscard]] std::expected<void, QmpError> quit(
         std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
 
+    /* Detach child process ownership so destructor leaves QEMU running (used by pl_qemu_cli launch). */
+    [[nodiscard]] int64_t detach_process() noexcept;
+
+    /* Wait for an asynchronous QMP event (e.g. DEVICE_DELETED), checking buffered events first. */
+    [[nodiscard]] std::expected<QmpEvent, QmpError> wait_for_event(
+        std::string_view event_name,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{10000});
+
     /* Observability, crash/log collection, and idempotent teardown */
     [[nodiscard]] std::expected<QemuDiagnosticBundle, QmpError> collect_diagnostics(
         const std::string& output_dir) noexcept;
@@ -410,5 +447,48 @@ private:
     std::string console_log_path_;
     EventCallback event_callback_;
 };
+
+/*
+ * Zero-dependency QEMU Guest Agent (QGA) client over Unix domain socket or loopback TCP.
+ * Uses the same newline-delimited JSON framing as QMP, without QMP's initial greeting or
+ * qmp_capabilities handshake.
+ */
+class PlQemuGuestAgent {
+public:
+    PlQemuGuestAgent();
+    ~PlQemuGuestAgent();
+
+    PlQemuGuestAgent(const PlQemuGuestAgent&) = delete;
+    PlQemuGuestAgent& operator=(const PlQemuGuestAgent&) = delete;
+
+    [[nodiscard]] std::expected<void, QmpError> connect(
+        const QmpEndpoint& endpoint,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
+    void disconnect() noexcept;
+    [[nodiscard]] bool is_connected() const noexcept;
+
+    [[nodiscard]] std::expected<QmpJson, QmpError> execute(
+        std::string_view command,
+        const QmpJson* arguments = nullptr,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{5000});
+
+    [[nodiscard]] std::expected<void, QmpError> ping(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{3000});
+
+    [[nodiscard]] std::expected<QgaExecResult, QmpError> exec(
+        std::string_view path,
+        std::span<const std::string> args = {},
+        std::span<const std::string> env = {},
+        std::string_view input_data = {},
+        bool capture_output = true,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds{60000});
+
+private:
+    intptr_t socket_handle_{-1};
+    std::string rx_buffer_;
+};
+
+[[nodiscard]] std::string base64_encode(std::string_view input);
+[[nodiscard]] std::expected<std::string, QmpError> base64_decode(std::string_view input);
 
 } // namespace pl::virt::qemu
