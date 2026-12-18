@@ -841,6 +841,19 @@ try {
         if (-not (Test-Path $testExe)) { $testExe = Join-Path $ioRoot "tools\hosted_driver_load.exe" }
 
         Begin-Step "stage3_check_prior_bugcheck"
+        $armedFlag = "C:\pl_force_bugcheck_armed.flag"
+        if (Test-Path $armedFlag) {
+            Write-RigLog "Detected prior forced-bugcheck armed flag; waiting up to 60s for savedump.exe / minidump..."
+            for ($dw = 0; $dw -lt 60; $dw += 2) {
+                $dmpsNow = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
+                $sdRunning = @(Get-Process -Name "savedump" -ErrorAction SilentlyContinue)
+                if ($dmpsNow.Count -gt 0 -and $sdRunning.Count -eq 0) {
+                    Write-RigLog "Minidump ready after ${dw}s: count=$($dmpsNow.Count)"
+                    break
+                }
+                Start-Sleep -Seconds 2
+            }
+        }
         $priorBc = Get-GuestBugcheckInfo
         if ($priorBc.bugcheck_detected) {
             foreach ($be in $priorBc.bugcheck_events) {
@@ -883,6 +896,11 @@ try {
             if (-not (Test-Path "C:\pl_tools\dbg\cdb.exe")) {
                 throw "force_bugcheck requested but C:\pl_tools\dbg\cdb.exe is missing"
             }
+            if (Test-Path "C:\pl_force_bugcheck_armed.flag") {
+                throw "Forced bugcheck was already armed on prior boot, but no bugcheck/minidump was detected after reboot"
+            }
+            Set-Content -Path "C:\pl_force_bugcheck_armed.flag" -Value "armed" -Encoding ASCII
+            Write-VolumeCache -DriveLetter C -ErrorAction SilentlyContinue
             Write-RigLog "PL_FORCE_BUGCHECK_ARMED driver=$($script:driverName) cdb=C:\pl_tools\dbg\cdb.exe"
             Flush-PlioVolume
             for ($fb = 0; $fb -lt 90; $fb++) {

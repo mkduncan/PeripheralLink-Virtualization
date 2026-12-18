@@ -557,9 +557,10 @@ with s:
     print(f"Sent 4 QMP 'ret' keystrokes (saw_cdboot={saw_cdboot})", flush=True)
 PY
 
-send_qmp_nmi() {
-  python3 - "${QMP_SOCK}" <<'PY' || true
-import socket, sys
+send_qmp_cmd() {
+  local cmd="$1"
+  python3 - "${QMP_SOCK}" "${cmd}" <<'PY' || true
+import json, socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5.0)
 s.connect(sys.argv[1])
@@ -568,9 +569,9 @@ with s:
     f.readline()
     f.write(b'{"execute":"qmp_capabilities"}\n')
     f.readline()
-    f.write(b'{"execute":"inject-nmi"}\n')
+    f.write((json.dumps({"execute": sys.argv[2]}) + "\n").encode("utf-8"))
     resp = f.readline().decode("utf-8", "replace").strip()
-    print(f"Sent QMP inject-nmi -> {resp}", flush=True)
+    print(f"Sent QMP {sys.argv[2]} -> {resp}", flush=True)
 PY
 }
 
@@ -580,6 +581,8 @@ TIMED_OUT=0
 LAST_SER_BYTES=0
 NMI_SENT=0
 NMI_SENT_AT=0
+NMI_SER_BYTES=0
+NMI_RESET_SENT=0
 echo "=== Waiting up to ${TIMEOUT_SECS}s for unattended install + reboots + Driver Verifier + shutdown (force_bugcheck=${FORCE_BUGCHECK}) ==="
 while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if [[ "${ELAPSED}" -ge "${TIMEOUT_SECS}" ]]; then
@@ -601,13 +604,23 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if [[ "${FORCE_BUGCHECK}" == "true" && "${NMI_SENT}" -eq 0 ]] && grep -q "PL_FORCE_BUGCHECK_ARMED" "${SERIAL_LOG}" 2>/dev/null; then
     echo "=== Detected PL_FORCE_BUGCHECK_ARMED; waiting 3s and injecting NMI via QMP ==="
     sleep 3
-    send_qmp_nmi
+    send_qmp_cmd "inject-nmi"
     NMI_SENT=1
     NMI_SENT_AT="${ELAPSED}"
+    NMI_SER_BYTES="$(stat -c%s "${SERIAL_LOG}" 2>/dev/null || echo 0)"
   elif [[ "${FORCE_BUGCHECK}" == "true" && "${NMI_SENT}" -eq 1 && $((ELAPSED - NMI_SENT_AT)) -ge 30 ]] && grep -q "PL_FORCE_BUGCHECK_WAITING" "${SERIAL_LOG}" 2>/dev/null; then
     echo "=== Guest still waiting after first NMI; retrying inject-nmi ==="
-    send_qmp_nmi
+    send_qmp_cmd "inject-nmi"
     NMI_SENT=2
+    NMI_SENT_AT="${ELAPSED}"
+    NMI_SER_BYTES="$(stat -c%s "${SERIAL_LOG}" 2>/dev/null || echo 0)"
+  elif [[ "${FORCE_BUGCHECK}" == "true" && "${NMI_SENT}" -ge 1 && "${NMI_RESET_SENT}" -eq 0 && $((ELAPSED - NMI_SENT_AT)) -ge 90 && "${ser_bytes}" -eq "${NMI_SER_BYTES}" ]]; then
+    # Windows halts at 100% complete on 0x00000080 (NMI_HARDWARE_FAILURE) even with AutoReboot=1;
+    # after 90s with no new serial output (dump flushed), issue QMP system_reset to boot Stage 3 analysis.
+    echo "=== Guest halted 90s after NMI (no serial growth); capturing screen and sending QMP system_reset ==="
+    capture_qmp_png "${RESULTS_DIR}/screen-pre-reset.png"
+    send_qmp_cmd "system_reset"
+    NMI_RESET_SENT=1
   fi
   if (( ELAPSED % 60 == 0 )); then
     qcow_mb="$(du -m "${SYS_DISK}" 2>/dev/null | cut -f1 || echo 0)"
