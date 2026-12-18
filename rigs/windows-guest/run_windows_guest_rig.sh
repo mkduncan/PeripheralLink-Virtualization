@@ -16,16 +16,17 @@ RESULTS_DIR="${2:-${REPO_ROOT}/build/windows-guest-results}"
 DRIVER_NAME="${3:-pl_vhid}"
 
 case "${DRIVER_NAME}" in
-  pl_vhid|pl_vnet|pl_vusb) ;;
+  pl_vhid|pl_vnet|pl_vusb) DRV_EXT="sys" ;;
+  pl_vserial) DRV_EXT="dll" ;;
   *)
-    echo "ERROR: Unsupported guest driver '${DRIVER_NAME}' (expected pl_vhid, pl_vnet, or pl_vusb)" >&2
+    echo "ERROR: Unsupported guest driver '${DRIVER_NAME}' (expected pl_vhid, pl_vnet, pl_vusb, or pl_vserial)" >&2
     exit 2
     ;;
 esac
 
-if [[ -z "${STAGE_DIR}" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.inf" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.sys" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.cat" || ! -f "${STAGE_DIR}/tools/hosted_driver_load.exe" ]]; then
+if [[ -z "${STAGE_DIR}" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.inf" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.${DRV_EXT}" || ! -f "${STAGE_DIR}/drivers/${DRIVER_NAME}/${DRIVER_NAME}.cat" || ! -f "${STAGE_DIR}/tools/hosted_driver_load.exe" ]]; then
   echo "Usage: $0 <unsigned-stage-dir> [results-dir] [driver-name]" >&2
-  echo "Expected <unsigned-stage-dir>/drivers/${DRIVER_NAME}/${DRIVER_NAME}.{inf,sys,cat} and tools/hosted_driver_load.exe" >&2
+  echo "Expected <unsigned-stage-dir>/drivers/${DRIVER_NAME}/${DRIVER_NAME}.{inf,${DRV_EXT},cat} and tools/hosted_driver_load.exe" >&2
   exit 2
 fi
 
@@ -300,6 +301,12 @@ IO_PART="${IO_IMG}@@1M"
 mmd -i "${IO_PART}" ::/drivers "::/drivers/${DRIVER_NAME}" ::/tools ::/scripts ::/results
 mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/${DRIVER_NAME}"/* "::/drivers/${DRIVER_NAME}/"
 mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/hosted_driver_load.exe" ::/tools/
+for opt_tool in pl-cli.exe test_windows_winusb_v4.exe; do
+  if [[ -f "${STAGE_DIR}/tools/${opt_tool}" ]]; then
+    mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/${opt_tool}" ::/tools/
+    echo "Copied optional tool ${opt_tool} into PLIO"
+  fi
+done
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/firstlogon.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${WORKDIR}/target_driver.txt" ::/scripts/target_driver.txt
@@ -519,6 +526,9 @@ fi
 echo "=== Extracting PLIO ::/results from io.img ==="
 mkdir -p "${RESULTS_DIR}/plio"
 mcopy -s -i "${IO_PART}" ::/results/* "${RESULTS_DIR}/plio/" 2>/dev/null || true
+if [[ -x "${SCRIPT_DIR}/sanitize_results_for_upload.sh" || -f "${SCRIPT_DIR}/sanitize_results_for_upload.sh" ]]; then
+  bash "${SCRIPT_DIR}/sanitize_results_for_upload.sh" "${RESULTS_DIR}"
+fi
 
 ls -laR "${RESULTS_DIR}" || true
 if [[ -s "${RESULTS_DIR}/qemu-stderr.log" ]]; then
@@ -576,17 +586,25 @@ print("Parsed guest-summary:",
       "remove_ok=", d.get("remove_under_dv_ok"),
       "bugcheck=", d.get("bugcheck_detected"),
       "minidumps=", d.get("minidump_count"))
+is_umdf = (expected_driver == "pl_vserial")
 assert d.get("driver") == expected_driver, f"Driver mismatch: {d.get('driver')} != {expected_driver}"
 assert d.get("status") == "pass", f"Guest rig failed: {d}"
 assert d.get("testsigning_enabled") is True, f"Test-signing off: {d}"
-assert d.get("verifier_driver_listed") is True and d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"{expected_driver} not listed/loaded in Driver Verifier: {d}"
-assert d.get("verifier_flags_nonzero") is True, f"Verifier flags zero: {d}"
-assert d.get("service_stopped_after_rem") is True, f"Kernel service did not reach STOPPED after remove: {d}"
-assert (not d.get("summary_nonzero")) or d.get("unload_count_after_rem", 0) >= 1, f"Verifier unload count did not increment for thunked driver: {d}"
 assert d.get("wdf_verifier_readback_ok") is True, f"WDF Framework Verifier registry readback failed: {d}"
+assert bool(d.get("wdf_verifier_readback")), f"WDF Framework Verifier readback empty: {d}"
 assert d.get("cert_removed_root") is True and d.get("cert_removed_trusted_publisher") is True, f"Throwaway cert not removed: {d}"
-assert d.get("test_under_dv_ok") is True, f"Driver test under Driver Verifier failed: {d}"
-assert d.get("remove_under_dv_ok") is True, f"Driver remove under Driver Verifier failed: {d}"
+assert d.get("test_under_dv_ok") is True, f"Driver test failed: {d}"
+assert d.get("remove_under_dv_ok") is True, f"Driver remove failed: {d}"
+assert d.get("service_stopped_after_rem") is True, f"Driver/devnode did not stop/disappear after remove: {d}"
 assert d.get("bugcheck_detected") is False, f"Bugcheck detected: {d}"
 assert d.get("minidump_count", 1) == 0, f"Minidumps found: {d}"
+if is_umdf:
+    assert d.get("is_umdf") is True, f"Expected is_umdf=true for pl_vserial: {d}"
+    assert d.get("pl_cli_serial_ok") is True, f"pl_vserial pl-cli parity failed in guest: {d}"
+else:
+    assert d.get("verifier_driver_listed") is True and d.get("verifier_driver_loaded") is True and d.get("load_count", 0) >= 1, f"{expected_driver} not listed/loaded in Driver Verifier: {d}"
+    assert d.get("verifier_flags_nonzero") is True, f"Verifier flags zero: {d}"
+    assert (not d.get("summary_nonzero")) or d.get("unload_count_after_rem", 0) >= 1, f"Verifier unload count did not increment for thunked driver: {d}"
+if expected_driver == "pl_vusb":
+    assert d.get("winusb_v4_ok") is True, f"SDK WinUSB V4 test failed in guest: {d}"
 PY

@@ -27,6 +27,7 @@ $wrapperScript = "C:\pl_run_bootstrap.ps1"
 $taskName = "PlGuestRig"
 $script:driverName = "pl_vhid"
 $script:sysFile = "pl_vhid.sys"
+$script:isUmdf = $false
 
 function Write-RigLog([string]$msg) {
     $line = ("[{0}] {1}" -f ([DateTime]::UtcNow.ToString("o")), $msg)
@@ -333,6 +334,93 @@ function Get-GuestBugcheckInfo {
     }
 }
 
+
+function Invoke-DumpTextAnalysis([object[]]$Dumps, [object[]]$BugcheckEvents, [string]$OutDir, [string]$Tag) {
+    # Project policy: never copy or upload *.dmp files; analyze inside the guest and emit text only.
+    $reportLines = New-Object System.Collections.Generic.List[string]
+    $reportLines.Add("=== PeripheralLink In-Guest Crash Dump Text Analysis ($Tag) ===")
+    $reportLines.Add("UTC: " + [DateTime]::UtcNow.ToString("o"))
+    $reportLines.Add("Driver: $($script:driverName) (isUmdf=$($script:isUmdf))")
+    $reportLines.Add("DumpCount: $($Dumps.Count)")
+    $reportLines.Add("")
+    if ($BugcheckEvents -and $BugcheckEvents.Count -gt 0) {
+        $reportLines.Add("=== Windows System BugCheck / Kernel-Power Events ===")
+        foreach ($ev in $BugcheckEvents) { $reportLines.Add($ev) }
+        $reportLines.Add("")
+    }
+
+    $cdbExe = $null
+    foreach ($cand in @(
+        "C:\pl_tools\cdb.exe",
+        (Join-Path $env:SystemRoot "System32\cdb.exe"),
+        "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe",
+        "${env:ProgramFiles}\Windows Kits\10\Debuggers\x64\cdb.exe"
+    )) {
+        if (Test-Path $cand) { $cdbExe = $cand; break }
+    }
+    if (-not $cdbExe) {
+        $cmd = Get-Command cdb.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $cdbExe = $cmd.Source }
+    }
+    if (-not $cdbExe) {
+        $reportLines.Add("Debugger note: cdb.exe is not installed in the air-gapped guest image (Microsoft debugger binaries are not uploaded into CI artifacts). Header metadata and Windows event log records are emitted below instead.")
+        $reportLines.Add("")
+    }
+
+    foreach ($d in $Dumps) {
+        if (-not (Test-Path $d.FullName)) { continue }
+        $sha = ""
+        try { $sha = (Get-FileHash -Path $d.FullName -Algorithm SHA256).Hash } catch {}
+        $reportLines.Add("--- Dump: $($d.Name) | Bytes: $($d.Length) | LastWriteUtc: $($d.LastWriteTimeUtc.ToString('o')) | SHA256: $sha ---")
+        Write-RigLog "PL_DUMP_ANALYZE name=$($d.Name) bytes=$($d.Length) sha256=$sha (text-only; dump will not be copied)"
+
+        # Read first 128 bytes for basic PAGEDU64 / PAGEDUMP / MDMP signature & bugcheck header words
+        try {
+            $fs = [System.IO.File]::OpenRead($d.FullName)
+            try {
+                $hdr = New-Object byte[] 128
+                $got = $fs.Read($hdr, 0, $hdr.Length)
+                $magic = [System.Text.Encoding]::ASCII.GetString($hdr, 0, [Math]::Min(8, $got)) -replace '[^\x20-\x7E]', '.'
+                $reportLines.Add("HeaderMagic(8B): '$magic' (read $got bytes)")
+                if ($got -ge 96 -and ($magic -eq "PAGEDU64")) {
+                    $major = [BitConverter]::ToUInt32($hdr, 8)
+                    $minor = [BitConverter]::ToUInt32($hdr, 12)
+                    $bcCode = [BitConverter]::ToUInt32($hdr, 56)
+                    $p1 = [BitConverter]::ToUInt64($hdr, 64)
+                    $p2 = [BitConverter]::ToUInt64($hdr, 72)
+                    $p3 = [BitConverter]::ToUInt64($hdr, 80)
+                    $p4 = [BitConverter]::ToUInt64($hdr, 88)
+                    $reportLines.Add(("PAGEDU64 Major={0} Minor={1} BugCheck=0x{2:X8} P1=0x{3:X16} P2=0x{4:X16} P3=0x{5:X16} P4=0x{6:X16}" -f $major, $minor, $bcCode, $p1, $p2, $p3, $p4))
+                }
+            } finally {
+                $fs.Close()
+            }
+        } catch {
+            $reportLines.Add("HeaderReadError: $($_.Exception.Message)")
+        }
+
+        if ($cdbExe) {
+            try {
+                $cdbRes = Invoke-Native $cdbExe @("-z", $d.FullName, "-c", "!analyze -v;q")
+                $reportLines.Add("cdb.exe exit=$($cdbRes.ExitCode):")
+                $reportLines.Add($cdbRes.Output)
+            } catch {
+                $reportLines.Add("cdb.exe invocation error: $($_.Exception.Message)")
+            }
+        }
+
+        # Delete the raw dump from the guest after text extraction so it cannot linger.
+        Remove-Item -Path $d.FullName -Force -ErrorAction SilentlyContinue
+        $reportLines.Add("Raw dump removed from guest after text extraction: $(-not (Test-Path $d.FullName))")
+        $reportLines.Add("")
+    }
+
+    if ($OutDir) {
+        $outFile = Join-Path $OutDir ("crash-dump-analysis-{0}.txt" -f $Tag)
+        Set-Content -Path $outFile -Value ($reportLines -join "`r`n") -Encoding UTF8
+    }
+}
+
 function Flush-PlioVolume {
     try {
         Get-Volume -FileSystemLabel "PLIO" -ErrorAction SilentlyContinue | Write-VolumeCache -ErrorAction SilentlyContinue
@@ -436,13 +524,14 @@ try {
     $targetDrvFile = Join-Path $ioRoot "scripts\target_driver.txt"
     if (Test-Path $targetDrvFile) {
         $candDrv = (Get-Content -Raw $targetDrvFile).Trim()
-        if ($candDrv -in @("pl_vhid", "pl_vnet", "pl_vusb")) {
+        if ($candDrv -in @("pl_vhid", "pl_vnet", "pl_vusb", "pl_vserial")) {
             $script:driverName = $candDrv
         } elseif ($candDrv) {
             throw "Unsupported target_driver.txt value: $candDrv"
         }
     }
-    $script:sysFile = "$($script:driverName).sys"
+    $script:isUmdf = ($script:driverName -eq "pl_vserial")
+    $script:sysFile = if ($script:isUmdf) { "$($script:driverName).dll" } else { "$($script:driverName).sys" }
     End-Step "locate_plio ioRoot=$ioRoot driver=$($script:driverName)"
 
     Begin-Step "read_stage_and_os"
@@ -466,9 +555,10 @@ try {
 
         Begin-Step "stage1_check_inbox_drivers"
         $requiredMap = @{
-            "pl_vhid" = @("vhf.sys", "Wdf01000.sys")
-            "pl_vnet" = @("NetAdapterCx.sys", "Wdf01000.sys")
-            "pl_vusb" = @("udecx.sys", "Wdf01000.sys")
+            "pl_vhid"    = @("vhf.sys", "Wdf01000.sys")
+            "pl_vnet"    = @("NetAdapterCx.sys", "Wdf01000.sys")
+            "pl_vusb"    = @("udecx.sys", "Wdf01000.sys")
+            "pl_vserial" = @()
         }
         $reqSet = $requiredMap[$script:driverName]
         $missingRequired = New-Object System.Collections.Generic.List[string]
@@ -483,6 +573,13 @@ try {
             if (-not $exists -and ($sysName -in $reqSet)) {
                 $missingRequired.Add($p)
             }
+        }
+        if ($script:isUmdf) {
+            $wudfxA = Join-Path $env:SystemRoot "System32\WUDFx02000.dll"
+            $wudfxB = Join-Path $env:SystemRoot "System32\drivers\UMDF\WUDFx02000.dll"
+            $hasWudfx = (Test-Path $wudfxA) -or (Test-Path $wudfxB)
+            Write-RigLog "Driver framework check WUDFx02000.dll exists=$hasWudfx ($wudfxA / $wudfxB)"
+            if (-not $hasWudfx) { $missingRequired.Add($wudfxA) }
         }
         if ($missingRequired.Count -gt 0) {
             throw "Required in-box driver missing for $($script:driverName): $($missingRequired -join ', ')"
@@ -500,6 +597,13 @@ try {
         if (-not (Test-Path $srcTool)) { throw "Missing $srcTool" }
         $testExe = Join-Path $toolDstRoot "hosted_driver_load.exe"
         Copy-Item -Path $srcTool -Destination $testExe -Force
+        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe")) {
+            $optSrc = Join-Path $ioRoot "tools\$optName"
+            if (Test-Path $optSrc) {
+                Copy-Item -Path $optSrc -Destination (Join-Path $toolDstRoot $optName) -Force
+                Write-RigLog "Staged optional guest tool: $optName"
+            }
+        }
         End-Step "stage1_stage_binaries"
 
         Begin-Step "stage1_inbox_throwaway_sign"
@@ -611,13 +715,20 @@ try {
         End-Step "stage2_verify_staged_binaries"
 
         Begin-Step "stage2_framework_verifier_reg"
-        $wdfRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:driverName)\Parameters\Wdf"
+        $wdfRegPath = if ($script:isUmdf) {
+            "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\$($script:driverName)\Parameters\Wdf"
+        } else {
+            "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:driverName)\Parameters\Wdf"
+        }
         New-Item -Path $wdfRegPath -Force | Out-Null
         Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
         Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
         Set-ItemProperty -Path $wdfRegPath -Name "VerifyDownLevel" -Value 1 -Type DWord -Force
         Set-ItemProperty -Path $wdfRegPath -Name "DbgBreakOnError" -Value 0 -Type DWord -Force
-        Set-ItemProperty -Path $wdfRegPath -Name "EnhancedVerifierOptions" -Value 1 -Type DWord -Force
+        if (-not $script:isUmdf) {
+            Set-ItemProperty -Path $wdfRegPath -Name "EnhancedVerifierOptions" -Value 1 -Type DWord -Force
+        }
+        Write-RigLog "Configured WDF Framework Verifier at $wdfRegPath (isUmdf=$($script:isUmdf))"
         End-Step "stage2_framework_verifier_reg"
 
         Begin-Step "stage2_pnputil_add_driver"
@@ -650,18 +761,30 @@ try {
         End-Step "stage2_install_and_test_driver"
 
         Begin-Step "stage2_enable_persistent_verifier"
-        $verRes = Invoke-Native "verifier.exe" @("/standard", "/driver", $script:sysFile)
-        $verOut = $verRes.Output
-        $verExit = $verRes.ExitCode
-        Write-RigLog "verifier /standard /driver $($script:sysFile) exit=$verExit out=$($verOut.Trim())"
-        if ($verExit -ne 0 -and $verExit -ne 2) {
-            throw "verifier.exe /standard failed (exit=$verExit): $verOut"
-        }
-        $vqsPreRes = Invoke-Native "verifier.exe" @("/querysettings")
-        $vqsPre = $vqsPreRes.Output
-        Set-Content -Path (Join-Path $resDir "verifier-settings-stage2.txt") -Value $vqsPre -Encoding UTF8
-        if ($vqsPre -notmatch [regex]::Escape($script:sysFile)) {
-            throw "verifier /querysettings does not list $($script:sysFile) after Stage 2 configuration"
+        if ($script:isUmdf) {
+            # Re-apply UMDF WDF Framework Verifier keys after pnputil/install (UMDF service creation can clear them)
+            # so Stage 3 boots WUDFHost with VerifierOn=1 active from driver start. Kernel Driver Verifier does not apply to UMDF DLLs.
+            New-Item -Path $wdfRegPath -Force | Out-Null
+            Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $wdfRegPath -Name "VerifyDownLevel" -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $wdfRegPath -Name "DbgBreakOnError" -Value 0 -Type DWord -Force
+            Write-RigLog "UMDF driver: skipped kernel verifier.exe; re-applied WUDF Framework Verifier at $wdfRegPath prior to Stage 3 reboot"
+            Set-Content -Path (Join-Path $resDir "verifier-settings-stage2.txt") -Value "UMDF user-mode driver ($($script:sysFile)): kernel Driver Verifier not applicable; UMDF Framework Verifier configured at $wdfRegPath" -Encoding UTF8
+        } else {
+            $verRes = Invoke-Native "verifier.exe" @("/standard", "/driver", $script:sysFile)
+            $verOut = $verRes.Output
+            $verExit = $verRes.ExitCode
+            Write-RigLog "verifier /standard /driver $($script:sysFile) exit=$verExit out=$($verOut.Trim())"
+            if ($verExit -ne 0 -and $verExit -ne 2) {
+                throw "verifier.exe /standard failed (exit=$verExit): $verOut"
+            }
+            $vqsPreRes = Invoke-Native "verifier.exe" @("/querysettings")
+            $vqsPre = $vqsPreRes.Output
+            Set-Content -Path (Join-Path $resDir "verifier-settings-stage2.txt") -Value $vqsPre -Encoding UTF8
+            if ($vqsPre -notmatch [regex]::Escape($script:sysFile)) {
+                throw "verifier /querysettings does not list $($script:sysFile) after Stage 2 configuration"
+            }
         }
         End-Step "stage2_enable_persistent_verifier"
 
@@ -685,13 +808,8 @@ try {
             foreach ($be in $priorBc.bugcheck_events) {
                 Write-RigLog "PL_PRIOR_BUGCHECK $be"
             }
-            if ($priorBc.minidumps.Count -gt 0) {
-                $dumpDst = Join-Path $resDir "dumps"
-                New-Item -ItemType Directory -Force -Path $dumpDst | Out-Null
-                foreach ($d in $priorBc.minidumps) {
-                    Write-RigLog "PL_PRIOR_MINIDUMP name=$($d.Name) bytes=$($d.Length)"
-                    Copy-Item -Path $d.FullName -Destination $dumpDst -Force -ErrorAction SilentlyContinue
-                }
+            if ($priorBc.minidumps.Count -gt 0 -or $priorBc.bugcheck_events.Count -gt 0) {
+                Invoke-DumpTextAnalysis -Dumps $priorBc.minidumps -BugcheckEvents $priorBc.bugcheck_events -OutDir $resDir -Tag "stage3-prior"
             }
             Collect-GuestDiagnostics $resDir
             $priorSummary = [PSCustomObject]@{
@@ -722,33 +840,102 @@ try {
 
         Begin-Step "stage3_wait_driver_running"
         $scState = ""
-        for ($w = 0; $w -lt 60; $w++) {
-            $scOut = (Invoke-Native "sc.exe" @("query", $script:driverName)).Output
-            $scState = ($scOut -replace '\r?\n', ' ')
-            if ($scOut -match 'RUNNING') { break }
-            Start-Sleep -Seconds 1
+        $umdfInstId = ""
+        $umdfRestartedForVerifier = $false
+        if ($script:isUmdf) {
+            for ($w = 0; $w -lt 60; $w++) {
+                $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+                    Where-Object { $_.InstanceId -like "*PERIPHERALLINK_VSERIAL*" } |
+                    Select-Object -First 1
+                if ($dev) {
+                    $umdfInstId = $dev.InstanceId
+                    $scState = "UMDF PnP InstanceId=$($dev.InstanceId) Status=$($dev.Status) Problem=$($dev.Problem)"
+                    if ($dev.Status -eq "OK") { break }
+                }
+                Start-Sleep -Seconds 1
+            }
+            Write-RigLog "UMDF PnP wait $($script:driverName): $scState"
+        } else {
+            for ($w = 0; $w -lt 60; $w++) {
+                $scOut = (Invoke-Native "sc.exe" @("query", $script:driverName)).Output
+                $scState = ($scOut -replace '\r?\n', ' ')
+                if ($scOut -match 'RUNNING') { break }
+                Start-Sleep -Seconds 1
+            }
+            Write-RigLog "sc query $($script:driverName): $scState"
         }
-        Write-RigLog "sc query $($script:driverName): $scState"
-        $wdfRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:driverName)\Parameters\Wdf"
-        $rbWdf = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+        $wdfRegPath = if ($script:isUmdf) {
+            "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\$($script:driverName)\Parameters\Wdf"
+        } else {
+            "HKLM:\SYSTEM\CurrentControlSet\Services\$($script:driverName)\Parameters\Wdf"
+        }
+        $wdfPropNames = @("VerifierOn", "VerboseOn", "VerifyDownLevel", "DbgBreakOnError", "EnhancedVerifierOptions")
         $wdfReadbackMap = [ordered]@{}
-        foreach ($pn in @("VerifierOn", "VerboseOn", "VerifyDownLevel", "DbgBreakOnError", "EnhancedVerifierOptions")) {
+        $rbWdf = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+        foreach ($pn in $wdfPropNames) {
             if ($rbWdf -and ($rbWdf.PSObject.Properties.Name -contains $pn)) {
                 $wdfReadbackMap[$pn] = $rbWdf.$pn
             }
         }
-        $wdfReadbackOk = ($null -ne $rbWdf -and ($wdfReadbackMap["VerifierOn"] -eq 1))
+        $wdfReadbackOk = ($null -ne $rbWdf -and ($wdfReadbackMap.Count -gt 0) -and ($wdfReadbackMap["VerifierOn"] -eq 1))
         Write-RigLog ("WDF Verifier registry readback ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
+        if ($script:isUmdf -and -not $wdfReadbackOk) {
+            Write-RigLog "UMDF WDF Verifier readback was empty or != 1 before test; re-applying and restarting devnode $umdfInstId..."
+            New-Item -Path $wdfRegPath -Force | Out-Null
+            Set-ItemProperty -Path $wdfRegPath -Name "VerifierOn" -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $wdfRegPath -Name "VerboseOn" -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $wdfRegPath -Name "VerifyDownLevel" -Value 1 -Type DWord -Force
+            Set-ItemProperty -Path $wdfRegPath -Name "DbgBreakOnError" -Value 0 -Type DWord -Force
+            if ($umdfInstId) {
+                $rstRes = Invoke-Native "pnputil.exe" @("/restart-device", $umdfInstId)
+                Write-RigLog "pnputil /restart-device $umdfInstId exit=$($rstRes.ExitCode) out=$($rstRes.Output.Trim())"
+                if ($rstRes.ExitCode -ne 0) {
+                    Disable-PnpDevice -InstanceId $umdfInstId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+                    Start-Sleep -Seconds 1
+                    Enable-PnpDevice -InstanceId $umdfInstId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+                }
+                Start-Sleep -Seconds 3
+            }
+            $wdfReadbackMap = [ordered]@{}
+            $rbWdf = Get-ItemProperty -Path $wdfRegPath -ErrorAction SilentlyContinue
+            foreach ($pn in $wdfPropNames) {
+                if ($rbWdf -and ($rbWdf.PSObject.Properties.Name -contains $pn)) {
+                    $wdfReadbackMap[$pn] = $rbWdf.$pn
+                }
+            }
+            $wdfReadbackOk = ($null -ne $rbWdf -and ($wdfReadbackMap.Count -gt 0) -and ($wdfReadbackMap["VerifierOn"] -eq 1))
+            $umdfRestartedForVerifier = $true
+            Write-RigLog ("WDF Verifier registry readback after UMDF restart ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
+        }
+        if ($script:isUmdf -and -not $wdfReadbackOk) {
+            throw "UMDF WDF Framework Verifier readback failed before test (got $($wdfReadbackMap | ConvertTo-Json -Compress) at $wdfRegPath)"
+        }
         End-Step "stage3_wait_driver_running"
 
         Begin-Step "stage3_verifier_query_pre"
-        $vqPre = (Invoke-Native "verifier.exe" @("/query")).Output
-        $vqs = (Invoke-Native "verifier.exe" @("/querysettings")).Output
-        Set-Content -Path (Join-Path $resDir "verifier-query-pre.txt") -Value ("=== verifier /querysettings ===`r`n$vqs`r`n=== verifier /query ===`r`n$vqPre") -Encoding UTF8
+        if ($script:isUmdf) {
+            Set-Content -Path (Join-Path $resDir "verifier-query-pre.txt") -Value ("=== UMDF Framework Verifier pre-test readback ===`r`nPath: $wdfRegPath`r`n" + ($wdfReadbackMap | ConvertTo-Json)) -Encoding UTF8
+        } else {
+            $vqPre = (Invoke-Native "verifier.exe" @("/query")).Output
+            $vqs = (Invoke-Native "verifier.exe" @("/querysettings")).Output
+            Set-Content -Path (Join-Path $resDir "verifier-query-pre.txt") -Value ("=== verifier /querysettings ===`r`n$vqs`r`n=== verifier /query ===`r`n$vqPre") -Encoding UTF8
+        }
         End-Step "stage3_verifier_query_pre"
 
         Begin-Step "stage3_test_under_verifier"
-        $testRes = Invoke-HarnessBounded $testExe @("--test-only", "--driver", $script:driverName) 120
+        $testArgs = @("--test-only", "--driver", $script:driverName)
+        $winUsbJsonPath = Join-Path $resDir "winusb-v4-guest.json"
+        $winUsbTestExe = "C:\pl_tools\test_windows_winusb_v4.exe"
+        $winUsbV4Ok = $false
+        $winUsbV4Detail = "not_applicable"
+        if ($script:driverName -eq "pl_vusb" -and (Test-Path $winUsbTestExe)) {
+            $testArgs += @("--winusb-test", $winUsbTestExe, "--winusb-json", $winUsbJsonPath)
+            Write-RigLog "Enabling SDK WinUSB V4 test: $winUsbTestExe -> $winUsbJsonPath"
+        } elseif ($script:driverName -eq "pl_vusb") {
+            $winUsbV4Detail = "missing_test_exe"
+            Write-RigLog "WARN: test_windows_winusb_v4.exe not staged at $winUsbTestExe"
+        }
+        $testRes = Invoke-HarnessBounded $testExe $testArgs 240
         $testOut = $testRes.Output
         $testExit = $testRes.ExitCode
         Set-Content -Path (Join-Path $resDir "test-under-dv.json") -Value $testOut.Trim() -Encoding UTF8
@@ -767,13 +954,130 @@ try {
                 }
             }
         }
+        if ($script:driverName -eq "pl_vusb" -and (Test-Path $winUsbTestExe)) {
+            if (Test-Path $winUsbJsonPath) {
+                try {
+                    $wj = (Get-Content -Raw $winUsbJsonPath) | ConvertFrom-Json
+                    $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0)
+                    $winUsbV4Detail = (Get-Content -Raw $winUsbJsonPath).Trim()
+                } catch {
+                    $winUsbV4Ok = $false
+                    $winUsbV4Detail = "json_parse_error: $($_.Exception.Message)"
+                }
+            } else {
+                $winUsbV4Ok = $false
+                $winUsbV4Detail = "missing_winusb_json"
+            }
+            Write-RigLog "SDK WinUSB V4 guest result: ok=$winUsbV4Ok"
+        }
+        $plCliSerialOk = $false
+        $plCliSerialDetail = "not_applicable"
+        if ($script:driverName -eq "pl_vserial") {
+            $plCliExe = "C:\pl_tools\pl-cli.exe"
+            if (-not (Test-Path $plCliExe)) {
+                $plCliSerialOk = $false
+                $plCliSerialDetail = "missing_pl_cli_exe"
+                Write-RigLog "ERROR: missing $plCliExe for pl_vserial KVM parity check"
+            } else {
+                Begin-Step "stage3_vserial_pl_cli_parity"
+                $bridgeOutFile = Join-Path $resDir "vserial-bridge-stdout.txt"
+                $bridgeErrFile = Join-Path $resDir "vserial-bridge-stderr.txt"
+                foreach ($bf in @($bridgeOutFile, $bridgeErrFile)) {
+                    if (Test-Path $bf) { Remove-Item -Force $bf -ErrorAction SilentlyContinue }
+                }
+                $bridgeProc = $null
+                try {
+                    $bridgeProc = Start-Process -FilePath $testExe -ArgumentList "--vserial-bridge --driver pl_vserial --duration-ms 30000" -NoNewWindow -PassThru -RedirectStandardOutput $bridgeOutFile -RedirectStandardError $bridgeErrFile
+                    [void]$bridgeProc.Handle
+                    $comPort = ""
+                    for ($bi = 0; $bi -lt 60; $bi++) {
+                        if (Test-Path $bridgeOutFile) {
+                            $btxt = Get-Content -Raw $bridgeOutFile -ErrorAction SilentlyContinue
+                            if ($btxt -match 'VSERIAL_BRIDGE_READY COM=(COM\d+)') {
+                                $comPort = $Matches[1]
+                                break
+                            }
+                        }
+                        if ($bridgeProc.HasExited) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    if (-not $comPort) {
+                        $be = if (Test-Path $bridgeErrFile) { Get-Content -Raw $bridgeErrFile -ErrorAction SilentlyContinue } else { "" }
+                        throw "vserial-bridge did not become ready (stderr=$be)"
+                    }
+                    Write-RigLog "vserial-bridge ready on $comPort"
+
+                    $sp = New-Object System.IO.Ports.SerialPort($comPort, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+                    $sp.ReadTimeout = 3000
+                    $sp.WriteTimeout = 3000
+                    $sp.NewLine = "`r`n"
+                    $sp.Open()
+                    $spReply = ""
+                    try {
+                        $sp.WriteLine("@SET media.darkness=29")
+                        $spReply = $sp.ReadLine()
+                        Write-RigLog "VSERIAL_DOTNET_ORACLE_OK: $spReply"
+                        if ($spReply -notmatch "OK media\.darkness=29") {
+                            throw "Unexpected SerialPort oracle reply: $spReply"
+                        }
+                    } finally {
+                        $sp.Close()
+                        $sp.Dispose()
+                    }
+                    Start-Sleep -Milliseconds 150
+
+                    $listRes = Invoke-Native $plCliExe @("--json", "discover")
+                    Write-RigLog "PL_CLI_DISCOVER_RC=$($listRes.ExitCode)"
+                    if ($listRes.ExitCode -ne 0 -or $listRes.Output -notmatch [regex]::Escape($comPort)) {
+                        throw "pl-cli discover failed or missing $comPort (rc=$($listRes.ExitCode)) out=$($listRes.Output.Trim())"
+                    }
+                    Write-RigLog "PL_CLI_DISCOVER_OK: found $comPort"
+                    $sendRes = Invoke-Native $plCliExe @("--json", "send", "serial:${comPort}@115200,8N1,none", "@GET media.darkness")
+                    Write-RigLog "PL_CLI_VSERIAL_OUT: $($sendRes.Output.Trim())"
+                    if ($sendRes.ExitCode -ne 0 -or $sendRes.Output -notmatch "media\.darkness=29") {
+                        throw "pl-cli send failed or missing media.darkness=29 (rc=$($sendRes.ExitCode))"
+                    }
+                    $plCliSerialOk = $true
+                    $plCliSerialDetail = "ok_${comPort}_dotnet_oracle_and_pl_cli_discover_send"
+                    Set-Content -Path (Join-Path $resDir "vserial-pl-cli.log") -Value ("COM=$comPort`r`nORACLE=$spReply`r`nSEND=$($sendRes.Output.Trim())`r`n") -Encoding UTF8
+                } catch {
+                    $plCliSerialOk = $false
+                    $plCliSerialDetail = $_.Exception.Message
+                    Write-RigLog "VSERIAL_PL_CLI_ERROR: $plCliSerialDetail"
+                } finally {
+                    if ($bridgeProc -and -not $bridgeProc.HasExited) {
+                        try { Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                        try { $bridgeProc.WaitForExit(3000) | Out-Null } catch {}
+                    }
+                }
+                End-Step "stage3_vserial_pl_cli_parity ok=$plCliSerialOk"
+            }
+        }
         End-Step "stage3_test_under_verifier"
 
         Begin-Step "stage3_verifier_query_post"
-        $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
-        Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value ("=== verifier /query (post-test, loaded) ===`r`n$vqPost") -Encoding UTF8
-        $postParsed = Parse-VerifierQuery $vqPost $script:sysFile
-        Write-RigLog ("Parsed verifier post: flags=$($postParsed.flags_hex) listed=$($postParsed.driver_listed) load=$($postParsed.load_count) unload=$($postParsed.unload_count) summary_nonzero=$($postParsed.summary_nonzero)")
+        if ($script:isUmdf) {
+            $postParsed = [PSCustomObject]@{
+                flags_hex       = "N/A-UMDF"
+                flags_nonzero   = $false
+                driver_listed   = $false
+                load_count      = 0
+                unload_count    = 0
+                summary_nonzero = $false
+                counters        = [ordered]@{}
+            }
+            $umEv = ""
+            try {
+                $evts = Get-WinEvent -LogName "Microsoft-Windows-DriverFrameworks-UserMode/Operational" -MaxEvents 40 -ErrorAction SilentlyContinue
+                $umEv = ($evts | ForEach-Object { "{0:o} [{1}] Id={2}: {3}" -f $_.TimeCreated, $_.LevelDisplayName, $_.Id, ($_.Message -replace '\r?\n', ' ') }) -join "`r`n"
+            } catch {}
+            Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value ("=== UMDF Framework Verifier (post-test) ===`r`n$umEv") -Encoding UTF8
+        } else {
+            $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
+            Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value ("=== verifier /query (post-test, loaded) ===`r`n$vqPost") -Encoding UTF8
+            $postParsed = Parse-VerifierQuery $vqPost $script:sysFile
+            Write-RigLog ("Parsed verifier post: flags=$($postParsed.flags_hex) listed=$($postParsed.driver_listed) load=$($postParsed.load_count) unload=$($postParsed.unload_count) summary_nonzero=$($postParsed.summary_nonzero)")
+        }
         End-Step "stage3_verifier_query_post"
 
         Begin-Step "stage3_remove_under_verifier"
@@ -789,16 +1093,32 @@ try {
         $unloadedParsed = $null
         $scPostRemove = ""
         $serviceStoppedAfterRem = $false
-        for ($u = 0; $u -lt 15; $u++) {
-            $scRes = Invoke-Native "sc.exe" @("query", $script:driverName)
-            $scPostRemove = ($scRes.Output -replace '\r?\n', ' ').Trim()
-            $serviceStoppedAfterRem = ($scPostRemove -match 'STATE\s*:\s*1\s+STOPPED') -or ($scRes.ExitCode -eq 1060)
-            $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
-            $unloadedParsed = Parse-VerifierQuery $vqUnloaded $script:sysFile
-            if ($serviceStoppedAfterRem -and (($unloadedParsed.unload_count -ge 1) -or (-not $postParsed.summary_nonzero))) {
-                break
+        if ($script:isUmdf) {
+            for ($u = 0; $u -lt 15; $u++) {
+                $remDev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+                    Where-Object { $_.InstanceId -like "*PERIPHERALLINK_VSERIAL*" } |
+                    Select-Object -First 1
+                if (-not $remDev) {
+                    $serviceStoppedAfterRem = $true
+                    $scPostRemove = "UMDF_DEVNODE_ABSENT"
+                    break
+                }
+                $scPostRemove = "UMDF_DEVNODE_PRESENT $($remDev.InstanceId)"
+                Start-Sleep -Seconds 1
             }
-            Start-Sleep -Seconds 1
+            $unloadedParsed = [PSCustomObject]@{ driver_listed = $false; load_count = 0; unload_count = 0 }
+        } else {
+            for ($u = 0; $u -lt 15; $u++) {
+                $scRes = Invoke-Native "sc.exe" @("query", $script:driverName)
+                $scPostRemove = ($scRes.Output -replace '\r?\n', ' ').Trim()
+                $serviceStoppedAfterRem = ($scPostRemove -match 'STATE\s*:\s*1\s+STOPPED') -or ($scRes.ExitCode -eq 1060)
+                $vqUnloaded = (Invoke-Native "verifier.exe" @("/query")).Output
+                $unloadedParsed = Parse-VerifierQuery $vqUnloaded $script:sysFile
+                if ($serviceStoppedAfterRem -and (($unloadedParsed.unload_count -ge 1) -or (-not $postParsed.summary_nonzero))) {
+                    break
+                }
+                Start-Sleep -Seconds 1
+            }
         }
         Set-Content -Path (Join-Path $resDir "verifier-query-unloaded.txt") -Value ("=== sc query (post-remove) ===`r`n$scPostRemove`r`n=== verifier /query (post-remove) ===`r`n$vqUnloaded") -Encoding UTF8
         Write-RigLog ("Parsed post-remove: service_stopped=$serviceStoppedAfterRem sc=[$scPostRemove] listed=$($unloadedParsed.driver_listed) load=$($unloadedParsed.load_count) unload=$($unloadedParsed.unload_count)")
@@ -843,12 +1163,8 @@ try {
         $minidumps = $bcInfo.minidumps
         $bugcheckEvents = $bcInfo.bugcheck_events
 
-        if ($minidumps.Count -gt 0) {
-            $dumpDst = Join-Path $resDir "dumps"
-            New-Item -ItemType Directory -Force -Path $dumpDst | Out-Null
-            foreach ($d in $minidumps) {
-                Copy-Item -Path $d.FullName -Destination $dumpDst -Force -ErrorAction SilentlyContinue
-            }
+        if ($minidumps.Count -gt 0 -or $bugcheckEvents.Count -gt 0) {
+            Invoke-DumpTextAnalysis -Dumps $minidumps -BugcheckEvents $bugcheckEvents -OutDir $resDir -Tag "stage3-post"
         }
 
         $bugcheckDetected = $bcInfo.bugcheck_detected
@@ -861,14 +1177,26 @@ try {
 
         $testUnderDvOk = ($testExit -eq 0) -and $testObj -and ($testObj.ok -eq $true)
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
-        $verifierDriverLoaded = $postParsed.driver_listed -and ($postParsed.load_count -ge 1)
-        $verifierCleanUnload = $serviceStoppedAfterRem -and ((-not $postParsed.summary_nonzero) -or ($unloadedParsed.unload_count -ge 1))
+        $verifierDriverLoaded = if ($script:isUmdf) { $false } else { $postParsed.driver_listed -and ($postParsed.load_count -ge 1) }
+        $verifierCleanUnload = if ($script:isUmdf) { $serviceStoppedAfterRem } else { $serviceStoppedAfterRem -and ((-not $postParsed.summary_nonzero) -or ($unloadedParsed.unload_count -ge 1)) }
+        $winUsbGate = if ($script:driverName -eq "pl_vusb" -and $winUsbV4Detail -ne "not_applicable") { $winUsbV4Ok } else { $true }
+        $vserialGate = if ($script:isUmdf) { $plCliSerialOk } else { $true }
 
-        $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk
+        if ($script:isUmdf) {
+            $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk -and $vserialGate
+        } else {
+            $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk -and $winUsbGate
+        }
 
         $summary = [PSCustomObject]@{
             status                          = if ($overallPass) { "pass" } else { "fail" }
             driver                          = $script:driverName
+            is_umdf                         = $script:isUmdf
+            umdf_restarted_for_verifier     = $umdfRestartedForVerifier
+            pl_cli_serial_ok                = $plCliSerialOk
+            pl_cli_serial_detail            = $plCliSerialDetail
+            winusb_v4_ok                    = $winUsbV4Ok
+            winusb_v4_detail                = $winUsbV4Detail
             os_caption                      = $os.Caption
             os_build                        = $os.BuildNumber
             system_start_opts               = $startOpts
@@ -920,8 +1248,12 @@ catch {
     Write-RigLog "PL_GUEST_RIG_ERROR stage=${stage} line=${errLine}: $errMsg | stmt=[$errStmt] | stack=[$errStack]"
     Collect-GuestDiagnostics $resDir
     Remove-NextRun
-    $minidumps = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue)
+    $catchBc = Get-GuestBugcheckInfo
+    $minidumps = $catchBc.minidumps
     if ($resDir) {
+        if ($minidumps.Count -gt 0 -or $catchBc.bugcheck_events.Count -gt 0) {
+            try { Invoke-DumpTextAnalysis -Dumps $minidumps -BugcheckEvents $catchBc.bugcheck_events -OutDir $resDir -Tag "catch-stage$stage" } catch {}
+        }
         $summary = [PSCustomObject]@{
             status                 = "fail"
             driver                 = $script:driverName

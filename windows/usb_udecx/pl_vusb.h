@@ -89,8 +89,8 @@ extern "C" {
 #define PL_VUSB_MAX_CONFIG_DESC    256u
 #define PL_VUSB_MAX_HID_DESC       128u
 #define PL_VUSB_MAX_DEVICE_ID_STR  256u
-#define PL_VUSB_RING_BYTES         4096u
-#define PL_VUSB_MAX_URB_DATA       2048u
+#define PL_VUSB_RING_BYTES         8192u
+#define PL_VUSB_MAX_URB_DATA       4096u
 #define PL_VUSB_MAX_REPLY_BYTES    (PL_USB_URB_HEADER_SIZE + PL_VUSB_MAX_URB_DATA)
 #define PL_VUSB_MAX_EVENTS         32u
 #define PL_VUSB_MAX_EVENT_PAYLOAD  32u

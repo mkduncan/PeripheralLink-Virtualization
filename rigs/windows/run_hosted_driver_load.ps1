@@ -15,6 +15,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ReportDir,
     [string]$PlCliExe = "",
+    [string]$WinUsbTestExe = "",
     [switch]$RequireHelloOk = $false,
     [switch]$RequireVerifierCounters = $false
 )
@@ -73,6 +74,8 @@ $certRemovedTrustedPublisher = $false
 $umdfRestartedForVerifier = $false
 $plCliSerialOk = $false
 $plCliSerialDetail = "not_run"
+$winUsbV4Ok = $false
+$winUsbV4Detail = "not_run"
 
 function Invoke-HarnessStep([string[]]$ArgList, [int]$TimeoutSec = 120) {
     $tracePath = Join-Path $ReportDir "harness-trace.txt"
@@ -426,7 +429,24 @@ try {
 
     if ($Kind -eq "kmdf") {
         Begin-Step "retest_and_query_verifier"
-        $retestRes = Invoke-HarnessStep @("--test-only", "--driver", $DriverName) 120
+        $retestArgs = @("--test-only", "--driver", $DriverName)
+        $winUsbJsonPath = Join-Path $ReportDir "winusb-v4-hosted.json"
+        if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe -and (Test-Path $WinUsbTestExe)) {
+            $retestArgs += @("--winusb-test", $WinUsbTestExe, "--winusb-json", $winUsbJsonPath)
+            Write-Host "Enabling SDK WinUSB V4 test on --test-only: $WinUsbTestExe -> $winUsbJsonPath"
+        }
+        $retestRes = Invoke-HarnessStep $retestArgs 240
+        if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe) {
+            if (Test-Path $winUsbJsonPath) {
+                $wj = (Get-Content -Raw $winUsbJsonPath) | ConvertFrom-Json
+                $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0)
+                $winUsbV4Detail = (Get-Content -Raw $winUsbJsonPath).Trim()
+            } else {
+                $winUsbV4Ok = $false
+                $winUsbV4Detail = "missing_winusb_json"
+            }
+            Write-Host "SDK WinUSB V4 hosted result: ok=$winUsbV4Ok"
+        }
         $retestOut = $retestRes.Output
         $retestExit = $retestRes.ExitCode
         Write-Host "hosted_driver_load (--test-only) exit=$retestExit output=$retestOut"
@@ -619,6 +639,8 @@ $report = [PSCustomObject]@{
     extra_ok                        = $extraOk
     pl_cli_serial_ok                = $plCliSerialOk
     pl_cli_serial_detail            = $plCliSerialDetail
+    winusb_v4_ok                    = $winUsbV4Ok
+    winusb_v4_detail                = $winUsbV4Detail
     install_and_test                = $installObj
     retest                          = $retestObj
 }
@@ -667,6 +689,9 @@ if ($RequireHelloOk -and -not $extraOk) {
 }
 if ($DriverName -eq "pl_vserial" -and $PlCliExe -and -not $plCliSerialOk) {
     throw "Hosted load FAILED: pl_vserial pl-cli PTY-parity check failed ($plCliSerialDetail)"
+}
+if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe -and -not $winUsbV4Ok) {
+    throw "Hosted load FAILED: pl_vusb SDK WinUSB V4 test failed ($winUsbV4Detail)"
 }
 if ($RequireHelloOk -and $retestObj) {
     if (-not $retestObj.hello_ok) {

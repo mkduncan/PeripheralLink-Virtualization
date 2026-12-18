@@ -133,6 +133,8 @@ static const DriverSpec kDriverSpecs[] = {
 
 static const wchar_t* g_traceFilePath = nullptr;
 static ULONGLONG g_traceStartTick = 0u;
+static const wchar_t* g_winUsbTestExe = nullptr;
+static const wchar_t* g_winUsbJsonOut = nullptr;
 
 static void trace_log(const std::string& msg) {
     if (!g_traceFilePath || !*g_traceFilePath) return;
@@ -2768,7 +2770,7 @@ static bool send_contract_frame_dev(HANDLE h,
                                     DWORD timeoutMs = 10000u) {
     *outErr = 0;
     if (outPayload) outPayload->clear();
-    if (payloadLen > 4096u) {
+    if (payloadLen > 8192u) {
         *outErr = ERROR_INVALID_PARAMETER;
         return false;
     }
@@ -2780,7 +2782,7 @@ static bool send_contract_frame_dev(HANDLE h,
         *outErr = ERROR_INVALID_PARAMETER;
         return false;
     }
-    std::vector<uint8_t> respBuf(4096u, 0u);
+    std::vector<uint8_t> respBuf(8192u, 0u);
     DWORD bytesReturned = 0;
     if (!send_ioctl_sync_ov(h, IOCTL_PL_TRANSACT, reqBuf.data(), static_cast<DWORD>(reqWritten),
                             respBuf.data(), static_cast<DWORD>(respBuf.size()), &bytesReturned, outErr, timeoutMs)) {
@@ -3077,7 +3079,7 @@ struct PlVUsbBroker {
     }
 
     void run_loop() {
-        std::vector<uint8_t> evBuf(4096u, 0u);
+        std::vector<uint8_t> evBuf(8192u, 0u);
         while (!stop.load()) {
             DWORD br = 0, err = 0;
             if (!send_ioctl_sync_ov(hPoll, IOCTL_PL_POLL_EVENT, nullptr, 0,
@@ -3418,6 +3420,57 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                                  "_n=" + std::to_string(rxDone));
             }
             winusbBulkOk = true;
+            if (g_winUsbTestExe && *g_winUsbTestExe) {
+                mark("4_winusb_sdk_test");
+                std::wstring cmdLine = L"\"" + std::wstring(g_winUsbTestExe) + L"\"";
+                std::wstring logPathW;
+                if (g_winUsbJsonOut && *g_winUsbJsonOut) {
+                    cmdLine += L" --json-out \"" + std::wstring(g_winUsbJsonOut) + L"\"";
+                    logPathW = std::wstring(g_winUsbJsonOut) + L".log";
+                }
+                SECURITY_ATTRIBUTES sa{};
+                sa.nLength = sizeof(sa);
+                sa.bInheritHandle = TRUE;
+                HANDLE hLog = INVALID_HANDLE_VALUE;
+                if (!logPathW.empty()) {
+                    hLog = CreateFileW(logPathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                }
+                STARTUPINFOW si{};
+                si.cb = sizeof(si);
+                if (hLog != INVALID_HANDLE_VALUE) {
+                    si.dwFlags = STARTF_USESTDHANDLES;
+                    si.hStdOutput = hLog;
+                    si.hStdError = hLog;
+                    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+                }
+                PROCESS_INFORMATION pi{};
+                std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+                cmdBuf.push_back(L'\0');
+                BOOL cpOk = CreateProcessW(g_winUsbTestExe, cmdBuf.data(), nullptr, nullptr,
+                                           (hLog != INVALID_HANDLE_VALUE) ? TRUE : FALSE,
+                                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                if (!cpOk) {
+                    DWORD ce = GetLastError();
+                    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+                    return fail_with("winusb_sdk_test_spawn_failed=" + std::to_string(ce));
+                }
+                DWORD wr = WaitForSingleObject(pi.hProcess, 90000u);
+                DWORD exitCode = 999u;
+                if (wr == WAIT_OBJECT_0) {
+                    (void)GetExitCodeProcess(pi.hProcess, &exitCode);
+                } else {
+                    TerminateProcess(pi.hProcess, 998u);
+                    exitCode = 998u;
+                }
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+                trace_log("vusb:winusb_sdk_test exit=" + std::to_string(exitCode));
+                if (exitCode != 0u) {
+                    return fail_with("winusb_sdk_test_failed_exit=" + std::to_string(exitCode));
+                }
+            }
         }
 
         uint8_t detFlags[4]{};
@@ -3922,6 +3975,10 @@ int wmain(int argc, wchar_t** argv) {
             infPath = argv[++i];
         } else if (iequals_w(argv[i], L"--trace-file") && i + 1 < argc) {
             g_traceFilePath = argv[++i];
+        } else if (iequals_w(argv[i], L"--winusb-test") && i + 1 < argc) {
+            g_winUsbTestExe = argv[++i];
+        } else if (iequals_w(argv[i], L"--winusb-json") && i + 1 < argc) {
+            g_winUsbJsonOut = argv[++i];
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
             unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
             if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);

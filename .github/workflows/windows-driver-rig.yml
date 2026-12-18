@@ -23,10 +23,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -110,14 +131,43 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
           path: PeripheralLink
+      - name: Verify Pinned SDK SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -202,10 +252,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -276,10 +347,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -343,17 +435,50 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vusb:
-    name: "Hosted Windows 2025: pl_vusb UdeCx 5-Personality Bind, WinUSB Bulk & Cancel/Removal (Framework Verifier)"
+    name: "Hosted Windows 2025: pl_vusb UdeCx 5-Personality Bind, SDK WinUSB V4 & Cancel/Removal (Framework Verifier)"
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
+          path: PeripheralLink
+      - name: Verify Pinned SDK SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -397,6 +522,17 @@ jobs:
             "$env:RUNNER_TEMP\pl_vusb_hosted_usb.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
+      - name: Build PeripheralLink SDK test_windows_winusb_v4.exe (Release|x64, /MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink -B "$env:RUNNER_TEMP\sdk-winusb-build" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON `
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF `
+            -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=ON
+          cmake --build "$env:RUNNER_TEMP\sdk-winusb-build" --target test_windows_winusb_v4 --parallel 4
+          if (-not (Test-Path "$env:RUNNER_TEMP\sdk-winusb-build\test_windows_winusb_v4.exe")) { throw "Missing test_windows_winusb_v4.exe" }
       - name: Load pl_vusb on Hosted windows-2025
         shell: pwsh
         run: |
@@ -407,6 +543,7 @@ jobs:
             -PackageDir "$env:RUNNER_TEMP\hosted-vusb-pkg\pl_vusb" `
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
             -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
+            -WinUsbTestExe "$env:RUNNER_TEMP\sdk-winusb-build\test_windows_winusb_v4.exe" `
             -ReportDir "$env:RUNNER_TEMP\hosted-vusb-reports" `
             -RequireHelloOk
       - uses: actions/upload-artifact@v4

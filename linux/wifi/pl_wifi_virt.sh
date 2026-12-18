@@ -4,7 +4,7 @@
 # Uses mainline Linux `mac80211_hwsim` + `hostapd` + `wpa_supplicant` inside
 # completely isolated Linux network namespaces (`pl-wifi-ap` and `pl-wifi-sta`)
 # with RFC 5737 TEST-NET-1 addressing (192.0.2.1/24 <-> 192.0.2.2/24) and
-# Locally Administered Unicast MACs (02:50:4C:57:01:01 / 02:50:4C:57:02:01).
+# RFC 7042 Documentation Unicast MACs (00:00:5E:00:53:40 / 00:00:5E:00:53:41).
 #
 # Safety invariants:
 #   - NEVER touches, reconfigures, disconnects, or queries host physical Wi-Fi profiles,
@@ -27,8 +27,8 @@ STATE_DIR="${PL_WIFI_STATE_DIR:-/tmp/peripherallink-wifi-virt}"
 NS_AP="${PL_WIFI_NS_AP:-pl-wifi-ap}"
 NS_STA="${PL_WIFI_NS_STA:-pl-wifi-sta}"
 SSID="${PL_WIFI_SSID:-PL-Virtual-AP}"
-AP_MAC="02:50:4c:57:01:01"
-STA_MAC="02:50:4c:57:02:01"
+AP_MAC="00:00:5e:00:53:40"
+STA_MAC="00:00:5e:00:53:41"
 AP_CIDR="192.0.2.1/24"
 STA_CIDR="192.0.2.2/24"
 ACTION="${1:-preflight}"

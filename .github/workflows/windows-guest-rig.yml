@@ -13,6 +13,7 @@ on:
       - 'rigs/windows/hosted_driver_load.cpp'
       - 'windows/**'
       - '.github/workflows/windows-guest-rig.yml'
+      - 'siblings.lock'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,17 +24,50 @@ permissions:
 
 jobs:
   build-unsigned-drivers:
-    name: Build & Stage Unsigned KMDF Packages (pl_vhid, pl_vnet, pl_vusb) + Guest Harness (No MS Binaries)
+    name: Build & Stage Unsigned Driver Packages (pl_vhid, pl_vnet, pl_vusb, pl_vserial) + Guest Tools (No MS Binaries)
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
+          path: PeripheralLink
+      - name: Verify Pinned SDK SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -61,7 +95,7 @@ jobs:
             -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
             -PackageOutDir "$stageRoot\drivers" `
             -ReportDir "$stageRoot\reports" `
-            -OnlyDrivers "pl_vhid,pl_vnet,pl_vusb" `
+            -OnlyDrivers "pl_vhid,pl_vnet,pl_vusb,pl_vserial" `
             -SkipSigning
       - name: Compile hosted_driver_load.exe & Enforce Zero Microsoft/Cert Files Staged
         shell: pwsh
@@ -81,6 +115,21 @@ jobs:
             "$env:RUNNER_TEMP\pl_vusb_guest.obj" `
             /Fe:"$stageRoot\tools\hosted_driver_load.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
+          cmake -S PeripheralLink -B "$env:RUNNER_TEMP\sdk-guest-tools" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON `
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF `
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON
+          cmake --build "$env:RUNNER_TEMP\sdk-guest-tools" --target pl-cli test_windows_winusb_v4 --parallel 4
+          Copy-Item "$env:RUNNER_TEMP\sdk-guest-tools\pl-cli.exe" "$stageRoot\tools\pl-cli.exe" -Force
+          Copy-Item "$env:RUNNER_TEMP\sdk-guest-tools\test_windows_winusb_v4.exe" "$stageRoot\tools\test_windows_winusb_v4.exe" -Force
+          foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe')) {
+            $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
+            Write-Host "=== DLL dependents of $exe ==="
+            Write-Host $deps
+            if ($deps -imatch 'VCRUNTIME140|MSVCP140|CONCRT140') {
+              throw "$exe links dynamic MSVC runtime DLL and will not run on bare Server 2025 Eval"
+            }
+          }
           $allowed = @(
             'drivers\pl_vhid\pl_vhid.cat',
             'drivers\pl_vhid\pl_vhid.inf',
@@ -88,13 +137,19 @@ jobs:
             'drivers\pl_vnet\pl_vnet.cat',
             'drivers\pl_vnet\pl_vnet.inf',
             'drivers\pl_vnet\pl_vnet.sys',
+            'drivers\pl_vserial\pl_vserial.cat',
+            'drivers\pl_vserial\pl_vserial.dll',
+            'drivers\pl_vserial\pl_vserial.inf',
             'drivers\pl_vusb\pl_vusb.cat',
             'drivers\pl_vusb\pl_vusb.inf',
             'drivers\pl_vusb\pl_vusb.sys',
             'tools\hosted_driver_load.exe',
+            'tools\pl-cli.exe',
+            'tools\test_windows_winusb_v4.exe',
             'reports\packaging-summary.json',
             'reports\pl_vhid-packaging.log',
             'reports\pl_vnet-packaging.log',
+            'reports\pl_vserial-packaging.log',
             'reports\pl_vusb-packaging.log'
           )
           $actual = @(Get-ChildItem -Path $stageRoot -Recurse -File | ForEach-Object {
@@ -122,14 +177,14 @@ jobs:
           retention-days: 1
 
   windows-kvm-guest-verifier:
-    name: "Windows Server 2025 Eval KVM + Persistent Driver Verifier (${{ matrix.driver }})"
+    name: "Windows Server 2025 Eval KVM (${{ matrix.driver }})"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        driver: [ pl_vhid, pl_vnet, pl_vusb ]
+        driver: [ pl_vhid, pl_vnet, pl_vusb, pl_vserial ]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -145,6 +200,36 @@ jobs:
             "${{ runner.temp }}/win-guest-stage" \
             "${{ runner.temp }}/win-guest-results" \
             "${{ matrix.driver }}"
+      - name: Test Crash-Dump Upload Sanitizer with Dummy .dmp Files
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$TMP_DIR/plio/dumps"
+          printf '{"status":"pass"}\n' > "$TMP_DIR/plio/guest-summary.json"
+          printf 'PAGEDU64DUMMY' > "$TMP_DIR/041826-1000-01.dmp"
+          printf 'PAGEDU64NESTED' > "$TMP_DIR/plio/dumps/nested.DMP"
+          if bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "$TMP_DIR"; then
+            echo "::error::Expected --check-only to fail when dummy .dmp files exist"
+            exit 1
+          fi
+          bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh "$TMP_DIR"
+          bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "$TMP_DIR"
+          test "$(find "$TMP_DIR" -type f -iname '*.dmp' | wc -l | tr -d ' ')" -eq 0
+          test -f "$TMP_DIR/plio/guest-summary.json"
+          test -f "$TMP_DIR/removed-dumps.txt"
+          grep -q '041826-1000-01.dmp' "$TMP_DIR/removed-dumps.txt"
+          grep -q 'nested.DMP' "$TMP_DIR/removed-dumps.txt"
+          echo "DUMP_SANITIZER_SELF_TEST_OK"
+      - name: Sanitize Results (Ensure Zero *.dmp Crash Dumps Uploaded)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d "${{ runner.temp }}/win-guest-results" ]; then
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh "${{ runner.temp }}/win-guest-results"
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "${{ runner.temp }}/win-guest-results"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

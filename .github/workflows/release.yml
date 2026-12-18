@@ -23,6 +23,8 @@ jobs:
     outputs:
       contract_tag: ${{ steps.lock.outputs.contract_tag }}
       contract_sha: ${{ steps.lock.outputs.contract_sha }}
+      sdk_tag: ${{ steps.lock.outputs.sdk_tag }}
+      sdk_sha: ${{ steps.lock.outputs.sdk_sha }}
       ci_url: ${{ steps.gate.outputs.ci_url }}
       linux_rig_url: ${{ steps.gate.outputs.linux_rig_url }}
       win_hosted_rig_url: ${{ steps.gate.outputs.win_hosted_rig_url }}
@@ -40,8 +42,11 @@ jobs:
           with open("siblings.lock", "r", encoding="utf-8") as f:
               sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
           ct = sibs["mkduncan/PeripheralLink-Contract"]
+          sdk = sibs["mkduncan/PeripheralLink"]
           print(f"contract_tag={ct['tag']}")
           print(f"contract_sha={ct['sha']}")
+          print(f"sdk_tag={sdk['tag']}")
+          print(f"sdk_sha={sdk['sha']}")
           PY
       - name: Verify Exact-Commit Green CI Gate
         id: gate
@@ -95,6 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           ACTUAL=$(git -C PeripheralLink-Contract rev-parse HEAD)
+          echo "Pinned PeripheralLink-Contract: $ACTUAL"
           if [ "$ACTUAL" != "${{ needs.resolve-siblings.outputs.contract_sha }}" ]; then
             echo "::error::Expected PeripheralLink-Contract SHA ${{ needs.resolve-siblings.outputs.contract_sha }}, got $ACTUAL"
             exit 1
@@ -145,12 +151,48 @@ jobs:
           cmake --build PeripheralLink-Virtualization/build --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build --output-on-failure
           cmake --install PeripheralLink-Virtualization/build --prefix stage
-          New-Item -ItemType Directory -Force -Path stage/windows, stage/linux, stage/qemu, stage/lab-provisioning, out, meta | Out-Null
+          New-Item -ItemType Directory -Force -Path stage/windows, stage/drivers/x64, stage/linux, stage/qemu, stage/lab-provisioning, out, meta | Out-Null
+          # Copy clean sources BEFORE running MSBuild so windows/out and intermediate files stay out of stage/windows
           Copy-Item -Recurse PeripheralLink-Virtualization/windows/* stage/windows/
           Copy-Item -Recurse PeripheralLink-Virtualization/linux/* stage/linux/
           Copy-Item -Recurse PeripheralLink-Virtualization/qemu/* stage/qemu/
           Copy-Item -Recurse PeripheralLink-Virtualization/lab-provisioning/* stage/lab-provisioning/
           Copy-Item PeripheralLink-Virtualization/LICENSE, PeripheralLink-Virtualization/CHANGELOG.md, PeripheralLink-Virtualization/siblings.lock stage/
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
+          $drvReports = "$env:RUNNER_TEMP\release-drv-reports"
+          New-Item -ItemType Directory -Force -Path $drvReports | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$PWD\stage\drivers\x64" `
+            -ReportDir $drvReports `
+            -OnlyDrivers "pl_vhid,pl_vnet,pl_vusb,pl_vserial" `
+            -SkipSigning
+          $allowedDrv = @(
+            'pl_vhid\pl_vhid.cat', 'pl_vhid\pl_vhid.inf', 'pl_vhid\pl_vhid.sys',
+            'pl_vnet\pl_vnet.cat', 'pl_vnet\pl_vnet.inf', 'pl_vnet\pl_vnet.sys',
+            'pl_vserial\pl_vserial.cat', 'pl_vserial\pl_vserial.dll', 'pl_vserial\pl_vserial.inf',
+            'pl_vusb\pl_vusb.cat', 'pl_vusb\pl_vusb.inf', 'pl_vusb\pl_vusb.sys'
+          )
+          $drvRoot = (Resolve-Path "stage\drivers\x64").Path
+          $actualDrv = @(Get-ChildItem -Path $drvRoot -Recurse -File | ForEach-Object {
+            $_.FullName.Substring($drvRoot.Length + 1).Replace('/', '\')
+          } | Sort-Object)
+          foreach ($f in $actualDrv) {
+            if ($f -imatch 'signtool|\.(pfx|p12|cer|key)$') { throw "Forbidden file in release drivers: $f" }
+            if ($allowedDrv -notcontains $f) { throw "Unexpected file in release drivers: $f" }
+            if ($f -imatch '\.(sys|dll|cat)$') {
+              $sig = Get-AuthenticodeSignature -FilePath (Join-Path $drvRoot $f)
+              if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::NotSigned) {
+                throw "Release driver artifact $f must be unsigned (got $($sig.Status))"
+              }
+            }
+          }
+          foreach ($req in $allowedDrv) {
+            if ($actualDrv -notcontains $req) { throw "Missing release driver artifact: $req" }
+          }
           $depOut = dumpbin /DEPENDENTS PeripheralLink-Virtualization/build/test_virt_serial_net.exe | Out-String
           $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
@@ -211,11 +253,14 @@ jobs:
           WIN_GUEST_RIG_URL: ${{ needs.resolve-siblings.outputs.win_guest_rig_url }}
           CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
           CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
+          SDK_TAG: ${{ needs.resolve-siblings.outputs.sdk_tag }}
+          SDK_SHA: ${{ needs.resolve-siblings.outputs.sdk_sha }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os
+          import os, re
           tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag.lstrip("v")
           sha = os.environ["GITHUB_SHA"]
           ci_url = os.environ["CI_URL"]
           linux_rig_url = os.environ["LINUX_RIG_URL"]
@@ -223,19 +268,34 @@ jobs:
           win_guest_rig_url = os.environ["WIN_GUEST_RIG_URL"]
           ct_tag = os.environ["CT_TAG"]
           ct_sha = os.environ["CT_SHA"]
+          sdk_tag = os.environ["SDK_TAG"]
+          sdk_sha = os.environ["SDK_SHA"]
+          for k, v in [("ci_url", ci_url), ("linux_rig_url", linux_rig_url), ("win_hosted_rig_url", win_hosted_rig_url), ("win_guest_rig_url", win_guest_rig_url), ("ct_sha", ct_sha), ("sdk_sha", sdk_sha)]:
+              assert v and v.strip(), f"Release gate failed: missing {k}"
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
           notes = (
               f"## PeripheralLink-Virtualization `{tag}` (Pre-1.0 Engineering Preview)\n\n"
-              "Virtual peripheral C11 driver-core state machines, WDF driver sources/INFs, Linux virtual device tooling, and QEMU QMP orchestrator.\n\n"
-              "### Verified Release Gate & WDK Status\n"
-              f"- **CI Run (`ci.yml`, exact commit `{sha}`):** {ci_url}\n"
-              f"- **Linux Guest Rig (`linux-guest-rig.yml`, exact commit `{sha}`):** {linux_rig_url}\n"
-              f"- **Windows Hosted Rig (`windows-driver-rig.yml`, exact commit `{sha}`):** {win_hosted_rig_url}\n"
-              f"- **Windows KVM Guest Rig (`windows-guest-rig.yml`, exact commit `{sha}`):** {win_guest_rig_url}\n"
-              f"- **Pinned Sibling (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`)\n"
-              "- **Windows WDF Build, Packaging & Analysis:** All 4 WDF drivers (`pl_vhid.sys`, `pl_vnet.sys`, `pl_vusb.sys` KMDF `1.33`; `pl_vserial.dll` UMDF `2.33`) build via MSBuild `.vcxproj` (`/W4 /WX`, NuGet WDK `10.0.26100.6584`) with `0` `/analyze` warnings, `InfVerif /v /u` + `Inf2Cat` passing, and `0` CodeQL (`mustfix`/`recommended`) findings; release archives contain **unsigned** binaries only (see `docs/VERIFICATION.md` for per-driver load & functional status).\n"
-              "- **Included Packages:** `linux-x64` (`pl_pty_bridge`, `pl_virt_cores`, driver sources/scripts) and `windows-x64` (`pl_virt_cores`, QMP lib, driver sources/scripts).\n"
+              "Virtual peripheral C11 driver-core state machines, unsigned Windows WDF driver packages & sources, Linux virtual device tooling, out-of-tree `pl_vtty` Linux kernel module (`GPL-2.0-only`), and QEMU QMP/QGA orchestrator (`pl_qemu_cli`).\n\n"
+              f"### Verified Release Gate (`main` commit `{sha}`)\n"
+              f"- **CI (`ci.yml`):** {ci_url}\n"
+              f"- **Linux Guest Rig (`linux-guest-rig.yml`):** {linux_rig_url}\n"
+              f"- **Windows Hosted Rig (`windows-driver-rig.yml`):** {win_hosted_rig_url}\n"
+              f"- **Windows KVM Guest Rig (`windows-guest-rig.yml`):** {win_guest_rig_url}\n"
+              f"- **Pinned Siblings (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`), `mkduncan/PeripheralLink` `{sdk_tag}` (`{sdk_sha}`)\n\n"
+              "### Per-Driver & Device Fidelity Labels\n"
+              "- **`pl_vhid.sys` (KMDF VHF, V3):** complete — test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (`0x001209bb`, non-zero counters) in the Windows KVM guest rig run above, and on hosted `windows-2025` with the framework verifier enabled.\n"
+              "- **`pl_vnet.sys` (KMDF NetAdapterCx 2.5, V3):** complete — test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (`0x001209bb`, non-zero counters) in the Windows KVM guest rig run above, and on hosted `windows-2025` with the framework verifier enabled.\n"
+              "- **`pl_vusb.sys` (KMDF UdeCx 1.1, V4):** complete — test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (`0x001209bb`, non-zero counters) in the Windows KVM guest rig run above, and on hosted `windows-2025` with the framework verifier enabled (all 5 class drivers bound + SDK WinUSB V4 byte-for-byte loopback across 1..4096 B).\n"
+              "- **`pl_vserial.dll` (UMDF 2.33, V3):** complete — user-mode driver test-signed with a throwaway certificate and loaded in a disposable VM with the framework verifier enabled in both Windows rigs above (COM port suite + pinned-SDK `pl-cli` parity; kernel Driver Verifier does not apply to UMDF).\n"
+              "- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified in Linux KVM guest rig (cross-wired modem lines + break pass on `pl_vtty`, fail on PTY).\n"
+              "- **Linux `dummy_hcd` / ConfigFS USB (V4), `mac80211_hwsim` Wi-Fi (V4), `/dev/uhid` & `hci_vhci` (V3), PTY & `netns`/`veth` (V3):** verified in Linux CI / guest rig runs above.\n"
+              "- **QEMU QMP/QGA client (`pl_qemu_cli`, V4):** verified against live QEMU/KVM Ubuntu 24.04 cloud guest (QGA, serial/USB/NIC hot-plug/unplug, snapshot, reset, quit) in the Linux guest rig run above.\n\n"
+              "### Included Packages, Integrity & License\n"
+              "- **`windows-x64`:** `drivers/x64/` (**unsigned** `.sys`/`.dll`, `.inf`, `.cat` for all 4 drivers; for disposable-VM testing only after test-signing with a throwaway certificate), `bin/pl_qemu_cli.exe`, `pl_virt_cores`, `pl_qemu_orchestrator`, sources/scripts.\n"
+              "- **`linux-x64`:** `bin/pl_pty_bridge`, `bin/pl_qemu_cli`, `pl_virt_cores`, `pl_qemu_orchestrator`, `linux/kmod/pl_vtty/` (`GPL-2.0-only`), sources/scripts.\n"
               "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
-              "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`).\n"
+              "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`), except `linux/kmod/pl_vtty/` under `GPL-2.0-only`.\n"
           )
           with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
               f.write(notes)

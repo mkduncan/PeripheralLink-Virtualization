@@ -23,10 +23,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -205,10 +226,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Install Ninja & iproute2
         run: sudo apt-get update && sudo apt-get install -y ninja-build iproute2
       - name: Build & Test Driver Cores + QMP
@@ -253,10 +295,32 @@ jobs:
             sh -n "$s"
             ! grep -q $'\r' "$s"
           done
-          for s in PeripheralLink-Virtualization/rigs/linux/*.sh; do
+          for s in PeripheralLink-Virtualization/rigs/linux/*.sh PeripheralLink-Virtualization/rigs/windows-guest/*.sh; do
             bash -n "$s"
             ! grep -q $'\r' "$s"
           done
+      - name: Test Crash-Dump Upload Sanitizer with Dummy .dmp Files
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$TMP_DIR/plio/dumps"
+          printf '{"status":"pass"}\n' > "$TMP_DIR/plio/guest-summary.json"
+          printf 'PAGEDU64DUMMY' > "$TMP_DIR/041826-1000-01.dmp"
+          printf 'PAGEDU64NESTED' > "$TMP_DIR/plio/dumps/nested.DMP"
+          if bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "$TMP_DIR"; then
+            echo "::error::Expected --check-only to fail when dummy .dmp files exist"
+            exit 1
+          fi
+          bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh "$TMP_DIR"
+          bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "$TMP_DIR"
+          test "$(find "$TMP_DIR" -type f -iname '*.dmp' | wc -l | tr -d ' ')" -eq 0
+          test -f "$TMP_DIR/plio/guest-summary.json"
+          test -f "$TMP_DIR/removed-dumps.txt"
+          grep -q '041826-1000-01.dmp' "$TMP_DIR/removed-dumps.txt"
+          grep -q 'nested.DMP' "$TMP_DIR/removed-dumps.txt"
+          echo "DUMP_SANITIZER_SELF_TEST_OK"
 
   linux-clang-san-fuzz:
     name: Linux Clang (ASan + Fatal UBSan + 60s Driver-Core Fuzz)
@@ -268,10 +332,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Install Ninja, Clang 19 & GCC 14 libstdc++
         run: sudo apt-get update && sudo apt-get install -y ninja-build clang-19 g++-14
       - name: Build & Test Driver Cores + Mock QMP (ASan + Fatal UBSan)
