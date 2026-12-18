@@ -1,0 +1,63 @@
+﻿{
+    "status":  "pass",
+    "driver_ver":  "0.1.1.0",
+    "wdk_package":  "Microsoft.Windows.WDK.x64.10.0.26100.6584",
+    "drivers":  [
+                    {
+                        "driver":  "pl_vserial",
+                        "kind":  "umdf",
+                        "wdf_version":  "2.33.0",
+                        "status":  "pass",
+                        "stampinf":  "pass",
+                        "wdf_ver_match":  "pass",
+                        "infverif_u":  "pass",
+                        "inf2cat":  "pass",
+                        "test_signed":  "pass (throwaway ephemeral cert)",
+                        "signtool_verify":  "pass (cat, bin, cat+bin /v /pa)",
+                        "cert_thumb":  "F71FFE579422DD6A9D8A01D4E4EE93BD0625F9C7",
+                        "error":  ""
+                    },
+                    {
+                        "driver":  "pl_vhid",
+                        "kind":  "kmdf",
+                        "wdf_version":  "1.33",
+                        "status":  "pass",
+                        "stampinf":  "pass",
+                        "wdf_ver_match":  "pass",
+                        "infverif_u":  "pass",
+                        "inf2cat":  "pass",
+                        "test_signed":  "pass (throwaway ephemeral cert)",
+                        "signtool_verify":  "pass (cat, bin, cat+bin /v /pa)",
+                        "cert_thumb":  "F71FFE579422DD6A9D8A01D4E4EE93BD0625F9C7",
+                        "error":  ""
+                    },
+                    {
+                        "driver":  "pl_vnet",
+                        "kind":  "kmdf",
+                        "wdf_version":  "1.33",
+                        "status":  "pass",
+                        "stampinf":  "pass",
+                        "wdf_ver_match":  "pass",
+                        "infverif_u":  "pass",
+                        "inf2cat":  "pass",
+                        "test_signed":  "pass (throwaway ephemeral cert)",
+                        "signtool_verify":  "pass (cat, bin, cat+bin /v /pa)",
+                        "cert_thumb":  "F71FFE579422DD6A9D8A01D4E4EE93BD0625F9C7",
+                        "error":  ""
+                    },
+                    {
+                        "driver":  "pl_vusb",
+                        "kind":  "kmdf",
+                        "wdf_version":  "1.33",
+                        "status":  "pass",
+                        "stampinf":  "pass",
+                        "wdf_ver_match":  "pass",
+                        "infverif_u":  "pass",
+                        "inf2cat":  "pass",
+                        "test_signed":  "pass (throwaway ephemeral cert)",
+                        "signtool_verify":  "pass (cat, bin, cat+bin /v /pa)",
+                        "cert_thumb":  "F71FFE579422DD6A9D8A01D4E4EE93BD0625F9C7",
+                        "error":  ""
+                    }
+                ]
+}

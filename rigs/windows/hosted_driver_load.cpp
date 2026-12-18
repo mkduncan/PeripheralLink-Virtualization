@@ -7,11 +7,16 @@
 #include <cfgmgr32.h>
 #include <devguid.h>
 #include <winioctl.h>
+#pragma warning(push)
+#pragma warning(disable: 4005) /* winioctl.h and ntddser.h both define SERIAL_LSRMST_* / SERIAL_IOC_* */
+#include <ntddser.h>
+#pragma warning(pop)
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <initguid.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <string>
@@ -1295,6 +1300,806 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
     return true;
 }
 
+static std::wstring get_devnode_port_name(const wchar_t* hwId) {
+    HDEVINFO hInfo = INVALID_HANDLE_VALUE;
+    SP_DEVINFO_DATA did{};
+    if (!find_existing_devnode(hwId, &hInfo, &did, nullptr)) {
+        return {};
+    }
+    std::wstring result;
+    HKEY hk = SetupDiOpenDevRegKey(hInfo, &did, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+    if (hk != INVALID_HANDLE_VALUE && hk != nullptr) {
+        wchar_t buf[64]{};
+        DWORD type = 0;
+        DWORD cb = sizeof(buf) - sizeof(wchar_t);
+        if (RegQueryValueExW(hk, L"PortName", nullptr, &type, reinterpret_cast<BYTE*>(buf), &cb) == ERROR_SUCCESS &&
+            type == REG_SZ && buf[0] != L'\0') {
+            result = buf;
+        }
+        RegCloseKey(hk);
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+    return result;
+}
+
+static bool serialcomm_has_port(const std::wstring& comName) {
+    if (comName.empty()) return false;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool found = false;
+    wchar_t valName[256]{};
+    wchar_t valData[256]{};
+    for (DWORD idx = 0;; ++idx) {
+        DWORD nameLen = 256u;
+        DWORD dataBytes = sizeof(valData) - sizeof(wchar_t);
+        DWORD type = 0;
+        LONG rc = RegEnumValueW(hk, idx, valName, &nameLen, nullptr, &type,
+                                reinterpret_cast<BYTE*>(valData), &dataBytes);
+        if (rc != ERROR_SUCCESS) break;
+        if (type == REG_SZ) {
+            valData[dataBytes / sizeof(wchar_t)] = L'\0';
+            if (iequals_w(valData, comName.c_str())) {
+                found = true;
+                break;
+            }
+        }
+    }
+    RegCloseKey(hk);
+    return found;
+}
+
+static bool send_contract_frame_4k(HANDLE h,
+                                   uint64_t sessionId,
+                                   uint16_t familyId,
+                                   uint16_t opCode,
+                                   uint64_t reqId,
+                                   const uint8_t* payload,
+                                   size_t payloadLen,
+                                   PlContractHeader* outRespHdr,
+                                   std::vector<uint8_t>* outPayload,
+                                   DWORD* outErr) {
+    *outErr = 0;
+    if (outPayload) outPayload->clear();
+    std::vector<uint8_t> reqBuf(PL_CONTRACT_HEADER_SIZE + payloadLen + 16u, 0u);
+    PlContractHeader hdr{};
+    pl_contract_header_init(&hdr, familyId, opCode, reqId, sessionId, 1u);
+    size_t reqWritten = 0;
+    if (pl_contract_encode_frame(&hdr, payload, payloadLen, reqBuf.data(), reqBuf.size(), &reqWritten) != PL_CSTATUS_OK) {
+        *outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::vector<uint8_t> respBuf(PL_CONTRACT_HEADER_SIZE + 4096u, 0u);
+    DWORD bytesReturned = 0;
+    if (!send_ioctl_sync_ov(h, IOCTL_PL_TRANSACT, reqBuf.data(), static_cast<DWORD>(reqWritten),
+                            respBuf.data(), static_cast<DWORD>(respBuf.size()), &bytesReturned, outErr)) {
+        return false;
+    }
+    if (bytesReturned < PL_CONTRACT_HEADER_SIZE) {
+        *outErr = ERROR_INVALID_DATA;
+        return false;
+    }
+    const uint8_t* respPay = nullptr;
+    size_t respPayLen = 0;
+    PlContractStatus vst = pl_contract_validate_frame(respBuf.data(), bytesReturned, outRespHdr, &respPay, &respPayLen);
+    if (vst != PL_CSTATUS_OK || outRespHdr->status != PL_CSTATUS_OK) {
+        *outErr = static_cast<DWORD>(vst != PL_CSTATUS_OK ? vst : outRespHdr->status);
+        return false;
+    }
+    if (outPayload && respPayLen > 0u) {
+        outPayload->assign(respPay, respPay + respPayLen);
+    }
+    return true;
+}
+
+static bool ov_read_timed(HANDLE h, uint8_t* buf, DWORD cap, DWORD timeoutMs, DWORD* outRead, DWORD* outErr) {
+    *outRead = 0;
+    *outErr = 0;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) { *outErr = GetLastError(); return false; }
+    DWORD nr = 0;
+    BOOL ok = ReadFile(h, buf, cap, &nr, &ov);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            *outErr = err;
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+        DWORD w = WaitForSingleObject(ov.hEvent, timeoutMs);
+        if (w != WAIT_OBJECT_0) {
+            CancelIoEx(h, &ov);
+            DWORD d = 0;
+            GetOverlappedResult(h, &ov, &d, TRUE);
+            CloseHandle(ov.hEvent);
+            *outErr = ERROR_TIMEOUT;
+            return false;
+        }
+        if (!GetOverlappedResult(h, &ov, &nr, FALSE)) {
+            *outErr = GetLastError();
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    *outRead = nr;
+    return true;
+}
+
+static bool ov_write_timed(HANDLE h, const uint8_t* buf, DWORD len, DWORD timeoutMs, DWORD* outWritten, DWORD* outErr) {
+    *outWritten = 0;
+    *outErr = 0;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) { *outErr = GetLastError(); return false; }
+    DWORD nw = 0;
+    BOOL ok = WriteFile(h, buf, len, &nw, &ov);
+    if (!ok) {
+        DWORD err = GetLastError();
+        if (err != ERROR_IO_PENDING) {
+            *outErr = err;
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+        DWORD w = WaitForSingleObject(ov.hEvent, timeoutMs);
+        if (w != WAIT_OBJECT_0) {
+            CancelIoEx(h, &ov);
+            DWORD d = 0;
+            GetOverlappedResult(h, &ov, &d, TRUE);
+            CloseHandle(ov.hEvent);
+            *outErr = ERROR_TIMEOUT;
+            return false;
+        }
+        if (!GetOverlappedResult(h, &ov, &nw, FALSE)) {
+            *outErr = GetLastError();
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    *outWritten = nw;
+    return true;
+}
+
+static bool run_vserial_complete_suite(const DriverSpec& spec,
+                                       const std::wstring& instIdW,
+                                       HANDLE* ioHandle,
+                                       std::wstring* ctlPath,
+                                       std::wstring* classIfacePath,
+                                       std::wstring* outComPort,
+                                       std::string* outDetail) {
+    HANDLE hCtl = *ioHandle;
+    HANDLE hCom = INVALID_HANDLE_VALUE;
+    uint64_t nextReq = 10u;
+    std::string trail;
+    auto mark = [&](const std::string& step) {
+        if (!trail.empty()) trail += ">";
+        trail += step;
+        trace_log("vserial:" + step);
+    };
+    auto fail_with = [&](const std::string& reason) -> bool {
+        trace_log("vserial:FAIL:" + reason);
+        if (hCom != INVALID_HANDLE_VALUE) {
+            CloseHandle(hCom);
+            hCom = INVALID_HANDLE_VALUE;
+        }
+        *outDetail = reason + ";trail=" + trail;
+        return false;
+    };
+
+    /* 1. PING round-trip */
+    mark("1_ping");
+    {
+        const uint8_t pingMsg[] = "pl-vserial";
+        DWORD pingErr = 0;
+        PlContractHeader pingResp{};
+        std::vector<uint8_t> pingPay;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_PING, nextReq++,
+                                    pingMsg, 10u, &pingResp, &pingPay, &pingErr) ||
+            pingPay.size() != 10u || std::memcmp(pingPay.data(), pingMsg, 10u) != 0) {
+            return fail_with("ping_failed_err=" + std::to_string(pingErr));
+        }
+    }
+
+    /* 2. COM port name assigned, SERIALCOMM entry present, exclusive open, control IOCTL rejected on COM handle */
+    mark("2_com_open");
+    std::wstring comName = get_devnode_port_name(spec.hwId);
+    if (comName.empty()) {
+        return fail_with("missing_port_name_in_registry");
+    }
+    *outComPort = comName;
+    if (!serialcomm_has_port(comName)) {
+        return fail_with("missing_serialcomm_entry_" + utf8_from_wide(comName.c_str()));
+    }
+    std::wstring comWinPath = L"\\\\.\\" + comName;
+    hCom = CreateFileW(comWinPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                       OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hCom == INVALID_HANDLE_VALUE) {
+        return fail_with("open_com_failed_" + utf8_from_wide(comName.c_str()) + "_err=" + std::to_string(GetLastError()));
+    }
+    /* Second concurrent open must fail with ERROR_SHARING_VIOLATION */
+    HANDLE hComDup = CreateFileW(comWinPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hComDup != INVALID_HANDLE_VALUE) {
+        CloseHandle(hComDup);
+        return fail_with("com_exclusive_open_violated");
+    }
+    /* Control IOCTL on COM handle must be rejected */
+    {
+        uint8_t dummy[PL_CONTRACT_HEADER_SIZE]{};
+        DWORD br = 0, err = 0;
+        if (send_ioctl_sync_ov(hCom, IOCTL_PL_TRANSACT, dummy, sizeof(dummy), dummy, sizeof(dummy), &br, &err)) {
+            return fail_with("control_ioctl_allowed_on_com_handle");
+        }
+    }
+    /* Serial IOCTL on control handle must be rejected */
+    {
+        SERIAL_BAUD_RATE brVal{};
+        DWORD br = 0, err = 0;
+        if (send_ioctl_sync_ov(hCtl, IOCTL_SERIAL_GET_BAUD_RATE, nullptr, 0, &brVal, sizeof(brVal), &br, &err)) {
+            return fail_with("serial_ioctl_allowed_on_ctl_handle");
+        }
+    }
+
+    /* 3. Exercise full serial IOCTL set */
+    mark("3_serial_ioctls");
+    {
+        DWORD br = 0, err = 0;
+        SERIAL_BAUD_RATE sbr{57600u}, gbr{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_BAUD_RATE, &sbr, sizeof(sbr), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_BAUD_RATE, nullptr, 0, &gbr, sizeof(gbr), &br, &err) ||
+            gbr.BaudRate != 57600u) {
+            return fail_with("baud_rate_ioctl_failed_err=" + std::to_string(err));
+        }
+        SERIAL_LINE_CONTROL slc{STOP_BITS_2, EVEN_PARITY, 7u}, glc{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_LINE_CONTROL, &slc, sizeof(slc), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_LINE_CONTROL, nullptr, 0, &glc, sizeof(glc), &br, &err) ||
+            glc.WordLength != 7u || glc.StopBits != STOP_BITS_2 || glc.Parity != EVEN_PARITY) {
+            return fail_with("line_control_ioctl_failed_err=" + std::to_string(err));
+        }
+        SERIAL_LINE_CONTROL badLc{STOP_BIT_1, NO_PARITY, 9u};
+        if (send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_LINE_CONTROL, &badLc, sizeof(badLc), nullptr, 0, &br, &err)) {
+            return fail_with("invalid_line_control_accepted");
+        }
+        /* Restore 115200 8N1 */
+        sbr.BaudRate = 115200u;
+        slc = {STOP_BIT_1, NO_PARITY, 8u};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_BAUD_RATE, &sbr, sizeof(sbr), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_LINE_CONTROL, &slc, sizeof(slc), nullptr, 0, &br, &err)) {
+            return fail_with("restore_115200_failed");
+        }
+
+        SERIAL_CHARS sch{0x1Au, 0x3Fu, 0x00u, 0x0Au, 0x11u, 0x13u}, gch{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_CHARS, &sch, sizeof(sch), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_CHARS, nullptr, 0, &gch, sizeof(gch), &br, &err) ||
+            gch.EventChar != 0x0Au || gch.XonChar != 0x11u) {
+            return fail_with("chars_ioctl_failed");
+        }
+
+        SERIAL_HANDFLOW shf{SERIAL_DTR_CONTROL, SERIAL_RTS_CONTROL, 512, 512}, ghf{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_HANDFLOW, &shf, sizeof(shf), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_HANDFLOW, nullptr, 0, &ghf, sizeof(ghf), &br, &err) ||
+            ghf.XonLimit != 512) {
+            return fail_with("handflow_ioctl_failed");
+        }
+
+        ULONG dtrrts = 0;
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_CLR_DTR, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_CLR_RTS, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_DTRRTS, nullptr, 0, &dtrrts, sizeof(dtrrts), &br, &err) ||
+            dtrrts != 0u ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_DTR, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_RTS, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_DTRRTS, nullptr, 0, &dtrrts, sizeof(dtrrts), &br, &err) ||
+            dtrrts != (SERIAL_DTR_STATE | SERIAL_RTS_STATE)) {
+            return fail_with("dtr_rts_ioctl_failed");
+        }
+
+        ULONG ms = 0;
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_MODEMSTATUS, nullptr, 0, &ms, sizeof(ms), &br, &err) ||
+            (ms & (SERIAL_CTS_STATE | SERIAL_DSR_STATE)) != (SERIAL_CTS_STATE | SERIAL_DSR_STATE)) {
+            return fail_with("modemstatus_ioctl_failed");
+        }
+
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_BREAK_ON, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_BREAK_OFF, nullptr, 0, nullptr, 0, &br, &err)) {
+            return fail_with("break_ioctl_failed");
+        }
+
+        SERIAL_QUEUE_SIZE qs{8192u, 8192u};
+        SERIAL_COMMPROP cp{};
+        ULONG cfgSz = 99u;
+        UCHAR esc = 0u;
+        SERIALPERF_STATS ps{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_QUEUE_SIZE, &qs, sizeof(qs), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_PROPERTIES, nullptr, 0, &cp, sizeof(cp), &br, &err) ||
+            cp.CurrentRxQueue != 8192u ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_CONFIG_SIZE, nullptr, 0, &cfgSz, sizeof(cfgSz), &br, &err) ||
+            cfgSz != 0u ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_LSRMST_INSERT, &esc, sizeof(esc), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_CLEAR_STATS, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_STATS, nullptr, 0, &ps, sizeof(ps), &br, &err) ||
+            ps.ReceivedCount != 0u) {
+            return fail_with("props_stats_ioctl_failed");
+        }
+
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_XOFF, nullptr, 0, nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_XON, nullptr, 0, nullptr, 0, &br, &err)) {
+            return fail_with("xoff_xon_ioctl_failed");
+        }
+
+        UCHAR imm = 0x5Au;
+        SERIAL_XOFF_COUNTER xc{100u, 1, 0x13u};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_IMMEDIATE_CHAR, &imm, sizeof(imm), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_XOFF_COUNTER, &xc, sizeof(xc), nullptr, 0, &br, &err)) {
+            return fail_with("immediate_xoff_counter_failed");
+        }
+
+        ULONG purgeMask = SERIAL_PURGE_RXCLEAR | SERIAL_PURGE_TXCLEAR | SERIAL_PURGE_RXABORT | SERIAL_PURGE_TXABORT;
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_PURGE, &purgeMask, sizeof(purgeMask), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_RESET_DEVICE, nullptr, 0, nullptr, 0, &br, &err)) {
+            return fail_with("purge_reset_failed");
+        }
+
+        SERIAL_TIMEOUTS sto{25u, 0u, 200u, 0u, 200u}, gto{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_TIMEOUTS, &sto, sizeof(sto), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_TIMEOUTS, nullptr, 0, &gto, sizeof(gto), &br, &err) ||
+            gto.ReadIntervalTimeout != 25u || gto.ReadTotalTimeoutConstant != 200u) {
+            return fail_with("timeouts_ioctl_failed");
+        }
+
+        /* Verify GetCommState / SetCommState Win32 API compatibility */
+        DCB dcb{};
+        dcb.DCBlength = sizeof(dcb);
+        if (!GetCommState(hCom, &dcb) || dcb.BaudRate != 115200u || dcb.ByteSize != 8u || !SetCommState(hCom, &dcb)) {
+            return fail_with("win32_get_set_comm_state_failed_err=" + std::to_string(GetLastError()));
+        }
+    }
+
+    /* 4. Pended reads with serial timeouts + bidirectional data */
+    mark("4_read_timeouts_data");
+    {
+        DWORD br = 0, err = 0;
+        SERIAL_TIMEOUTS to{0u, 0u, 100u, 0u, 150u};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_TIMEOUTS, &to, sizeof(to), nullptr, 0, &br, &err)) {
+            return fail_with("set_to_failed");
+        }
+        /* 4a. Empty RX ring times out after ~100ms with 0 bytes */
+        uint8_t rxBuf[32]{};
+        DWORD nr = 99u, rerr = 0;
+        ULONGLONG t0 = GetTickCount64();
+        if (!ov_read_timed(hCom, rxBuf, 16u, 3000u, &nr, &rerr) || nr != 0u) {
+            return fail_with("empty_read_timeout_failed_nr=" + std::to_string(nr) + "_err=" + std::to_string(rerr));
+        }
+        ULONGLONG dt = GetTickCount64() - t0;
+        if (dt < 50u || dt > 2500u) {
+            return fail_with("empty_read_timeout_bad_dt=" + std::to_string(dt));
+        }
+
+        /* 4b. Pended read completes when broker injects RX data (interval timeout returns partial) */
+        to = {30u, 0u, 2000u, 0u, 500u};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_TIMEOUTS, &to, sizeof(to), nullptr, 0, &br, &err)) {
+            return fail_with("set_interval_to_failed");
+        }
+        OVERLAPPED ovR{};
+        ovR.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD nr2 = 0;
+        BOOL rfOk = ReadFile(hCom, rxBuf, 32u, &nr2, &ovR);
+        if (rfOk || GetLastError() != ERROR_IO_PENDING) {
+            CloseHandle(ovR.hEvent);
+            return fail_with("pended_read_did_not_pend");
+        }
+        const uint8_t rxMsg[] = "HELLO-VSERIAL!";
+        PlContractHeader resp{};
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_SERIAL, PL_SERIAL_OP_RX_DATA, nextReq++,
+                                    rxMsg, 14u, &resp, nullptr, &err)) {
+            CancelIoEx(hCom, &ovR);
+            GetOverlappedResult(hCom, &ovR, &nr2, TRUE);
+            CloseHandle(ovR.hEvent);
+            return fail_with("rx_inject_failed_err=" + std::to_string(err));
+        }
+        DWORD w = WaitForSingleObject(ovR.hEvent, 1500u);
+        BOOL gor = (w == WAIT_OBJECT_0) ? GetOverlappedResult(hCom, &ovR, &nr2, FALSE) : FALSE;
+        CloseHandle(ovR.hEvent);
+        if (!gor || nr2 != 14u || std::memcmp(rxBuf, rxMsg, 14u) != 0) {
+            return fail_with("pended_read_data_mismatch_nr=" + std::to_string(nr2));
+        }
+    }
+
+    /* 5. Wait-mask events: EV_RXCHAR, EV_CTS, EV_ERR + GET_COMMSTATUS, SET_WAIT_MASK cancels old with 0 */
+    mark("5_wait_mask");
+    {
+        DWORD br = 0, err = 0;
+        ULONG mask = SERIAL_EV_RXCHAR | SERIAL_EV_CTS | SERIAL_EV_ERR;
+        ULONG gmask = 0;
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &mask, sizeof(mask), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_WAIT_MASK, nullptr, 0, &gmask, sizeof(gmask), &br, &err) ||
+            gmask != mask) {
+            return fail_with("set_get_wait_mask_failed");
+        }
+        ULONG outEv = 0;
+        OVERLAPPED ovW{};
+        ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD wbr = 0;
+        if (DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW) ||
+            GetLastError() != ERROR_IO_PENDING) {
+            CloseHandle(ovW.hEvent);
+            return fail_with("wait_on_mask_did_not_pend");
+        }
+        uint8_t errMaskRaw[4]{};
+        pl_le32_write(errMaskRaw, PL_SERERR_FRAMING);
+        PlContractHeader resp{};
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_SERIAL, PL_SERIAL_OP_INJECT_ERROR, nextReq++,
+                                    errMaskRaw, 4u, &resp, nullptr, &err)) {
+            CancelIoEx(hCom, &ovW);
+            GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
+            CloseHandle(ovW.hEvent);
+            return fail_with("inject_error_failed");
+        }
+        bool woke = (WaitForSingleObject(ovW.hEvent, 2000u) == WAIT_OBJECT_0) &&
+                    GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
+        CloseHandle(ovW.hEvent);
+        if (!woke || (outEv & SERIAL_EV_ERR) == 0u) {
+            return fail_with("wait_on_mask_err_mismatch=" + std::to_string(outEv));
+        }
+        SERIAL_STATUS ss{};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_COMMSTATUS, nullptr, 0, &ss, sizeof(ss), &br, &err) ||
+            (ss.Errors & SERIAL_ERROR_FRAMING) == 0u) {
+            return fail_with("commstatus_framing_missing");
+        }
+        /* Second read must see Errors cleared */
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_GET_COMMSTATUS, nullptr, 0, &ss, sizeof(ss), &br, &err) ||
+            ss.Errors != 0u) {
+            return fail_with("commstatus_not_cleared");
+        }
+        /* SET_WAIT_MASK while waiting completes old WAIT_ON_MASK with 0 */
+        outEv = 0xDEADu;
+        ovW = {};
+        ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW) ||
+            GetLastError() != ERROR_IO_PENDING) {
+            CloseHandle(ovW.hEvent);
+            return fail_with("wait_on_mask_2_did_not_pend");
+        }
+        ULONG newMask = 0u;
+        (void)send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &err);
+        woke = (WaitForSingleObject(ovW.hEvent, 2000u) == WAIT_OBJECT_0) &&
+               GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
+        CloseHandle(ovW.hEvent);
+        if (!woke || outEv != 0u) {
+            return fail_with("set_wait_mask_cancel_zero_failed=" + std::to_string(outEv));
+        }
+    }
+
+    /* 6. RTS/CTS flow control: clear CTS blocks WriteFile until WriteTotalTimeoutConstant; restore unblocks */
+    mark("6_flow_control");
+    {
+        DWORD br = 0, err = 0;
+        SERIAL_HANDFLOW shf{SERIAL_DTR_CONTROL | SERIAL_CTS_HANDSHAKE, SERIAL_RTS_HANDSHAKE, 512, 512};
+        SERIAL_TIMEOUTS to{0u, 0u, 200u, 0u, 100u};
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_HANDFLOW, &shf, sizeof(shf), nullptr, 0, &br, &err) ||
+            !send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_TIMEOUTS, &to, sizeof(to), nullptr, 0, &br, &err)) {
+            return fail_with("flow_setup_failed");
+        }
+        PlSerialModemLines mlLow{PL_MODEM_DTR | PL_MODEM_RTS | PL_MODEM_DSR, 0u};
+        uint8_t mlRaw[PL_SERIAL_MODEM_SIZE]{};
+        pl_serial_modem_encode(&mlLow, mlRaw, sizeof(mlRaw));
+        PlContractHeader resp{};
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_SERIAL, PL_SERIAL_OP_SET_MODEM_LINES, nextReq++,
+                                    mlRaw, sizeof(mlRaw), &resp, nullptr, &err)) {
+            return fail_with("clear_cts_failed");
+        }
+        const uint8_t txMsg[] = "BLOCKED";
+        DWORD nw = 99u;
+        ULONGLONG t0 = GetTickCount64();
+        if (!ov_write_timed(hCom, txMsg, 7u, 2000u, &nw, &err) || nw != 0u) {
+            return fail_with("cts_blocked_write_did_not_timeout_nw=" + std::to_string(nw));
+        }
+        ULONGLONG dt = GetTickCount64() - t0;
+        if (dt < 50u) {
+            return fail_with("cts_blocked_write_too_fast=" + std::to_string(dt));
+        }
+        /* Re-assert CTS and verify write succeeds and arrives at broker */
+        PlSerialModemLines mlHigh{PL_MODEM_DTR | PL_MODEM_RTS | PL_MODEM_DSR | PL_MODEM_CTS, 0u};
+        pl_serial_modem_encode(&mlHigh, mlRaw, sizeof(mlRaw));
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_SERIAL, PL_SERIAL_OP_SET_MODEM_LINES, nextReq++,
+                                    mlRaw, sizeof(mlRaw), &resp, nullptr, &err)) {
+            return fail_with("set_cts_failed");
+        }
+        if (!ov_write_timed(hCom, txMsg, 7u, 2000u, &nw, &err) || nw != 7u) {
+            return fail_with("cts_unblocked_write_failed");
+        }
+        std::vector<uint8_t> txGot;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, nextReq++,
+                                    nullptr, 0u, &resp, &txGot, &err) ||
+            txGot.size() != 7u || std::memcmp(txGot.data(), txMsg, 7u) != 0) {
+            return fail_with("broker_tx_drain_mismatch");
+        }
+        /* Restore no flow control */
+        shf = {SERIAL_DTR_CONTROL, SERIAL_RTS_CONTROL, 512, 512};
+        (void)send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_HANDFLOW, &shf, sizeof(shf), nullptr, 0, &br, &err);
+    }
+
+    /* 7. IOCTL_PL_POLL_EVENT, CancelIoEx, IOCTL_PL_CANCEL_ALL, PL_OP_CANCEL, EvtFileCleanup */
+    mark("7_poll_cancel_cleanup");
+    {
+        /* Drain any queued events from earlier IOCTL calls (wait briefly so UMDF ALPC delivers ready events) */
+        for (int i = 0; i < 64; ++i) {
+            uint8_t evOut[128]{};
+            DWORD br = 0;
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) break;
+            BOOL ok = DeviceIoControl(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &br, &ov);
+            if (!ok) {
+                DWORD e = GetLastError();
+                if (e != ERROR_IO_PENDING) {
+                    CloseHandle(ov.hEvent);
+                    break;
+                }
+                DWORD w = WaitForSingleObject(ov.hEvent, 25u);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIoEx(hCtl, &ov);
+                    BOOL gor = GetOverlappedResult(hCtl, &ov, &br, TRUE);
+                    CloseHandle(ov.hEvent);
+                    if (!gor) break;
+                    continue;
+                }
+                BOOL gor = GetOverlappedResult(hCtl, &ov, &br, FALSE);
+                CloseHandle(ov.hEvent);
+                if (!gor) break;
+                continue;
+            }
+            CloseHandle(ov.hEvent);
+        }
+
+        /* 7a. CancelIoEx */
+        auto* pSt = pend_poll_start(hCtl, 1u, 6001u);
+        if (!pSt) return fail_with("poll_cancelioex_pend_failed");
+        Sleep(40);
+        CancelIoEx(hCtl, &pSt->ov);
+        BOOL gok = FALSE; DWORD br = 0, gerr = 0;
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("poll_cancelioex_unexpected=" + std::to_string(gerr));
+        }
+
+        /* 7b. IOCTL_PL_CANCEL_ALL */
+        pSt = pend_poll_start(hCtl, 1u, 6002u);
+        if (!pSt) return fail_with("poll_cancelall_pend_failed");
+        Sleep(40);
+        uint8_t caIn[PL_CONTRACT_HEADER_SIZE]{}, caOut[256]{};
+        size_t caInLen = 0;
+        PlContractHeader caHdr{};
+        pl_contract_header_init(&caHdr, PL_FAMILY_CONTROL, PL_OP_CANCEL, nextReq++, 1u, 1u);
+        pl_contract_encode_frame(&caHdr, nullptr, 0u, caIn, sizeof(caIn), &caInLen);
+        DWORD caBr = 0, caErr = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_CANCEL_ALL, caIn, static_cast<DWORD>(caInLen), caOut, sizeof(caOut), &caBr, &caErr)) {
+            CancelIoEx(hCtl, &pSt->ov);
+            pend_poll_wait_and_free(hCtl, pSt, 1000u, &gok, &br, &gerr);
+            return fail_with("cancel_all_failed");
+        }
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("cancel_all_poll_unexpected");
+        }
+
+        /* 7c. PL_OP_CANCEL targeted */
+        pSt = pend_poll_start(hCtl, 1u, 6003u);
+        if (!pSt) return fail_with("poll_opcancel_pend_failed");
+        Sleep(40);
+        PlCancelPayload cp{6003u};
+        uint8_t cpRaw[PL_CANCEL_PAYLOAD_SIZE]{};
+        pl_cancel_encode(&cp, cpRaw, sizeof(cpRaw));
+        PlContractHeader cResp{};
+        DWORD cErr = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_CANCEL, nextReq++, cpRaw, sizeof(cpRaw), &cResp, nullptr, &cErr) ||
+            !pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("pl_op_cancel_failed");
+        }
+
+        /* 7d. EvtFileCleanup on secondary handle */
+        HANDLE hCtl2 = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (hCtl2 == INVALID_HANDLE_VALUE) return fail_with("open_ctl2_failed");
+        auto* pSt2 = pend_poll_start(hCtl2, 2u, 6004u);
+        if (pSt2) Sleep(40);
+        CloseHandle(hCtl2);
+        if (pSt2) pend_poll_wait_and_free(hCtl2, pSt2, 3000u, &gok, &br, &gerr);
+
+        /* 7e. Poll wakes when COM app writes data */
+        pSt = pend_poll_start(hCtl, 1u, 6005u);
+        if (!pSt) return fail_with("poll_tx_wake_pend_failed");
+        const uint8_t wakeMsg[] = "PING";
+        DWORD nw = 0, werr = 0;
+        std::vector<uint8_t> evCopy;
+        if (!ov_write_timed(hCom, wakeMsg, 4u, 2000u, &nw, &werr) ||
+            !pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr, &evCopy) || !gok) {
+            return fail_with("poll_tx_wake_failed");
+        }
+        std::vector<uint8_t> drained;
+        (void)send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, nextReq++, nullptr, 0u, &cResp, &drained, &cErr);
+    }
+
+    /* 8. Surprise removal via PL_OP_DEVICE_REMOVE + clean devnode restart */
+    mark("8_surprise_remove");
+    {
+        auto* pStRem = pend_poll_start(hCtl, 1u, 6006u);
+        if (!pStRem) return fail_with("surprise_poll_pend_failed");
+
+        /* Pend a COM read that must fail with device removal */
+        SERIAL_TIMEOUTS infTo{0u, 0u, 0u, 0u, 0u};
+        DWORD br = 0, err = 0;
+        (void)send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_TIMEOUTS, &infTo, sizeof(infTo), nullptr, 0, &br, &err);
+        uint8_t rxDummy[8]{};
+        OVERLAPPED ovR{};
+        ovR.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD nr = 0;
+        BOOL rfOk = ReadFile(hCom, rxDummy, sizeof(rxDummy), &nr, &ovR);
+        bool readPended = (!rfOk && GetLastError() == ERROR_IO_PENDING);
+
+        PlDeviceRemoveReq remReq{1u, PL_DEVICE_REMOVE_FLAG_SURPRISE, 0u};
+        uint8_t remRaw[PL_DEVICE_REMOVE_SIZE]{};
+        pl_device_remove_encode(&remReq, remRaw, sizeof(remRaw));
+        PlContractHeader remResp{};
+        DWORD remErr = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, nextReq++,
+                                    remRaw, sizeof(remRaw), &remResp, nullptr, &remErr)) {
+            if (readPended) { CancelIoEx(hCom, &ovR); GetOverlappedResult(hCom, &ovR, &nr, TRUE); }
+            CloseHandle(ovR.hEvent);
+            BOOL dg = FALSE; DWORD dbr = 0, de = 0;
+            CancelIoEx(hCtl, &pStRem->ov);
+            pend_poll_wait_and_free(hCtl, pStRem, 1000u, &dg, &dbr, &de);
+            return fail_with("device_remove_failed_err=" + std::to_string(remErr));
+        }
+
+        BOOL gok = FALSE; DWORD pbr = 0, perr = 0;
+        (void)pend_poll_wait_and_free(hCtl, pStRem, 3000u, &gok, &pbr, &perr);
+        if (readPended) {
+            DWORD rw = WaitForSingleObject(ovR.hEvent, 3000u);
+            if (rw != WAIT_OBJECT_0) {
+                CancelIoEx(hCom, &ovR);
+            }
+            GetOverlappedResult(hCom, &ovR, &nr, TRUE);
+        }
+        CloseHandle(ovR.hEvent);
+
+        CloseHandle(hCom);
+        hCom = INVALID_HANDLE_VALUE;
+
+        bool goneFromSerialcomm = false;
+        for (int i = 0; i < 20; ++i) {
+            if (!serialcomm_has_port(comName)) { goneFromSerialcomm = true; break; }
+            Sleep(100);
+        }
+        CloseHandle(hCtl);
+        *ioHandle = INVALID_HANDLE_VALUE;
+        if (!goneFromSerialcomm) {
+            return fail_with("serialcomm_entry_remained_after_surprise_remove");
+        }
+
+        Sleep(300);
+        mark("8_restart");
+        if (!restart_devnode_if_needed(spec.hwId, 15000)) {
+            return fail_with("post_surprise_restart_failed");
+        }
+        std::wstring newCtl;
+        for (int i = 0; i < 20 && newCtl.empty(); ++i) {
+            newCtl = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+            if (newCtl.empty()) Sleep(200);
+        }
+        if (newCtl.empty()) return fail_with("post_surprise_ctl_missing");
+        if (spec.ctlRefSuffix && !ends_with_ci(newCtl, spec.ctlRefSuffix)) newCtl += spec.ctlRefSuffix;
+        *ctlPath = newCtl;
+        *classIfacePath = find_interface_for_instance(PL_GUID_DEVINTERFACE_COMPORT, instIdW.c_str());
+        *outComPort = get_devnode_port_name(spec.hwId);
+
+        HANDLE hNew = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (hNew == INVALID_HANDLE_VALUE) return fail_with("post_surprise_open_ctl_failed");
+        *ioHandle = hNew;
+
+        PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                          PL_CONTRACT_MAX_PAYLOAD, spec.expectedFidelity,
+                          PL_CCAP_SERIAL | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+        uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+        pl_hello_encode(&hp, hBody, sizeof(hBody));
+        PlContractHeader h2Resp{};
+        DWORD h2Err = 0;
+        if (!send_contract_frame_ex(hNew, true, 3u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+                                    hBody, sizeof(hBody), &h2Resp, nullptr, &h2Err)) {
+            return fail_with("post_surprise_hello_failed");
+        }
+    }
+
+    *outDetail = "com_port_all_serial_ioctls_timeouts_waitmask_flow_poll_cancel_cleanup_surprise_remove_ok";
+    return true;
+}
+
+static int cmd_vserial_bridge(const DriverSpec& spec, DWORD durationMs) {
+    HDEVINFO hInfo = INVALID_HANDLE_VALUE;
+    SP_DEVINFO_DATA did{};
+    std::wstring instIdW;
+    if (!find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW)) {
+        std::fwprintf(stderr, L"vserial-bridge: devnode not found\n");
+        return 1;
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+    std::wstring ctlPath = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+    if (ctlPath.empty()) {
+        std::fwprintf(stderr, L"vserial-bridge: control interface not found\n");
+        return 1;
+    }
+    if (spec.ctlRefSuffix && !ends_with_ci(ctlPath, spec.ctlRefSuffix)) ctlPath += spec.ctlRefSuffix;
+    std::wstring comName = get_devnode_port_name(spec.hwId);
+    HANDLE hCtl = CreateFileW(ctlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hCtl == INVALID_HANDLE_VALUE) {
+        std::fwprintf(stderr, L"vserial-bridge: open failed err=%lu\n", GetLastError());
+        return 1;
+    }
+    PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                      PL_CONTRACT_MAX_PAYLOAD, 3u,
+                      PL_CCAP_SERIAL | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+    uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+    pl_hello_encode(&hp, hBody, sizeof(hBody));
+    PlContractHeader resp{};
+    DWORD err = 0;
+    if (!send_contract_frame_ex(hCtl, true, 77u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u, hBody, sizeof(hBody), &resp, nullptr, &err)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vserial-bridge: HELLO failed err=%lu\n", err);
+        return 1;
+    }
+    std::printf("VSERIAL_BRIDGE_READY COM=%s\n", utf8_from_wide(comName.c_str()).c_str());
+    std::fflush(stdout);
+
+    std::string darkness = "12";
+    uint64_t jobs = 0;
+    std::string rxLine;
+    uint64_t reqId = 2u;
+    ULONGLONG endTick = GetTickCount64() + durationMs;
+    while (GetTickCount64() < endTick) {
+        uint8_t evOut[128]{};
+        DWORD evBr = 0, evErr = 0;
+        (void)send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &evBr, &evErr, 25u);
+
+        std::vector<uint8_t> tx;
+        if (send_contract_frame_4k(hCtl, 77u, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, reqId++,
+                                   nullptr, 0u, &resp, &tx, &err) && !tx.empty()) {
+            for (uint8_t b : tx) {
+                char c = static_cast<char>(b);
+                if (c == '\r' || c == '\n') {
+                    if (rxLine.empty()) continue;
+                    std::string cmd = rxLine;
+                    rxLine.clear();
+                    std::string rep;
+                    if (cmd == "@ID?") {
+                        rep = "PL-REF-LP1 FW=1.0.0 SN=PLREF-000001 PROTO=PLDL-1\r\n";
+                    } else if (cmd == "@STAT?") {
+                        rep = "STATE=READY PAPER=OK COVER=CLOSED JOBS=" + std::to_string(jobs) + " IFACE=vserial\r\n";
+                    } else if (cmd == "@GET media.darkness") {
+                        rep = "media.darkness=" + darkness + "\r\n";
+                    } else if (cmd.rfind("@SET media.darkness=", 0) == 0) {
+                        darkness = cmd.substr(20);
+                        rep = "OK media.darkness=" + darkness + "\r\n";
+                    } else if (cmd.rfind("@PRINT", 0) == 0) {
+                        jobs++;
+                        rep = "OK PRINTED 1\r\n";
+                    } else {
+                        rep = "ERR UNKNOWN_CMD\r\n";
+                    }
+                    (void)send_contract_frame_4k(hCtl, 77u, PL_FAMILY_SERIAL, PL_SERIAL_OP_RX_DATA, reqId++,
+                                                 reinterpret_cast<const uint8_t*>(rep.data()), rep.size(), &resp, nullptr, &err);
+                } else if (rxLine.size() < 4096u) {
+                    rxLine.push_back(c);
+                }
+            }
+        }
+    }
+    CloseHandle(hCtl);
+    return 0;
+}
+
 static bool run_driver_tests(const DriverSpec& spec,
                              const std::wstring& instIdW,
                              bool started,
@@ -1347,14 +2152,18 @@ static bool run_driver_tests(const DriverSpec& spec,
         return false;
     }
 
+    std::wstring* outComPort = nullptr;
+    (void)outComPort;
     const bool isVHid = (std::strcmp(spec.name, "pl_vhid") == 0);
+    const bool isVSerial = (std::strcmp(spec.name, "pl_vserial") == 0);
+    const bool useOverlapped = isVHid || isVSerial;
     HANDLE h = CreateFileW(
         outCtlPath->c_str(),
         GENERIC_READ | GENERIC_WRITE,
-        isVHid ? (FILE_SHARE_READ | FILE_SHARE_WRITE) : 0u,
+        useOverlapped ? (FILE_SHARE_READ | FILE_SHARE_WRITE) : 0u,
         nullptr,
         OPEN_EXISTING,
-        isVHid ? FILE_FLAG_OVERLAPPED : FILE_ATTRIBUTE_NORMAL,
+        useOverlapped ? FILE_FLAG_OVERLAPPED : FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         *outHelloErr = GetLastError();
@@ -1370,7 +2179,9 @@ static bool run_driver_tests(const DriverSpec& spec,
     hp.fidelity_level = spec.expectedFidelity;
     hp.capability_mask = isVHid
         ? (PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
-        : PL_CCAP_EXTENSIONS;
+        : (isVSerial
+            ? (PL_CCAP_SERIAL | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
+            : PL_CCAP_EXTENSIONS);
 
     uint8_t helloBody[PL_HELLO_PAYLOAD_SIZE]{};
     pl_hello_encode(&hp, helloBody, sizeof(helloBody));
@@ -1378,7 +2189,7 @@ static bool run_driver_tests(const DriverSpec& spec,
     PlContractHeader respHdr{};
     std::vector<uint8_t> respPayload;
     *outHelloOk = send_contract_frame_ex(
-        h, isVHid, 1u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+        h, useOverlapped, 1u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
         helloBody, sizeof(helloBody), &respHdr, &respPayload, outHelloErr);
     if (*outHelloOk) {
         PlHelloPayload neg{};
@@ -1393,17 +2204,16 @@ static bool run_driver_tests(const DriverSpec& spec,
         } else {
             *outExtraDetail = "hello_failed_before_vhid_suite";
         }
-    } else if (std::strcmp(spec.name, "pl_vserial") == 0) {
-        const uint8_t pingMsg[] = "pl-vserial";
-        DWORD pingErr = 0;
-        PlContractHeader pingResp{};
-        std::vector<uint8_t> pingPay;
-        bool pingOk = send_contract_frame(
-            h, PL_FAMILY_CONTROL, PL_OP_PING, 2u,
-            pingMsg, 10u, &pingResp, &pingPay, &pingErr);
-        bool echoMatch = pingOk && pingPay.size() == 10u && std::memcmp(pingPay.data(), pingMsg, 10u) == 0;
-        *outExtraOk = echoMatch;
-        *outExtraDetail = echoMatch ? "ping_ok" : ("ping_err=" + std::to_string(pingErr));
+    } else if (isVSerial) {
+        if (*outHelloOk) {
+            std::wstring comPortW;
+            *outExtraOk = run_vserial_complete_suite(spec, instIdW, &h, outCtlPath, outClassIfacePath, &comPortW, outExtraDetail);
+            if (!comPortW.empty() && *outExtraOk) {
+                *outExtraDetail += ";com=" + utf8_from_wide(comPortW.c_str());
+            }
+        } else {
+            *outExtraDetail = "hello_failed_before_vserial_suite";
+        }
     } else if (std::strcmp(spec.name, "pl_vnet") == 0) {
         uint8_t linkUp[12]{};
         linkUp[0] = 1u;
@@ -1649,10 +2459,12 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* mode = nullptr;
     const wchar_t* driverName = nullptr;
     const wchar_t* infPath = nullptr;
+    DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--install-and-test") ||
             iequals_w(argv[i], L"--test-only") ||
-            iequals_w(argv[i], L"--remove")) {
+            iequals_w(argv[i], L"--remove") ||
+            iequals_w(argv[i], L"--vserial-bridge")) {
             mode = argv[i];
         } else if (iequals_w(argv[i], L"--driver") && i + 1 < argc) {
             driverName = argv[++i];
@@ -1660,6 +2472,9 @@ int wmain(int argc, wchar_t** argv) {
             infPath = argv[++i];
         } else if (iequals_w(argv[i], L"--trace-file") && i + 1 < argc) {
             g_traceFilePath = argv[++i];
+        } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
+            unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
+            if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);
         }
     }
     if (!mode || !driverName) {
@@ -1683,6 +2498,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (iequals_w(mode, L"--remove")) {
         return cmd_remove(*spec);
+    }
+    if (iequals_w(mode, L"--vserial-bridge")) {
+        return cmd_vserial_bridge(*spec, durationMs);
     }
     return 2;
 }

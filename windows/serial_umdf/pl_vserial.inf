@@ -30,9 +30,9 @@ Needs = WUDFRD.NT.HW
 AddReg = PlVSerial_Security_AddReg
 
 [PlVSerial_Security_AddReg]
-; Restrictive SDDL: SYSTEM and Administrators only
+; Restrictive SDDL: SYSTEM and Administrators only; DeviceType = FILE_DEVICE_SERIAL_PORT (0x1b)
 HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
-HKR,,"UpperFilters",0x00010000,"serenum"
+HKR,,DeviceType,0x00010001,0x0000001b
 
 [PlVSerial_Install.NT.Services]
 Include = wudfrd.inf
@@ -43,6 +43,7 @@ UmdfService = pl_vserial, PlVSerial_WdfSection
 UmdfServiceOrder = pl_vserial
 UmdfKernelModeClientPolicy = AllowKernelModeClients
 UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
+UmdfFsContextUsePolicy = CannotUseFsContexts
 
 [PlVSerial_WdfSection]
 UmdfLibraryVersion = 2.33.0

@@ -103,9 +103,9 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vserial:
-    name: "Hosted Windows 2025: pl_vserial UMDF Load & Handshake (Framework Verifier Enabled)"
+    name: "Hosted Windows 2025: pl_vserial UMDF COM Port, Serial IOCTLs, pl-cli Parity & Cancel/Removal (Framework Verifier Enabled)"
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,6 +114,10 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
           path: PeripheralLink-Contract
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink
+          path: PeripheralLink
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -142,6 +146,17 @@ jobs:
             -ReportDir "$env:RUNNER_TEMP\hosted-vserial-reports" `
             -OnlyDrivers pl_vserial `
             -KeepSignedPackages
+      - name: Build PeripheralLink SDK pl-cli.exe (Release|x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink -B "$env:RUNNER_TEMP\sdk-cli-build" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF `
+            -DPL_BUILD_TESTS=OFF -DPL_BUILD_CLI=ON
+          cmake --build "$env:RUNNER_TEMP\sdk-cli-build" --target pl-cli --parallel 4
+          if (-not (Test-Path "$env:RUNNER_TEMP\sdk-cli-build\pl-cli.exe")) { throw "Missing pl-cli.exe" }
       - name: Build hosted_driver_load.exe Helper (/MT)
         shell: pwsh
         run: |
@@ -154,7 +169,7 @@ jobs:
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_ser.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vserial on Hosted windows-2025
         shell: pwsh
         run: |
@@ -165,6 +180,7 @@ jobs:
             -PackageDir "$env:RUNNER_TEMP\hosted-vserial-pkg\pl_vserial" `
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
             -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
+            -PlCliExe "$env:RUNNER_TEMP\sdk-cli-build\pl-cli.exe" `
             -ReportDir "$env:RUNNER_TEMP\hosted-vserial-reports" `
             -RequireHelloOk
       - uses: actions/upload-artifact@v4
@@ -224,7 +240,7 @@ jobs:
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_hid.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_hid.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vhid on Hosted windows-2025
         shell: pwsh
         run: |
@@ -294,7 +310,7 @@ jobs:
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_net.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vnet on Hosted windows-2025
         shell: pwsh
         run: |
@@ -364,7 +380,7 @@ jobs:
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_hosted_usb.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
       - name: Load pl_vusb on Hosted windows-2025
         shell: pwsh
         run: |

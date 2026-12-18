@@ -1,0 +1,8 @@
+﻿COM=COM3
+ORACLE=OK media.darkness=29
+SEND={
+  "elapsed_ms": 61,
+  "ok": true,
+  "reply": "media.darkness=29"
+}
+

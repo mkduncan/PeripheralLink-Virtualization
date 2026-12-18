@@ -76,7 +76,7 @@ jobs:
             PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
             "$env:RUNNER_TEMP\pl_contract_wire_guest.obj" `
             /Fe:"$stageRoot\tools\hosted_driver_load.exe" `
-            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
           $allowed = @(
             'drivers\pl_vhid\pl_vhid.cat',
             'drivers\pl_vhid\pl_vhid.inf',
