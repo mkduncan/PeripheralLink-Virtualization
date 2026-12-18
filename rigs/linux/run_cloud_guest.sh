@@ -94,6 +94,8 @@ LAUNCH_JSON="$("$BUILD_DIR/pl_qemu_cli" launch \
     --qmp-unix "$QMP_SOCK" \
     --qga-unix "$QGA_SOCK" \
     --ssh-host-port "$SSH_PORT" \
+    --subnet 203.0.113.0/24 \
+    --dhcp-start 203.0.113.15 \
     --slirp-outbound)"
 echo "LAUNCH_JSON=$LAUNCH_JSON"
 QEMU_PID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pid"])' "$LAUNCH_JSON")"

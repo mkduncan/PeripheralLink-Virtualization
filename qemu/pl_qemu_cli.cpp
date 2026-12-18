@@ -140,6 +140,14 @@ int cmd_launch(int argc, char** argv) {
             add_nic = true;
             nic.allow_slirp_outbound = true;
         }
+        else if (a == "--subnet") {
+            add_nic = true;
+            nic.subnet = std::string(need());
+        }
+        else if (a == "--dhcp-start") {
+            add_nic = true;
+            nic.dhcp_start = std::string(need());
+        }
         else if (a == "--timeout-ms") { if (!parse_u32(need(), timeout_ms)) return 2; }
         else { std::cerr << "Unknown option: " << a << "\n"; return 2; }
     }
