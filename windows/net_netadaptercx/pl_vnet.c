@@ -501,6 +501,7 @@ typedef struct _PL_VNET_WDF_CTX {
     NETPACKETQUEUE   RxQueue;
     BOOLEAN          RxQueueStarted;
     BOOLEAN          RxNotifyArmed;
+    ULONG            PacketFilter;
     LONG             RxNotifyActive;
     KEVENT           RxNotifyDrainEvent;
     PlVNetDatapath*  Datapath;
@@ -559,6 +560,7 @@ static EVT_WDF_FILE_CLOSE EvtFileClose;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtCtlIoDeviceControl;
 static EVT_NET_ADAPTER_CREATE_TXQUEUE EvtAdapterCreateTxQueue;
 static EVT_NET_ADAPTER_CREATE_RXQUEUE EvtAdapterCreateRxQueue;
+static EVT_NET_ADAPTER_SET_RECEIVE_FILTER EvtAdapterSetReceiveFilter;
 static EVT_PACKET_QUEUE_ADVANCE EvtTxQueueAdvance;
 static EVT_PACKET_QUEUE_ADVANCE EvtRxQueueAdvance;
 static EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED EvtTxQueueSetNotificationEnabled;
@@ -1464,6 +1466,21 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 }
 
 _Use_decl_annotations_
+static VOID EvtAdapterSetReceiveFilter(NETADAPTER Adapter, NETRECEIVEFILTER ReceiveFilter) {
+    WDFDEVICE device = PlVNetGetAdapterContext(Adapter)->AdapterDevice;
+    if (device != NULL) {
+        PPL_VNET_WDF_CTX ctx = PlVNetGetContext(device);
+        ULONG flags = (ULONG)NetReceiveFilterGetPacketFilter(ReceiveFilter);
+        if (ctx->Lock != NULL) {
+            WdfSpinLockAcquire(ctx->Lock);
+            ctx->PacketFilter = flags;
+            WdfSpinLockRelease(ctx->Lock);
+        }
+        PlVNetTraceEmit(PL_VNET_TRACE_DATAPATH, 4u, 0u, 0u, 1u, 0u, flags, STATUS_SUCCESS);
+    }
+}
+
+_Use_decl_annotations_
 static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
                                          WDFCMRESLIST ResourcesRaw,
                                          WDFCMRESLIST ResourcesTranslated) {
@@ -1471,6 +1488,7 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PPL_VNET_WDF_CTX ctx = PlVNetGetContext(Device);
     NET_ADAPTER_LINK_LAYER_CAPABILITIES linkCaps;
+    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES rxFilterCaps;
     NET_ADAPTER_TX_CAPABILITIES txCaps;
     NET_ADAPTER_RX_CAPABILITIES rxCaps;
     NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
@@ -1491,6 +1509,15 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     NetAdapterSetLinkLayerMtuSize(ctx->Adapter, mtu);
     NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &macAddr);
     NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &macAddr);
+    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&rxFilterCaps, EvtAdapterSetReceiveFilter);
+    rxFilterCaps.SupportedPacketFilters = (NET_PACKET_FILTER_FLAGS)(
+        NetPacketFilterFlagDirected |
+        NetPacketFilterFlagMulticast |
+        NetPacketFilterFlagAllMulticast |
+        NetPacketFilterFlagBroadcast |
+        NetPacketFilterFlagPromiscuous);
+    rxFilterCaps.MaximumMulticastAddresses = 32u;
+    NetAdapterSetReceiveFilterCapabilities(ctx->Adapter, &rxFilterCaps);
     NET_ADAPTER_TX_CAPABILITIES_INIT(&txCaps, 1u);
     NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rxCaps, (SIZE_T)(mtu + 22u), 1u);
     NetAdapterSetDataPathCapabilities(ctx->Adapter, &txCaps, &rxCaps);
