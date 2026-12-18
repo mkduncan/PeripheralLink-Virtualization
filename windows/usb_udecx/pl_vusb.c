@@ -2575,28 +2575,32 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     stateCbs.EvtUsbDeviceEndpointsConfigure = EvtUsbDeviceEndpointsConfigure;
     UdecxUsbDeviceInitSetStateChangeCallbacks(devInit, &stateCbs);
 
-    status = UdecxUsbDeviceInitAddDescriptor(devInit, devDescCopy, (USHORT)sizeof(devDescCopy));
-    if (NT_SUCCESS(status)) {
-        status = UdecxUsbDeviceInitAddDescriptor(devInit, cfgDescCopy, (USHORT)cfgDescLen);
-    }
-    /* Do not cache BOS (0x0F) via UdecxUsbDeviceInitAddDescriptor on Full-Speed UdeCx;
-     * let udecx.sys forward GET_DESCRIPTOR(BOS) and MS OS 2.0 vendor requests to EP0
-     * (matching how udecx.sys forwards uncached string 0xEE and how usbip-win2 operates). */
-    if (NT_SUCCESS(status)) {
-        strBuf[0] = 4u; strBuf[1] = 0x03u; strBuf[2] = 0x09u; strBuf[3] = 0x04u;
-        status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, 4u, 0u);
-    }
-    if (NT_SUCCESS(status)) {
-        size_t slen = usb_encode_string_desc_ascii("PeripheralLink Virtualization Lab", strBuf, sizeof(strBuf));
-        status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 1u);
-    }
-    if (NT_SUCCESS(status)) {
-        size_t slen = usb_encode_string_desc_ascii(usb_product_name_for_personality(personality), strBuf, sizeof(strBuf));
-        status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 2u);
-    }
-    if (NT_SUCCESS(status)) {
-        size_t slen = usb_encode_string_desc_ascii("PL-VUSB-0001", strBuf, sizeof(strBuf));
-        status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 3u);
+    status = STATUS_SUCCESS;
+    /* Serve VENDOR_BULK (bcdUSB=0x0210 + MS OS 2.0 BOS) descriptors dynamically on EP0
+     * (like usbip-win2) instead of caching them in UdeCx, because udecx.sys + Full-Speed
+     * descriptor caching caused usbhub3 to report a placeholder 0x0006 node (Invalid
+     * Configuration Descriptor) with zero EP0 URBs reaching the broker in runs 50241671116 / 50243839702. */
+    if (personality != PL_VUSB_PERSONALITY_VENDOR_BULK) {
+        status = UdecxUsbDeviceInitAddDescriptor(devInit, devDescCopy, (USHORT)sizeof(devDescCopy));
+        if (NT_SUCCESS(status)) {
+            status = UdecxUsbDeviceInitAddDescriptor(devInit, cfgDescCopy, (USHORT)cfgDescLen);
+        }
+        if (NT_SUCCESS(status)) {
+            strBuf[0] = 4u; strBuf[1] = 0x03u; strBuf[2] = 0x09u; strBuf[3] = 0x04u;
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, 4u, 0u);
+        }
+        if (NT_SUCCESS(status)) {
+            size_t slen = usb_encode_string_desc_ascii("PeripheralLink Virtualization Lab", strBuf, sizeof(strBuf));
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 1u);
+        }
+        if (NT_SUCCESS(status)) {
+            size_t slen = usb_encode_string_desc_ascii(usb_product_name_for_personality(personality), strBuf, sizeof(strBuf));
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 2u);
+        }
+        if (NT_SUCCESS(status)) {
+            size_t slen = usb_encode_string_desc_ascii("PL-VUSB-0001", strBuf, sizeof(strBuf));
+            status = UdecxUsbDeviceInitAddDescriptorWithIndex(devInit, strBuf, (USHORT)slen, 3u);
+        }
     }
     if (NT_SUCCESS(status)) {
         WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&devAttrs, PL_VUSB_UDE_DEV_CTX);

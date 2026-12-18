@@ -3242,6 +3242,7 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         {"composite", PL_VUSB_PERSONALITY_COMPOSITE,   PL_VUSB_PID_COMPOSITE,   L"usbccgp",  5u, 105u},
     };
     std::string boundSummary;
+    std::string firstBindErr;
     bool winusbBulkOk = false;
     bool winusbTimeoutCancelOk = false;
 
@@ -3302,10 +3303,23 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                 }
                 SetupDiDestroyDeviceInfoList(hAll);
             }
-            return fail_with(std::string("bind_mismatch_") + tc.label +
-                             "_got_svc=" + utf8_from_wide(childSvc.c_str()) +
-                             "_prob=" + std::to_string(childProb) +
-                             "_inst=" + utf8_from_wide(childInst.c_str()));
+            if (firstBindErr.empty()) {
+                firstBindErr = std::string("bind_mismatch_") + tc.label +
+                               "_got_svc=" + utf8_from_wide(childSvc.c_str()) +
+                               "_prob=" + std::to_string(childProb) +
+                               "_inst=" + utf8_from_wide(childInst.c_str());
+            }
+            uint8_t detFlags[4]{};
+            PlContractHeader dResp{};
+            DWORD dErr = 0;
+            (void)send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_DETACH_DEVICE, nextReq++,
+                                          detFlags, sizeof(detFlags), &dResp, nullptr, &dErr, 5000u);
+            {
+                std::lock_guard<std::mutex> lk(broker.mtx);
+                (void)pl_vusb_controller_detach_device(broker.sim.get(), tc.deviceId, false, nullptr);
+            }
+            broker.flush_held();
+            continue;
         }
         if (!boundSummary.empty()) boundSummary += ",";
         boundSummary += utf8_from_wide(childSvc.c_str());
@@ -3413,6 +3427,9 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         if (!vusb_wait_pnp_gone(tc.pid, 15000)) {
             return fail_with(std::string("detach_still_present_") + tc.label);
         }
+    }
+    if (!firstBindErr.empty()) {
+        return fail_with(firstBindErr + "_bound=" + boundSummary);
     }
 
     /* 5. EvtFileCleanup auto-detaches ports owned by closed handle */

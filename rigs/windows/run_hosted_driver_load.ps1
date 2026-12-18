@@ -242,6 +242,10 @@ try {
     }
     End-Step "pnputil_add_driver"
 
+    if ($DriverName -eq "pl_vusb") {
+        try { & wevtutil.exe sl "Microsoft-Windows-USB-USBHUB3/Analytic" /e:true /q:true 2>$null | Out-Null } catch {}
+    }
+
     # 5. Create root devnode, bind driver, verify started, exercise IOCTLs
     Begin-Step "install_and_test_driver"
     $installRes = Invoke-HarnessStep @("--install-and-test", "--driver", $DriverName, "--inf", $infPath) 120
@@ -576,6 +580,19 @@ foreach ($logName in $logSources) {
     }
 }
 Set-Content -Path (Join-Path $ReportDir "driver-events.txt") -Value ($evLines -join "`r`n") -Encoding UTF8
+if ($DriverName -eq "pl_vusb") {
+    try {
+        & wevtutil.exe sl "Microsoft-Windows-USB-USBHUB3/Analytic" /e:false /q:true 2>$null | Out-Null
+        $hubEtl = "$env:SystemRoot\System32\Winevt\Logs\Microsoft-Windows-USB-USBHUB3%4Analytic.etl"
+        if (Test-Path $hubEtl) {
+            $hubEvs = Get-WinEvent -Path $hubEtl -Oldest -ErrorAction SilentlyContinue |
+                Where-Object { $_.Message -match '1209|Invalid|Fail|BOS|Configuration|Error|Warn|Descriptor|0006|Port' } |
+                Select-Object -Last 200 |
+                ForEach-Object { "$($_.TimeCreated.ToString('o')) Id=$($_.Id) $($_.Message)" }
+            Set-Content -Path (Join-Path $ReportDir "usbhub3-events.txt") -Value ($hubEvs -join "`r`n") -Encoding UTF8
+        }
+    } catch {}
+}
 
 $installedToStore = [bool]$installedStoreInf
 $deviceStarted = [bool]($installObj -and $installObj.started)
