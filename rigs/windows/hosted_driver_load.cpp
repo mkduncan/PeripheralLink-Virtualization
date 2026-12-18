@@ -1,7 +1,13 @@
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
 #include <setupapi.h>
 #include <newdev.h>
 #include <cfgmgr32.h>
@@ -2100,6 +2106,657 @@ static int cmd_vserial_bridge(const DriverSpec& spec, DWORD durationMs) {
     return 0;
 }
 
+static bool send_contract_frame_16k(HANDLE h,
+                                    uint64_t sessionId,
+                                    uint16_t familyId,
+                                    uint16_t opCode,
+                                    uint64_t reqId,
+                                    const uint8_t* payload,
+                                    size_t payloadLen,
+                                    PlContractHeader* outRespHdr,
+                                    std::vector<uint8_t>* outPayload,
+                                    DWORD* outErr) {
+    *outErr = 0;
+    if (outPayload) outPayload->clear();
+    if (payloadLen > PL_CONTRACT_MAX_ETH_FRAME) {
+        *outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::vector<uint8_t> reqBuf(PL_CONTRACT_HEADER_SIZE + payloadLen, 0u);
+    PlContractHeader hdr{};
+    pl_contract_header_init(&hdr, familyId, opCode, reqId, sessionId, 1u);
+    size_t reqWritten = 0;
+    if (pl_contract_encode_frame(&hdr, payload, payloadLen, reqBuf.data(), reqBuf.size(), &reqWritten) != PL_CSTATUS_OK) {
+        *outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::vector<uint8_t> respBuf(16384u, 0u);
+    DWORD bytesReturned = 0;
+    if (!send_ioctl_sync_ov(h, IOCTL_PL_TRANSACT, reqBuf.data(), static_cast<DWORD>(reqWritten),
+                            respBuf.data(), static_cast<DWORD>(respBuf.size()), &bytesReturned, outErr)) {
+        return false;
+    }
+    if (bytesReturned < PL_CONTRACT_HEADER_SIZE) {
+        *outErr = ERROR_INVALID_DATA;
+        return false;
+    }
+    const uint8_t* respPayload = nullptr;
+    size_t respPayloadLen = 0;
+    PlContractStatus vst = pl_contract_validate_frame(
+        respBuf.data(), bytesReturned, outRespHdr, &respPayload, &respPayloadLen);
+    if (vst != PL_CSTATUS_OK) {
+        *outErr = static_cast<DWORD>(vst);
+        return false;
+    }
+    if (outRespHdr->status != PL_CSTATUS_OK) {
+        *outErr = static_cast<DWORD>(outRespHdr->status);
+        return false;
+    }
+    if (outPayload && respPayloadLen > 0u) {
+        outPayload->assign(respPayload, respPayload + respPayloadLen);
+    }
+    return true;
+}
+
+static uint16_t vnet_inet_checksum(const uint8_t* data, size_t len) {
+    uint32_t sum = 0u;
+    size_t i = 0u;
+    while (i + 1u < len) {
+        sum += (static_cast<uint32_t>(data[i]) << 8) | static_cast<uint32_t>(data[i + 1u]);
+        i += 2u;
+    }
+    if (i < len) {
+        sum += static_cast<uint32_t>(data[i]) << 8;
+    }
+    while ((sum >> 16) != 0u) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return static_cast<uint16_t>(~sum & 0xFFFFu);
+}
+
+static uint16_t vnet_udp_checksum(const uint8_t srcIp[4],
+                                  const uint8_t dstIp[4],
+                                  const uint8_t* udpHdrAndData,
+                                  size_t udpLen) {
+    uint32_t sum = 0u;
+    sum += (static_cast<uint32_t>(srcIp[0]) << 8) | srcIp[1];
+    sum += (static_cast<uint32_t>(srcIp[2]) << 8) | srcIp[3];
+    sum += (static_cast<uint32_t>(dstIp[0]) << 8) | dstIp[1];
+    sum += (static_cast<uint32_t>(dstIp[2]) << 8) | dstIp[3];
+    sum += 17u; /* IPPROTO_UDP */
+    sum += static_cast<uint32_t>(udpLen);
+    size_t i = 0u;
+    while (i + 1u < udpLen) {
+        sum += (static_cast<uint32_t>(udpHdrAndData[i]) << 8) | udpHdrAndData[i + 1u];
+        i += 2u;
+    }
+    if (i < udpLen) {
+        sum += static_cast<uint32_t>(udpHdrAndData[i]) << 8;
+    }
+    while ((sum >> 16) != 0u) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    uint16_t csum = static_cast<uint16_t>(~sum & 0xFFFFu);
+    return (csum == 0u) ? 0xFFFFu : csum;
+}
+
+static bool vnet_find_luid_by_mac(const uint8_t mac[6], NET_LUID* outLuid, NET_IFINDEX* outIdx, int timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    do {
+        PMIB_IF_TABLE2 tbl = nullptr;
+        if (GetIfTable2(&tbl) == NO_ERROR && tbl != nullptr) {
+            bool found = false;
+            for (ULONG i = 0; i < tbl->NumEntries; ++i) {
+                const MIB_IF_ROW2& r = tbl->Table[i];
+                if (r.Type == IF_TYPE_ETHERNET_CSMACD &&
+                    r.PhysicalAddressLength == 6u &&
+                    std::memcmp(r.PhysicalAddress, mac, 6u) == 0 &&
+                    r.InterfaceAndOperStatusFlags.FilterInterface == 0) {
+                    *outLuid = r.InterfaceLuid;
+                    *outIdx = r.InterfaceIndex;
+                    found = true;
+                    break;
+                }
+            }
+            FreeMibTable(tbl);
+            if (found) return true;
+        }
+        Sleep(200);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+
+static bool vnet_check_no_default_route_or_forwarding(const NET_LUID& luid, std::string* outErr) {
+    MIB_IF_ROW2 ifRow{};
+    ifRow.InterfaceLuid = luid;
+    if (GetIfEntry2(&ifRow) != NO_ERROR) {
+        *outErr = "get_if_entry_failed";
+        return false;
+    }
+    if (ifRow.Type != IF_TYPE_ETHERNET_CSMACD) {
+        *outErr = "unexpected_if_type=" + std::to_string(ifRow.Type);
+        return false;
+    }
+    for (ADDRESS_FAMILY fam : {static_cast<ADDRESS_FAMILY>(AF_INET), static_cast<ADDRESS_FAMILY>(AF_INET6)}) {
+        MIB_IPINTERFACE_ROW ipRow{};
+        InitializeIpInterfaceEntry(&ipRow);
+        ipRow.Family = fam;
+        ipRow.InterfaceLuid = luid;
+        if (GetIpInterfaceEntry(&ipRow) == NO_ERROR) {
+            if (ipRow.ForwardingEnabled) {
+                *outErr = "ip_forwarding_enabled_af=" + std::to_string(fam);
+                return false;
+            }
+        }
+    }
+    PMIB_IPFORWARD_TABLE2 ft = nullptr;
+    if (GetIpForwardTable2(AF_UNSPEC, &ft) != NO_ERROR || ft == nullptr) {
+        *outErr = "get_ip_forward_table_failed";
+        return false;
+    }
+    bool ok = true;
+    for (ULONG i = 0; i < ft->NumEntries; ++i) {
+        const MIB_IPFORWARD_ROW2& r = ft->Table[i];
+        if (r.InterfaceLuid.Value == luid.Value && r.DestinationPrefix.PrefixLength == 0u) {
+            *outErr = "default_route_present_af=" + std::to_string(r.DestinationPrefix.Prefix.si_family);
+            ok = false;
+            break;
+        }
+    }
+    FreeMibTable(ft);
+    return ok;
+}
+
+static bool run_vnet_complete_suite(const DriverSpec& spec,
+                                    const std::wstring& instIdW,
+                                    HANDLE* ioHandle,
+                                    std::wstring* ctlPath,
+                                    std::wstring* classIfacePath,
+                                    std::string* outDetail) {
+    HANDLE hCtl = *ioHandle;
+    std::string stage = "init";
+    uint64_t nextReq = 10u;
+    static const uint8_t kGuestMac[6] = {0x02u, 0x50u, 0x4Cu, 0x00u, 0x00u, 0x01u};
+    static const uint8_t kPeerMac[6]  = {0x02u, 0x50u, 0x4Cu, 0x00u, 0x00u, 0xFEu};
+    static const uint8_t kGuestIp[4]  = {192u, 0u, 2u, 2u}; /* RFC 5737 TEST-NET-1 */
+    static const uint8_t kPeerIp[4]   = {192u, 0u, 2u, 1u};
+    static const uint16_t kGuestPort  = 19501u;
+    static const uint16_t kPeerPort   = 19500u;
+
+    auto mark = [&](const char* s) {
+        stage = s;
+        trace_log(std::string("vnet:") + s);
+    };
+    auto fail_with = [&](const std::string& reason) -> bool {
+        *outDetail = "stage=" + stage + ":" + reason;
+        trace_log("vnet:FAIL:" + *outDetail);
+        return false;
+    };
+
+    /* 1. PING echo */
+    mark("1_ping");
+    {
+        const uint8_t msg[] = "pl-vnet-v3";
+        PlContractHeader resp{};
+        std::vector<uint8_t> pay;
+        DWORD err = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_PING, nextReq++,
+                                    msg, 10u, &resp, &pay, &err) ||
+            pay.size() != 10u || std::memcmp(pay.data(), msg, 10u) != 0) {
+            return fail_with("ping_failed_err=" + std::to_string(err));
+        }
+    }
+
+    /* 2. SET_LINK_STATE + SET_IMPAIRMENT + invalid MTU rejection */
+    mark("2_link_and_impairment");
+    {
+        uint8_t linkUp[12]{};
+        linkUp[0] = 1u;
+        pl_le32_write(linkUp + 4u, 1500u);
+        pl_le32_write(linkUp + 8u, 1000u);
+        PlContractHeader resp{};
+        DWORD err = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, nextReq++,
+                                    linkUp, sizeof(linkUp), &resp, nullptr, &err)) {
+            return fail_with("set_link_up_failed_err=" + std::to_string(err));
+        }
+        uint8_t badMtu[12]{};
+        badMtu[0] = 1u;
+        pl_le32_write(badMtu + 4u, 67u);
+        pl_le32_write(badMtu + 8u, 1000u);
+        if (send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, nextReq++,
+                                   badMtu, sizeof(badMtu), &resp, nullptr, &err)) {
+            return fail_with("bad_mtu_67_accepted");
+        }
+        PlNetImpairmentPayload imp{};
+        uint8_t impRaw[PL_NET_IMPAIRMENT_SIZE]{};
+        pl_net_impairment_encode(&imp, impRaw, sizeof(impRaw));
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_NETWORK, PL_NET_OP_SET_IMPAIRMENT, nextReq++,
+                                    impRaw, sizeof(impRaw), &resp, nullptr, &err)) {
+            return fail_with("set_impairment_failed_err=" + std::to_string(err));
+        }
+    }
+
+    /* 3. Resolve NetAdapterCx NET_LUID by LAA MAC & verify isolation (no default route, no forwarding) */
+    mark("3_find_luid_and_isolation");
+    NET_LUID luid{};
+    NET_IFINDEX ifIdx = 0;
+    if (!vnet_find_luid_by_mac(kGuestMac, &luid, &ifIdx, 15000)) {
+        return fail_with("adapter_luid_not_found");
+    }
+    /* Wait for tcpip.sys IPv4 interface binding before checking forwarding or assigning IP */
+    {
+        bool ipIfReady = false;
+        const ULONGLONG ipIfDeadline = GetTickCount64() + 15000u;
+        do {
+            MIB_IPINTERFACE_ROW ipIf{};
+            InitializeIpInterfaceEntry(&ipIf);
+            ipIf.Family = AF_INET;
+            ipIf.InterfaceLuid = luid;
+            if (GetIpInterfaceEntry(&ipIf) == NO_ERROR) {
+                ipIfReady = true;
+                break;
+            }
+            Sleep(200);
+        } while (GetTickCount64() < ipIfDeadline);
+        if (!ipIfReady) {
+            return fail_with("ipv4_interface_not_bound");
+        }
+    }
+    std::string isoErr;
+    if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
+        return fail_with("pre_ip_" + isoErr);
+    }
+
+    /* 4. Isolated IP 192.0.2.2/24 (no gateway) + static neighbor + guest UDP <-> broker TX/RX round-trip */
+    mark("4_udp_tx_rx_roundtrip");
+    {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            return fail_with("wsastartup_failed");
+        }
+        bool ipAdded = false;
+        bool arpAdded = false;
+        SOCKET sock = INVALID_SOCKET;
+        MIB_UNICASTIPADDRESS_ROW ipRow{};
+        MIB_IPNET_ROW2 arpRow{};
+
+        auto cleanup_net = [&]() {
+            if (sock != INVALID_SOCKET) {
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+            }
+            if (arpAdded) {
+                DeleteIpNetEntry2(&arpRow);
+                arpAdded = false;
+            }
+            if (ipAdded) {
+                DeleteUnicastIpAddressEntry(&ipRow);
+                ipAdded = false;
+            }
+            WSACleanup();
+        };
+
+        InitializeUnicastIpAddressEntry(&ipRow);
+        ipRow.InterfaceLuid = luid;
+        ipRow.Address.Ipv4.sin_family = AF_INET;
+        std::memcpy(&ipRow.Address.Ipv4.sin_addr, kGuestIp, 4u);
+        ipRow.OnLinkPrefixLength = 24u;
+        ipRow.DadState = IpDadStatePreferred;
+        ipRow.SkipAsSource = TRUE; /* Never hijack unrelated outbound traffic on hosted runner */
+        (void)DeleteUnicastIpAddressEntry(&ipRow);
+        DWORD ipRc = ERROR_NOT_FOUND;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            ipRc = CreateUnicastIpAddressEntry(&ipRow);
+            if (ipRc != ERROR_NOT_FOUND) break;
+            Sleep(200);
+        }
+        if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
+            cleanup_net();
+            return fail_with("create_unicast_ip_failed=" + std::to_string(ipRc));
+        }
+        ipAdded = true;
+
+        /* Wait until IP is preferred/usable */
+        for (int i = 0; i < 30; ++i) {
+            MIB_UNICASTIPADDRESS_ROW q = ipRow;
+            if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
+                break;
+            }
+            Sleep(100);
+        }
+
+        std::memset(&arpRow, 0, sizeof(arpRow));
+        arpRow.InterfaceLuid = luid;
+        arpRow.Address.Ipv4.sin_family = AF_INET;
+        std::memcpy(&arpRow.Address.Ipv4.sin_addr, kPeerIp, 4u);
+        std::memcpy(arpRow.PhysicalAddress, kPeerMac, 6u);
+        arpRow.PhysicalAddressLength = 6u;
+        arpRow.State = NlnsPermanent;
+        arpRow.IsRouter = FALSE;
+        arpRow.IsUnreachable = FALSE;
+        (void)DeleteIpNetEntry2(&arpRow);
+        DWORD arpRc = ERROR_NOT_FOUND;
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            arpRc = CreateIpNetEntry2(&arpRow);
+            if (arpRc != ERROR_NOT_FOUND) break;
+            Sleep(200);
+        }
+        if (arpRc != NO_ERROR && arpRc != ERROR_OBJECT_ALREADY_EXISTS) {
+            cleanup_net();
+            return fail_with("create_ip_net_entry_failed=" + std::to_string(arpRc));
+        }
+        arpAdded = true;
+
+        if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
+            cleanup_net();
+            return fail_with("post_ip_" + isoErr);
+        }
+
+        sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock == INVALID_SOCKET) {
+            cleanup_net();
+            return fail_with("socket_failed=" + std::to_string(WSAGetLastError()));
+        }
+        sockaddr_in localAddr{};
+        localAddr.sin_family = AF_INET;
+        std::memcpy(&localAddr.sin_addr, kGuestIp, 4u);
+        localAddr.sin_port = htons(kGuestPort);
+        if (bind(sock, reinterpret_cast<const sockaddr*>(&localAddr), sizeof(localAddr)) != 0) {
+            int we = WSAGetLastError();
+            cleanup_net();
+            return fail_with("bind_failed=" + std::to_string(we));
+        }
+
+        /* Drain stale background OS TX frames (ARP/IPv6/DHCP/mDNS) before sending */
+        for (int d = 0; d < 32; ++d) {
+            PlContractHeader dr{};
+            std::vector<uint8_t> dp;
+            DWORD derr = 0;
+            if (!send_contract_frame_16k(hCtl, 1u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq++,
+                                         nullptr, 0u, &dr, &dp, &derr) || dp.empty()) {
+                break;
+            }
+        }
+        for (int d = 0; d < 32; ++d) {
+            uint8_t evOut[128]{};
+            DWORD evBr = 0, evErr = 0;
+            if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &evBr, &evErr, 20u)) {
+                break;
+            }
+        }
+
+        const char* kTxText = "PL-VNET-TX-ROUNDTRIP-01";
+        const size_t kTxLen = std::strlen(kTxText);
+        const char* kRxText = "PL-VNET-RX-ROUNDTRIP-02";
+        const size_t kRxLen = std::strlen(kRxText);
+
+        sockaddr_in peerAddr{};
+        peerAddr.sin_family = AF_INET;
+        std::memcpy(&peerAddr.sin_addr, kPeerIp, 4u);
+        peerAddr.sin_port = htons(kPeerPort);
+
+        /* Retry send/poll up to 3 times in case the 16-slot ring saw a burst of OS background traffic */
+        bool txMatched = false;
+        size_t totalTxSeen = 0u;
+        bool pollWoke = false;
+        for (int attempt = 0; attempt < 3 && !txMatched; ++attempt) {
+            auto* pSt = pend_poll_start(hCtl, 1u, 7000u + static_cast<uint64_t>(attempt));
+            int sent = sendto(sock, kTxText, static_cast<int>(kTxLen), 0,
+                              reinterpret_cast<const sockaddr*>(&peerAddr), sizeof(peerAddr));
+            if (sent != static_cast<int>(kTxLen)) {
+                int we = WSAGetLastError();
+                if (pSt) {
+                    BOOL dg = FALSE; DWORD dbr = 0, de = 0;
+                    CancelIoEx(hCtl, &pSt->ov);
+                    pend_poll_wait_and_free(hCtl, pSt, 1000u, &dg, &dbr, &de);
+                }
+                cleanup_net();
+                return fail_with("sendto_failed=" + std::to_string(we));
+            }
+            if (pSt) {
+                BOOL gok = FALSE; DWORD pbr = 0, perr = 0;
+                if (pend_poll_wait_and_free(hCtl, pSt, 1500u, &gok, &pbr, &perr) && gok) {
+                    pollWoke = true;
+                }
+            }
+            for (int pollIter = 0; pollIter < 40 && !txMatched; ++pollIter) {
+                PlContractHeader tr{};
+                std::vector<uint8_t> frame;
+                DWORD terr = 0;
+                if (!send_contract_frame_16k(hCtl, 1u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq++,
+                                             nullptr, 0u, &tr, &frame, &terr) || frame.empty()) {
+                    Sleep(25);
+                    continue;
+                }
+                totalTxSeen++;
+                if (frame.size() >= 14u + 20u + 8u + kTxLen &&
+                    std::memcmp(frame.data(), kPeerMac, 6u) == 0 &&
+                    frame[12] == 0x08u && frame[13] == 0x00u) {
+                    const uint8_t* ip = frame.data() + 14u;
+                    uint8_t ihl = static_cast<uint8_t>((ip[0] & 0x0Fu) * 4u);
+                    if ((ip[0] >> 4) == 4u && ihl >= 20u && ip[9] == 17u &&
+                        frame.size() >= 14u + ihl + 8u + kTxLen &&
+                        std::memcmp(ip + 12u, kGuestIp, 4u) == 0 &&
+                        std::memcmp(ip + 16u, kPeerIp, 4u) == 0) {
+                        const uint8_t* udp = ip + ihl;
+                        uint16_t sp = static_cast<uint16_t>((udp[0] << 8) | udp[1]);
+                        uint16_t dp = static_cast<uint16_t>((udp[2] << 8) | udp[3]);
+                        uint16_t ulen = static_cast<uint16_t>((udp[4] << 8) | udp[5]);
+                        if (sp == kGuestPort && dp == kPeerPort && ulen == 8u + kTxLen &&
+                            std::memcmp(udp + 8u, kTxText, kTxLen) == 0) {
+                            txMatched = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!txMatched) {
+            cleanup_net();
+            return fail_with("tx_udp_not_received_by_broker_seen=" + std::to_string(totalTxSeen) +
+                             "_pollWoke=" + std::to_string(pollWoke ? 1 : 0));
+        }
+
+        /* Craft Ethernet + IPv4 + UDP reply and inject via PL_NET_OP_FRAME_RX */
+        const uint16_t udpLen = static_cast<uint16_t>(8u + kRxLen);
+        const uint16_t ipLen = static_cast<uint16_t>(20u + udpLen);
+        std::vector<uint8_t> rxFrame(14u + ipLen, 0u);
+        std::memcpy(rxFrame.data() + 0u, kGuestMac, 6u);
+        std::memcpy(rxFrame.data() + 6u, kPeerMac, 6u);
+        rxFrame[12] = 0x08u;
+        rxFrame[13] = 0x00u;
+
+        uint8_t* ip = rxFrame.data() + 14u;
+        ip[0] = 0x45u;
+        ip[2] = static_cast<uint8_t>(ipLen >> 8);
+        ip[3] = static_cast<uint8_t>(ipLen & 0xFFu);
+        ip[4] = 0x12u; ip[5] = 0x34u;
+        ip[8] = 64u;
+        ip[9] = 17u; /* UDP */
+        std::memcpy(ip + 12u, kPeerIp, 4u);
+        std::memcpy(ip + 16u, kGuestIp, 4u);
+        uint16_t ipCsum = vnet_inet_checksum(ip, 20u);
+        ip[10] = static_cast<uint8_t>(ipCsum >> 8);
+        ip[11] = static_cast<uint8_t>(ipCsum & 0xFFu);
+
+        uint8_t* udp = ip + 20u;
+        udp[0] = static_cast<uint8_t>(kPeerPort >> 8);
+        udp[1] = static_cast<uint8_t>(kPeerPort & 0xFFu);
+        udp[2] = static_cast<uint8_t>(kGuestPort >> 8);
+        udp[3] = static_cast<uint8_t>(kGuestPort & 0xFFu);
+        udp[4] = static_cast<uint8_t>(udpLen >> 8);
+        udp[5] = static_cast<uint8_t>(udpLen & 0xFFu);
+        std::memcpy(udp + 8u, kRxText, kRxLen);
+        uint16_t udpCsum = vnet_udp_checksum(kPeerIp, kGuestIp, udp, udpLen);
+        udp[6] = static_cast<uint8_t>(udpCsum >> 8);
+        udp[7] = static_cast<uint8_t>(udpCsum & 0xFFu);
+
+        PlContractHeader rr{};
+        DWORD rerr = 0;
+        if (!send_contract_frame_16k(hCtl, 1u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_RX, nextReq++,
+                                     rxFrame.data(), rxFrame.size(), &rr, nullptr, &rerr)) {
+            cleanup_net();
+            return fail_with("inject_rx_failed_err=" + std::to_string(rerr));
+        }
+
+        fd_set rfds{};
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        timeval tv{};
+        tv.tv_sec = 3;
+        tv.tv_usec = 0;
+        int sr = select(0, &rfds, nullptr, nullptr, &tv);
+        if (sr <= 0) {
+            int we = (sr == 0) ? 0 : WSAGetLastError();
+            cleanup_net();
+            return fail_with("rx_udp_timeout_sr=" + std::to_string(sr) + "_err=" + std::to_string(we));
+        }
+        char rxBuf[128]{};
+        sockaddr_in fromAddr{};
+        int fromLen = static_cast<int>(sizeof(fromAddr));
+        int recvd = recvfrom(sock, rxBuf, static_cast<int>(sizeof(rxBuf)), 0,
+                             reinterpret_cast<sockaddr*>(&fromAddr), &fromLen);
+        if (recvd != static_cast<int>(kRxLen) ||
+            std::memcmp(rxBuf, kRxText, kRxLen) != 0 ||
+            std::memcmp(&fromAddr.sin_addr, kPeerIp, 4u) != 0 ||
+            ntohs(fromAddr.sin_port) != kPeerPort) {
+            cleanup_net();
+            return fail_with("rx_udp_payload_mismatch_len=" + std::to_string(recvd));
+        }
+
+        cleanup_net();
+    }
+
+    /* 5. IOCTL_PL_POLL_EVENT cancellation (CancelIoEx, IOCTL_PL_CANCEL_ALL, PL_OP_CANCEL), EvtFileCleanup & FAULT_INJECT */
+    mark("5_poll_cancel_cleanup");
+    {
+        /* Drop link briefly so OS background traffic cannot wake our idle poll-cancel tests */
+        uint8_t linkDown[12]{};
+        linkDown[0] = 0u;
+        pl_le32_write(linkDown + 4u, 1500u);
+        pl_le32_write(linkDown + 8u, 1000u);
+        PlContractHeader cResp{};
+        DWORD cErr = 0;
+        (void)send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, nextReq++,
+                                     linkDown, sizeof(linkDown), &cResp, nullptr, &cErr);
+        for (int d = 0; d < 40; ++d) {
+            uint8_t evOut[128]{};
+            DWORD evBr = 0, evErr = 0;
+            if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &evBr, &evErr, 20u)) {
+                break;
+            }
+        }
+
+        BOOL gok = FALSE; DWORD br = 0, gerr = 0;
+        auto* pSt = pend_poll_start(hCtl, 1u, 7101u);
+        if (!pSt) return fail_with("poll_cancelioex_pend_failed");
+        CancelIoEx(hCtl, &pSt->ov);
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("poll_cancelioex_unexpected=" + std::to_string(gerr));
+        }
+
+        pSt = pend_poll_start(hCtl, 1u, 7102u);
+        if (!pSt) return fail_with("poll_cancelall_pend_failed");
+        uint8_t caOut[64]{};
+        DWORD caBr = 0, caErr = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_CANCEL_ALL, nullptr, 0, caOut, sizeof(caOut), &caBr, &caErr)) {
+            CancelIoEx(hCtl, &pSt->ov);
+            pend_poll_wait_and_free(hCtl, pSt, 1000u, &gok, &br, &gerr);
+            return fail_with("cancel_all_ioctl_failed=" + std::to_string(caErr));
+        }
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("poll_cancelall_unexpected=" + std::to_string(gerr));
+        }
+
+        pSt = pend_poll_start(hCtl, 1u, 7103u);
+        if (!pSt) return fail_with("poll_opcancel_pend_failed");
+        PlCancelPayload cp{7103u};
+        uint8_t cpRaw[PL_CANCEL_PAYLOAD_SIZE]{};
+        pl_cancel_encode(&cp, cpRaw, sizeof(cpRaw));
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_CANCEL, nextReq++,
+                                    cpRaw, sizeof(cpRaw), &cResp, nullptr, &cErr)) {
+            CancelIoEx(hCtl, &pSt->ov);
+            pend_poll_wait_and_free(hCtl, pSt, 1000u, &gok, &br, &gerr);
+            return fail_with("op_cancel_failed=" + std::to_string(cErr));
+        }
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("poll_opcancel_unexpected=" + std::to_string(gerr));
+        }
+
+        /* Secondary handle EvtFileCleanup */
+        HANDLE hCtl2 = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (hCtl2 == INVALID_HANDLE_VALUE) return fail_with("open_ctl2_failed=" + std::to_string(GetLastError()));
+        auto* pSt2 = pend_poll_start(hCtl2, 2u, 7104u);
+        if (pSt2) Sleep(40);
+        CloseHandle(hCtl2);
+        if (pSt2) pend_poll_wait_and_free(hCtl2, pSt2, 3000u, &gok, &br, &gerr);
+
+        /* Restore link up */
+        linkDown[0] = 1u;
+        (void)send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, nextReq++,
+                                     linkDown, sizeof(linkDown), &cResp, nullptr, &cErr);
+    }
+
+    /* 6. Surprise removal via PL_OP_DEVICE_REMOVE + clean devnode restart */
+    mark("6_surprise_remove");
+    {
+        auto* pStRem = pend_poll_start(hCtl, 1u, 7200u);
+        PlDeviceRemoveReq remReq{1u, PL_DEVICE_REMOVE_FLAG_SURPRISE, 0u};
+        uint8_t remRaw[PL_DEVICE_REMOVE_SIZE]{};
+        pl_device_remove_encode(&remReq, remRaw, sizeof(remRaw));
+        PlContractHeader remResp{};
+        DWORD remErr = 0;
+        if (!send_contract_frame_ex(hCtl, true, 1u, PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, nextReq++,
+                                    remRaw, sizeof(remRaw), &remResp, nullptr, &remErr)) {
+            if (pStRem) {
+                BOOL dg = FALSE; DWORD dbr = 0, de = 0;
+                CancelIoEx(hCtl, &pStRem->ov);
+                pend_poll_wait_and_free(hCtl, pStRem, 1000u, &dg, &dbr, &de);
+            }
+            return fail_with("device_remove_failed_err=" + std::to_string(remErr));
+        }
+        if (pStRem) {
+            BOOL gok = FALSE; DWORD pbr = 0, perr = 0;
+            (void)pend_poll_wait_and_free(hCtl, pStRem, 3000u, &gok, &pbr, &perr);
+        }
+        CloseHandle(hCtl);
+        *ioHandle = INVALID_HANDLE_VALUE;
+
+        Sleep(500);
+        mark("6_restart");
+        if (!restart_devnode_if_needed(spec.hwId, 20000)) {
+            return fail_with("post_surprise_restart_failed");
+        }
+        HANDLE hNew = INVALID_HANDLE_VALUE;
+        for (int i = 0; i < 40 && hNew == INVALID_HANDLE_VALUE; ++i) {
+            hNew = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (hNew == INVALID_HANDLE_VALUE) Sleep(250);
+        }
+        if (hNew == INVALID_HANDLE_VALUE) {
+            return fail_with("post_surprise_open_ctl_failed=" + std::to_string(GetLastError()));
+        }
+        *ioHandle = hNew;
+        *classIfacePath = find_interface_for_instance(PL_GUID_DEVINTERFACE_NET, instIdW.c_str());
+
+        PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                          PL_CONTRACT_MAX_PAYLOAD, spec.expectedFidelity,
+                          PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+        uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+        pl_hello_encode(&hp, hBody, sizeof(hBody));
+        PlContractHeader h2Resp{};
+        DWORD h2Err = 0;
+        if (!send_contract_frame_ex(hNew, true, 3u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+                                    hBody, sizeof(hBody), &h2Resp, nullptr, &h2Err)) {
+            return fail_with("post_surprise_hello_failed=" + std::to_string(h2Err));
+        }
+    }
+
+    *outDetail = "udp_tx_rx_roundtrip_192.0.2.2_no_default_route_no_forwarding_poll_cancel_cleanup_surprise_remove_ok";
+    return true;
+}
+
 static bool run_driver_tests(const DriverSpec& spec,
                              const std::wstring& instIdW,
                              bool started,
@@ -2156,7 +2813,8 @@ static bool run_driver_tests(const DriverSpec& spec,
     (void)outComPort;
     const bool isVHid = (std::strcmp(spec.name, "pl_vhid") == 0);
     const bool isVSerial = (std::strcmp(spec.name, "pl_vserial") == 0);
-    const bool useOverlapped = isVHid || isVSerial;
+    const bool isVNet = (std::strcmp(spec.name, "pl_vnet") == 0);
+    const bool useOverlapped = isVHid || isVSerial || isVNet;
     HANDLE h = CreateFileW(
         outCtlPath->c_str(),
         GENERIC_READ | GENERIC_WRITE,
@@ -2181,7 +2839,9 @@ static bool run_driver_tests(const DriverSpec& spec,
         ? (PL_CCAP_EXTENSIONS | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
         : (isVSerial
             ? (PL_CCAP_SERIAL | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
-            : PL_CCAP_EXTENSIONS);
+            : (isVNet
+                ? (PL_CCAP_NETWORK | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
+                : PL_CCAP_EXTENSIONS));
 
     uint8_t helloBody[PL_HELLO_PAYLOAD_SIZE]{};
     pl_hello_encode(&hp, helloBody, sizeof(helloBody));
@@ -2214,18 +2874,12 @@ static bool run_driver_tests(const DriverSpec& spec,
         } else {
             *outExtraDetail = "hello_failed_before_vserial_suite";
         }
-    } else if (std::strcmp(spec.name, "pl_vnet") == 0) {
-        uint8_t linkUp[12]{};
-        linkUp[0] = 1u;
-        pl_le32_write(linkUp + 4u, 1500u);
-        pl_le32_write(linkUp + 8u, 1000u);
-        DWORD netErr = 0;
-        PlContractHeader netResp{};
-        bool netOk = send_contract_frame(
-            h, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, 2u,
-            linkUp, sizeof(linkUp), &netResp, nullptr, &netErr);
-        *outExtraOk = netOk;
-        *outExtraDetail = netOk ? "set_link_state_ok" : ("set_link_state_err=" + std::to_string(netErr));
+    } else if (isVNet) {
+        if (*outHelloOk) {
+            *outExtraOk = run_vnet_complete_suite(spec, instIdW, &h, outCtlPath, outClassIfacePath, outExtraDetail);
+        } else {
+            *outExtraDetail = "hello_failed_before_vnet_suite";
+        }
     } else if (std::strcmp(spec.name, "pl_vusb") == 0) {
         const uint8_t pingMsg[] = "pl-vusb";
         DWORD pingErr = 0;

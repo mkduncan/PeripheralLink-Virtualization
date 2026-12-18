@@ -72,13 +72,16 @@ $netcxSharedDir = if ($netExtHdr) { Split-Path -Parent (Split-Path -Parent $netE
 $netRingHdr = Get-ChildItem -Path $PackagesDir -Recurse -Filter "ringcollection.h" -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -like "*\net\ringcollection.h" } | Sort-Object FullName -Descending | Select-Object -First 1
 $netRingDir = if ($netRingHdr) { Split-Path -Parent (Split-Path -Parent $netRingHdr.FullName) } else { "" }
+$netVaHdr = Get-ChildItem -Path $PackagesDir -Recurse -Filter "virtualaddress.h" -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -like "*\net\virtualaddress.h" } | Sort-Object FullName -Descending | Select-Object -First 1
+$netVaDir = if ($netVaHdr) { Split-Path -Parent (Split-Path -Parent $netVaHdr.FullName) } else { "" }
 
 $kmInc = @(
     (Join-Path $wdkPkg.FullName "c\Include\$verDir\km"),
     (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\crt"),
     (Join-Path $wdkPkg.FullName "c\Include\$verDir\shared"),
     (Join-Path $sdkPkg.FullName "c\Include\$verDir\shared"),
-    $kmdfDir, $udeDir, $netcxDir, $netcxSharedDir, $netRingDir,
+    $kmdfDir, $udeDir, $netcxDir, $netcxSharedDir, $netRingDir, $netVaDir,
     (Join-Path $contractDir "include")
 ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
 

@@ -76,13 +76,15 @@ jobs:
           $netcxSharedDir = if ($netExtHdr) { Split-Path -Parent (Split-Path -Parent $netExtHdr.FullName) } else { "" }
           $netRingHdr = Get-ChildItem -Path $wdkRoot -Recurse -Filter "ringcollection.h" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\net\ringcollection.h" } | Sort-Object FullName -Descending | Select-Object -First 1
           $netRingDir = if ($netRingHdr) { Split-Path -Parent (Split-Path -Parent $netRingHdr.FullName) } else { "" }
+          $netVaHdr = Get-ChildItem -Path $wdkRoot -Recurse -Filter "virtualaddress.h" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\net\virtualaddress.h" } | Sort-Object FullName -Descending | Select-Object -First 1
+          $netVaDir = if ($netVaHdr) { Split-Path -Parent (Split-Path -Parent $netVaHdr.FullName) } else { "" }
 
           $kmInc = @(
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\km"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\km\crt"),
             (Join-Path $wdkPkg.FullName "c\Include\$verDir\shared"),
             (Join-Path $sdkPkg.FullName "c\Include\$verDir\shared"),
-            $kmdfDir, $udeDir, $netcxDir, $netcxSharedDir, $netRingDir
+            $kmdfDir, $udeDir, $netcxDir, $netcxSharedDir, $netRingDir, $netVaDir
           ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
           $kmIncFlags = ($kmInc | ForEach-Object { "/external:I$_" }) + @("/IPeripheralLink-Contract\include")
 

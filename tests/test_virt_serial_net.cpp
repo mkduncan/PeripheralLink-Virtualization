@@ -244,7 +244,7 @@ void test_windows_vnet_driver_core() {
     CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK);
     CHECK(resp.status == PL_CSTATUS_DISCONNECTED && st.dropped_frames == 1u);
 
-    /* Control ops: HELLO negotiation must NOT advertise unimplemented CANCEL or EVENTS caps */
+    /* Control ops: HELLO negotiation advertises NETWORK, FAULT_INJECT, CANCEL & EVENTS */
     PlHelloPayload ch{1u, 1u, 0u, 0u, 65536u, 3u, PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
     uint8_t hraw[PL_HELLO_PAYLOAD_SIZE];
     CHECK(pl_hello_encode(&ch, hraw, sizeof(hraw)) == PL_CSTATUS_OK);
@@ -257,7 +257,8 @@ void test_windows_vnet_driver_core() {
     PlHelloPayload neg{};
     CHECK(resp.status == PL_CSTATUS_OK && pl_hello_decode(hpay, hpay_len, &neg) == PL_CSTATUS_OK);
     CHECK(neg.fidelity_level == 3u && (neg.capability_mask & PL_CCAP_NETWORK) != 0u);
-    CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
+    CHECK((neg.capability_mask & (PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS)) ==
+          (PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS));
 
     PlCancelPayload cp{11u};
     uint8_t craw[PL_CANCEL_PAYLOAD_SIZE];
@@ -310,6 +311,79 @@ void test_windows_vnet_driver_core() {
     req.device_generation = 1u; /* Stale */
     CHECK(pl_contract_encode_frame(&req, eth_pkt, sizeof(eth_pkt), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
     CHECK(pl_vnet_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_DEVICE_REMOVED);
+
+    /* Attached datapath: TX enqueue/event/broker pop, RX enqueue/dequeue, PING, FAULT_INJECT, session cleanup */
+    {
+        static PlVNetDatapath dp;
+        PlVNetCoreState st2;
+        pl_vnet_core_init(&st2, 202u, 0x02u);
+        pl_vnet_core_attach_datapath(&st2, &dp);
+
+        /* PING echo with aliased METHOD_BUFFERED buffer */
+        uint8_t shared[256] = {};
+        const uint8_t pmsg[] = "pl-vnet-ping";
+        pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_PING, 100u, 9u, 202u);
+        CHECK(pl_contract_encode_frame(&req, pmsg, 12u, shared, sizeof(shared), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vnet_core_handle_frame(&st2, shared, in_len, shared, sizeof(shared), &out_len) == PL_CSTATUS_OK);
+        const uint8_t* pp = nullptr;
+        size_t ppl = 0u;
+        CHECK(pl_contract_validate_frame(shared, out_len, &resp, &pp, &ppl) == PL_CSTATUS_OK);
+        CHECK(resp.status == PL_CSTATUS_OK && ppl == 12u && std::memcmp(pp, pmsg, 12u) == 0);
+
+        /* Enqueue TX frame from guest -> emits event -> undersized broker pop preserves frame -> full pop matches */
+        uint8_t tx_frame[60] = {};
+        for (size_t i = 0; i < sizeof(tx_frame); ++i) tx_frame[i] = static_cast<uint8_t>(i ^ 0xA5u);
+        CHECK(pl_vnet_core_enqueue_tx(&st2, tx_frame, sizeof(tx_frame)) == PL_CSTATUS_OK);
+        CHECK(dp.tx_count == 1u && dp.event_count == 1u);
+
+        uint8_t tiny[PL_CONTRACT_HEADER_SIZE + 2u] = {};
+        CHECK(pl_vnet_core_pop_event_frame(&st2, 9u, 101u, tiny, sizeof(tiny), &out_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+        CHECK(dp.event_count == 1u);
+        CHECK(pl_vnet_core_pop_event_frame(&st2, 9u, 101u, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &pp, &ppl) == PL_CSTATUS_OK);
+        CHECK((resp.flags & PL_CFLAG_EVENT) != 0u && resp.op_code == PL_NET_OP_FRAME_TX && ppl == 4u && pl_le32_read(pp) == 60u);
+
+        pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, 102u, 9u, 202u);
+        CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vnet_core_handle_frame(&st2, in_frame, in_len, tiny, sizeof(tiny), &out_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+        CHECK(dp.tx_count == 1u);
+        CHECK(pl_vnet_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &pp, &ppl) == PL_CSTATUS_OK);
+        CHECK(resp.status == PL_CSTATUS_OK && ppl == sizeof(tx_frame) && std::memcmp(pp, tx_frame, sizeof(tx_frame)) == 0);
+        CHECK(dp.tx_count == 0u);
+
+        /* Broker RX injection (aliased buffer) -> guest dequeue matches byte-for-byte */
+        uint8_t rx_frame[64] = {};
+        for (size_t i = 0; i < sizeof(rx_frame); ++i) rx_frame[i] = static_cast<uint8_t>((i * 3u) ^ 0x5Au);
+        pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_RX, 103u, 9u, 202u);
+        CHECK(pl_contract_encode_frame(&req, rx_frame, sizeof(rx_frame), shared, sizeof(shared), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vnet_core_handle_frame(&st2, shared, in_len, shared, sizeof(shared), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(shared, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_OK);
+        CHECK(dp.rx_count == 1u);
+        uint8_t rx_out[64] = {};
+        size_t rx_out_len = 0u;
+        CHECK(pl_vnet_core_dequeue_rx(&st2, rx_out, sizeof(rx_out), &rx_out_len) == PL_CSTATUS_OK);
+        CHECK(rx_out_len == sizeof(rx_frame) && std::memcmp(rx_out, rx_frame, sizeof(rx_frame)) == 0);
+        CHECK(dp.rx_count == 0u && st2.rx_delivered == 1u);
+
+        /* FAULT_INJECT one-shot IO error + 0-byte CANCEL + SESSION_CLOSE cleanup */
+        PlFaultInjectPayload fi{1u, 1000000u, 0u, 0u, 0u, 1u};
+        uint8_t fi_raw[PL_FAULT_INJECT_SIZE];
+        CHECK(pl_fault_inject_encode(&fi, fi_raw, sizeof(fi_raw)) == PL_CSTATUS_OK);
+        pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_FAULT_INJECT, 104u, 9u, 202u);
+        CHECK(pl_contract_encode_frame(&req, fi_raw, sizeof(fi_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vnet_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        pl_contract_header_init(&req, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, 105u, 9u, 202u);
+        CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vnet_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_IO_ERROR);
+
+        CHECK(pl_vnet_core_enqueue_tx(&st2, tx_frame, sizeof(tx_frame)) == PL_CSTATUS_OK);
+        pl_vnet_core_session_cleanup(&st2, 999u);
+        CHECK(dp.tx_count == 1u && dp.event_count == 1u);
+        pl_vnet_core_session_cleanup(&st2, 9u);
+        CHECK(dp.tx_count == 0u && dp.event_count == 0u && st2.active_session_id == 0u);
+    }
 }
 
 } // namespace

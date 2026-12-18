@@ -1,0 +1,103 @@
+﻿{
+    "status":  "pass",
+    "driver":  "pl_vnet",
+    "os_caption":  "Microsoft Windows Server 2025 Datacenter Evaluation",
+    "os_build":  "26100",
+    "system_start_opts":  " TESTSIGNING  NOEXECUTE=OPTOUT  FVEBOOT=2666496  NOVGA",
+    "testsigning_enabled":  true,
+    "wdf_verifier_readback_ok":  true,
+    "wdf_verifier_readback":  {
+                                  "VerifierOn":  1,
+                                  "VerboseOn":  1,
+                                  "VerifyDownLevel":  1,
+                                  "DbgBreakOnError":  0,
+                                  "EnhancedVerifierOptions":  1
+                              },
+    "cert_removed_root":  true,
+    "cert_removed_trusted_publisher":  true,
+    "verifier_flags_hex":  "0x001209bb",
+    "verifier_flags_nonzero":  true,
+    "verifier_driver_listed":  true,
+    "verifier_driver_loaded":  true,
+    "load_count":  2,
+    "unload_count_post":  1,
+    "unload_count_after_rem":  2,
+    "service_stopped_after_rem":  true,
+    "sc_post_remove":  "SERVICE_NAME: pl_vnet          TYPE               : 1  KERNEL_DRIVER           STATE              : 1  STOPPED          WIN32_EXIT_CODE    : 31  (0x1f)         SERVICE_EXIT_CODE  : 0  (0x0)         CHECKPOINT         : 0x0         WAIT_HINT          : 0x0",
+    "summary_nonzero":  true,
+    "verifier_counters":  {
+                              "Raise IRQLs":  0,
+                              "Acquire Spin Locks":  0,
+                              "Synchronize Executions":  0,
+                              "Trims":  0,
+                              "Pool Allocations Attempted":  2,
+                              "Pool Allocations Succeeded":  2,
+                              "Pool Allocations Succeeded SpecialPool":  2,
+                              "Pool Allocations With No Tag":  0,
+                              "Pool Allocations Not Tracked":  0,
+                              "Pool Allocations Failed":  0,
+                              "Pool Allocations Failed Deliberately":  0,
+                              "Peak Pool Allocations":  [
+                                                            1,
+                                                            0
+                                                        ],
+                              "Peak Pool Bytes":  [
+                                                      299008,
+                                                      0
+                                                  ]
+                          },
+    "test_under_dv_ok":  true,
+    "remove_under_dv_ok":  true,
+    "bugcheck_detected":  false,
+    "minidump_count":  0,
+    "bugcheck_events":  [
+
+                        ],
+    "install_result":  {
+                           "mode":  "install-and-test",
+                           "driver":  "pl_vnet",
+                           "created":  true,
+                           "create_err":  0,
+                           "instance_id":  "ROOT\\PERIPHERALLINK_VNET\\0000",
+                           "update_ok":  true,
+                           "update_err":  0,
+                           "di_ok":  false,
+                           "di_err":  0,
+                           "reboot_required":  false,
+                           "cm_ret":  0,
+                           "devnode_status":  25174027,
+                           "problem_number":  0,
+                           "started":  true,
+                           "ctl_path":  "\\\\.\\PeripheralLinkNetCtl",
+                           "class_iface_path":  "\\\\?\\ROOT#PERIPHERALLINK_VNET#0000#{cac88484-7515-4c03-82e6-71a87abac361}\\{9D2728A1-F7B5-4538-9920-C2EE2350EF33}",
+                           "hello_ok":  true,
+                           "hello_err":  0,
+                           "negotiated_fidelity":  3,
+                           "extra_ok":  true,
+                           "extra_detail":  "udp_tx_rx_roundtrip_192.0.2.2_no_default_route_no_forwarding_poll_cancel_cleanup_surprise_remove_ok"
+                       },
+    "test_result":  {
+                        "mode":  "test-only",
+                        "driver":  "pl_vnet",
+                        "found":  true,
+                        "instance_id":  "ROOT\\PERIPHERALLINK_VNET\\0000",
+                        "started":  true,
+                        "devnode_status":  25174027,
+                        "problem_number":  0,
+                        "ctl_path":  "\\\\.\\PeripheralLinkNetCtl",
+                        "class_iface_path":  "\\\\?\\ROOT#PERIPHERALLINK_VNET#0000#{cac88484-7515-4c03-82e6-71a87abac361}\\{9D2728A1-F7B5-4538-9920-C2EE2350EF33}",
+                        "hello_ok":  true,
+                        "hello_err":  0,
+                        "negotiated_fidelity":  3,
+                        "extra_ok":  true,
+                        "extra_detail":  "udp_tx_rx_roundtrip_192.0.2.2_no_default_route_no_forwarding_poll_cancel_cleanup_surprise_remove_ok",
+                        "ok":  true
+                    },
+    "remove_result":  {
+                          "mode":  "remove",
+                          "driver":  "pl_vnet",
+                          "removed_count":  1,
+                          "ok":  true
+                      },
+    "error":  ""
+}
