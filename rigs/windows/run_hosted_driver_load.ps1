@@ -333,12 +333,15 @@ try {
         $vnetAdapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
         if ($vnetAdapter) {
             $vnetBindings = @(Get-NetAdapterBinding -Name $vnetAdapter.Name -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
-            $bridgeHits = @($vnetBindings | Where-Object { $_.ComponentID -match 'bridge|vms_pp|ms_implat' })
+            # Match active bridge/vSwitch/MUX protocol bindings; exclude Windows Server's passive default NDIS filter ms_l2bridge
+            $bridgeHits = @($vnetBindings | Where-Object { $_.ComponentID -match '^(ms_bridge|ms_macbridge|vms_pp|ms_implat)$' })
+            $bridgeAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*MAC Bridge*' -or $_.InterfaceDescription -like '*Network Bridge*' })
+            $fwdEnabled = @(Get-NetIPInterface -InterfaceIndex $vnetAdapter.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.Forwarding -eq 'Enabled' })
             $defRoutes = @(Get-NetRoute -InterfaceIndex $vnetAdapter.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0" })
-            Write-Host ("pl_vnet adapter=$($vnetAdapter.Name) ifIndex=$($vnetAdapter.ifIndex) enabledBindings=[$((@($vnetBindings.ComponentID)) -join ',')] bridgeHits=$($bridgeHits.Count) defaultRoutes=$($defRoutes.Count)")
-            $pnpDevicesText += "`r`n=== pl_vnet isolation check ===`r`nName=$($vnetAdapter.Name) ifIndex=$($vnetAdapter.ifIndex) bridgeHits=$($bridgeHits.Count) defaultRoutes=$($defRoutes.Count)`r`nBindings: $((@($vnetBindings.ComponentID)) -join ', ')`r`n"
-            if ($bridgeHits.Count -gt 0 -or $defRoutes.Count -gt 0) {
-                throw "pl_vnet isolation check FAILED: bridgeHits=$($bridgeHits.Count) defaultRoutes=$($defRoutes.Count)"
+            Write-Host ("pl_vnet adapter=$($vnetAdapter.Name) ifIndex=$($vnetAdapter.ifIndex) enabledBindings=[$((@($vnetBindings.ComponentID)) -join ',')] bridgeHits=$($bridgeHits.Count) bridgeAdapters=$($bridgeAdapters.Count) fwdEnabled=$($fwdEnabled.Count) defaultRoutes=$($defRoutes.Count)")
+            $pnpDevicesText += "`r`n=== pl_vnet isolation check ===`r`nName=$($vnetAdapter.Name) ifIndex=$($vnetAdapter.ifIndex) bridgeHits=$($bridgeHits.Count) bridgeAdapters=$($bridgeAdapters.Count) fwdEnabled=$($fwdEnabled.Count) defaultRoutes=$($defRoutes.Count)`r`nBindings: $((@($vnetBindings.ComponentID)) -join ', ')`r`n"
+            if ($bridgeHits.Count -gt 0 -or $bridgeAdapters.Count -gt 0 -or $fwdEnabled.Count -gt 0 -or $defRoutes.Count -gt 0) {
+                throw "pl_vnet isolation check FAILED: bridgeHits=$($bridgeHits.Count) bridgeAdapters=$($bridgeAdapters.Count) fwdEnabled=$($fwdEnabled.Count) defaultRoutes=$($defRoutes.Count)"
             }
         }
     }

@@ -757,11 +757,13 @@ try {
             $vnetAd = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
             if ($vnetAd) {
                 $vb = @(Get-NetAdapterBinding -Name $vnetAd.Name -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
-                $bh = @($vb | Where-Object { $_.ComponentID -match 'bridge|vms_pp|ms_implat' })
+                $bh = @($vb | Where-Object { $_.ComponentID -match '^(ms_bridge|ms_macbridge|vms_pp|ms_implat)$' })
+                $ba = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*MAC Bridge*' -or $_.InterfaceDescription -like '*Network Bridge*' })
+                $fe = @(Get-NetIPInterface -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.Forwarding -eq 'Enabled' })
                 $dr = @(Get-NetRoute -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0" })
-                Write-RigLog ("pl_vnet isolation: name=$($vnetAd.Name) ifIndex=$($vnetAd.ifIndex) bindings=[$((@($vb.ComponentID)) -join ',')] bridgeHits=$($bh.Count) defaultRoutes=$($dr.Count)")
-                if ($bh.Count -gt 0 -or $dr.Count -gt 0) {
-                    throw "pl_vnet isolation FAILED in guest: bridgeHits=$($bh.Count) defaultRoutes=$($dr.Count)"
+                Write-RigLog ("pl_vnet isolation: name=$($vnetAd.Name) ifIndex=$($vnetAd.ifIndex) bindings=[$((@($vb.ComponentID)) -join ',')] bridgeHits=$($bh.Count) bridgeAdapters=$($ba.Count) fwdEnabled=$($fe.Count) defaultRoutes=$($dr.Count)")
+                if ($bh.Count -gt 0 -or $ba.Count -gt 0 -or $fe.Count -gt 0 -or $dr.Count -gt 0) {
+                    throw "pl_vnet isolation FAILED in guest: bridgeHits=$($bh.Count) bridgeAdapters=$($ba.Count) fwdEnabled=$($fe.Count) defaultRoutes=$($dr.Count)"
                 }
             }
         }

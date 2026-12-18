@@ -2344,6 +2344,25 @@ static bool run_vnet_complete_suite(const DriverSpec& spec,
     if (!vnet_find_luid_by_mac(kGuestMac, &luid, &ifIdx, 15000)) {
         return fail_with("adapter_luid_not_found");
     }
+    /* Wait for tcpip.sys IPv4 interface binding before checking forwarding or assigning IP */
+    {
+        bool ipIfReady = false;
+        const ULONGLONG ipIfDeadline = GetTickCount64() + 15000u;
+        do {
+            MIB_IPINTERFACE_ROW ipIf{};
+            InitializeIpInterfaceEntry(&ipIf);
+            ipIf.Family = AF_INET;
+            ipIf.InterfaceLuid = luid;
+            if (GetIpInterfaceEntry(&ipIf) == NO_ERROR) {
+                ipIfReady = true;
+                break;
+            }
+            Sleep(200);
+        } while (GetTickCount64() < ipIfDeadline);
+        if (!ipIfReady) {
+            return fail_with("ipv4_interface_not_bound");
+        }
+    }
     std::string isoErr;
     if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
         return fail_with("pre_ip_" + isoErr);
@@ -2386,7 +2405,12 @@ static bool run_vnet_complete_suite(const DriverSpec& spec,
         ipRow.DadState = IpDadStatePreferred;
         ipRow.SkipAsSource = TRUE; /* Never hijack unrelated outbound traffic on hosted runner */
         (void)DeleteUnicastIpAddressEntry(&ipRow);
-        DWORD ipRc = CreateUnicastIpAddressEntry(&ipRow);
+        DWORD ipRc = ERROR_NOT_FOUND;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            ipRc = CreateUnicastIpAddressEntry(&ipRow);
+            if (ipRc != ERROR_NOT_FOUND) break;
+            Sleep(200);
+        }
         if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
             cleanup_net();
             return fail_with("create_unicast_ip_failed=" + std::to_string(ipRc));
@@ -2412,7 +2436,12 @@ static bool run_vnet_complete_suite(const DriverSpec& spec,
         arpRow.IsRouter = FALSE;
         arpRow.IsUnreachable = FALSE;
         (void)DeleteIpNetEntry2(&arpRow);
-        DWORD arpRc = CreateIpNetEntry2(&arpRow);
+        DWORD arpRc = ERROR_NOT_FOUND;
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            arpRc = CreateIpNetEntry2(&arpRow);
+            if (arpRc != ERROR_NOT_FOUND) break;
+            Sleep(200);
+        }
         if (arpRc != NO_ERROR && arpRc != ERROR_OBJECT_ALREADY_EXISTS) {
             cleanup_net();
             return fail_with("create_ip_net_entry_failed=" + std::to_string(arpRc));

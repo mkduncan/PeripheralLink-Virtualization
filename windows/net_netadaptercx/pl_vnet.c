@@ -1764,6 +1764,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (dp == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    memset(dp, 0, sizeof(*dp));
     ctx->Datapath = dp;
     pl_vnet_core_attach_datapath(&ctx->Core, dp);
 
