@@ -24,7 +24,6 @@
 #include <linux/tty_driver.h>
 #include <linux/tty_flip.h>
 #include <linux/uaccess.h>
-#include <linux/version.h>
 #include <linux/wait.h>
 
 #include "pl_vtty_uapi.h"
@@ -192,13 +191,8 @@ static void pl_vtty_hangup(struct tty_struct *tty)
 	spin_unlock_irqrestore(&ep->pair->lock, flags);
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 static ssize_t pl_vtty_write(struct tty_struct *tty, const u8 *buf,
 			     size_t count)
-#else
-static int pl_vtty_write(struct tty_struct *tty, const unsigned char *buf,
-			 int count)
-#endif
 {
 	struct pl_vtty_end *ep = tty->driver_data;
 	struct pl_vtty_end *peer;
@@ -432,8 +426,10 @@ static int pl_vtty_handle_transact(struct pl_vtty_end *ep,
 		}
 	} else if (req.family_id == PL_VTTY_FAMILY_SERIAL) {
 		if (req.op_code == PL_VTTY_SER_GET_MODEM_LINES) {
-			u32 lines = pl_vtty_tiocm_to_contract(
-				pl_vtty_read_tiocm_locked(ep), ep->break_on);
+			unsigned int tiocm = pl_vtty_read_tiocm_locked(ep);
+			u32 lines = pl_vtty_tiocm_to_contract(tiocm,
+							      ep->break_on);
+
 			pl_vtty_put_le32(lines, reply);
 			pl_vtty_put_le32(0u, reply + 4);
 			rlen = 8;
@@ -455,11 +451,11 @@ static int pl_vtty_handle_transact(struct pl_vtty_end *ep,
 					forced |= TIOCM_CAR;
 				if (mask & PL_VTTY_MODEM_RI)
 					forced |= TIOCM_RNG;
-				old_in = pl_vtty_crosswire_inputs(
-					ep->out_lines, ep->peer->forced_in);
+				old_in = pl_vtty_crosswire_inputs(ep->out_lines,
+								  ep->peer->forced_in);
 				ep->peer->forced_in = forced;
-				new_in = pl_vtty_crosswire_inputs(
-					ep->out_lines, ep->peer->forced_in);
+				new_in = pl_vtty_crosswire_inputs(ep->out_lines,
+								  ep->peer->forced_in);
 				pl_vtty_update_icount_locked(ep->peer, old_in,
 							     new_in);
 				resp.status = PL_VTTY_STATUS_OK;
@@ -475,36 +471,28 @@ static int pl_vtty_handle_transact(struct pl_vtty_end *ep,
 				if (emask & PL_VTTY_SERERR_FRAMING) {
 					peer->icount.frame++;
 					if (peer->open_count > 0u) {
-						tty_insert_flip_char(
-							&peer->port, 0,
-							TTY_FRAME);
+						tty_insert_flip_char(&peer->port, 0, TTY_FRAME);
 						injected = true;
 					}
 				}
 				if (emask & PL_VTTY_SERERR_PARITY) {
 					peer->icount.parity++;
 					if (peer->open_count > 0u) {
-						tty_insert_flip_char(
-							&peer->port, 0,
-							TTY_PARITY);
+						tty_insert_flip_char(&peer->port, 0, TTY_PARITY);
 						injected = true;
 					}
 				}
 				if (emask & PL_VTTY_SERERR_OVERRUN) {
 					peer->icount.overrun++;
 					if (peer->open_count > 0u) {
-						tty_insert_flip_char(
-							&peer->port, 0,
-							TTY_OVERRUN);
+						tty_insert_flip_char(&peer->port, 0, TTY_OVERRUN);
 						injected = true;
 					}
 				}
 				if (emask & PL_VTTY_SERERR_BREAK) {
 					peer->icount.brk++;
 					if (peer->open_count > 0u) {
-						tty_insert_flip_char(
-							&peer->port, 0,
-							TTY_BREAK);
+						tty_insert_flip_char(&peer->port, 0, TTY_BREAK);
 						injected = true;
 					}
 				}

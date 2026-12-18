@@ -53,7 +53,10 @@ if [ -d "/lib/modules/${KVER}/build" ] && [ -d "$VIRT_ROOT/linux/kmod/pl_vtty" ]
     rm -rf "$VTTY_BUILD"
     cp -R "$VIRT_ROOT/linux/kmod/pl_vtty" "$VTTY_BUILD"
     make -C "/lib/modules/${KVER}/build" M="$VTTY_BUILD" modules
-    gcc -std=c11 -Wall -Wextra -Werror -pthread -O2 "$VTTY_BUILD/test_pl_vtty_runtime.c" -o "$IO_DIR/project/bin/test_pl_vtty_runtime"
+    CONTRACT_DIR="${CONTRACT_DIR:-$(cd "$VIRT_ROOT/../PeripheralLink-Contract" && pwd)}"
+    gcc -std=c11 -Wall -Wextra -Werror -pthread -O2 "-I$CONTRACT_DIR/include" \
+        "$VTTY_BUILD/test_pl_vtty_runtime.c" "$CONTRACT_DIR/src/pl_contract_wire.c" \
+        -o "$IO_DIR/project/bin/test_pl_vtty_runtime"
     mkdir -p "$IO_DIR/project/kmod"
     cp "$VTTY_BUILD/pl_vtty.ko" "$IO_DIR/project/kmod/pl_vtty.ko"
 fi

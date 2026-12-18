@@ -169,7 +169,9 @@ if [ -d "$VIRT_ROOT/linux/kmod/pl_vtty" ] && [ -d "$CACHE_DIR/kbuild" ]; then
         exit 1
     fi
 
-    gcc -std=c11 -Wall -Wextra -Werror -pthread -O2 "$VTTY_BUILD/test_pl_vtty_runtime.c" -o "$IO_DIR/project/bin/test_pl_vtty_runtime"
+    gcc -std=c11 -Wall -Wextra -Werror -pthread -O2 "-I$CONTRACT_DIR/include" \
+        "$VTTY_BUILD/test_pl_vtty_runtime.c" "$CONTRACT_DIR/src/pl_contract_wire.c" \
+        -o "$IO_DIR/project/bin/test_pl_vtty_runtime"
     mkdir -p "$IO_DIR/project/kmod"
     cp "$VTTY_BUILD/pl_vtty.ko" "$IO_DIR/project/kmod/pl_vtty.ko"
     cp "$VTTY_BUILD/pl_vtty_kunit.ko" "$IO_DIR/project/kmod/pl_vtty_kunit.ko"
