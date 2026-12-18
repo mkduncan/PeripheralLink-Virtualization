@@ -1,0 +1,34 @@
+[+125ms] install_and_test_enter:pl_vnet
+[+453ms] vnet:1_ping
+[+469ms] vnet:2_link_and_impairment
+[+469ms] vnet:3_find_luid_and_isolation
+[+469ms] vnet:4_udp_tx_rx_roundtrip
+[+547ms] vnet:5_poll_cancel_cleanup
+[+672ms] vnet:6_surprise_remove
+[+1219ms] vnet:6_restart
+[+1219ms] restart_devnode_enter
+[+1219ms] restart_devnode_disable_attempt=0 prob=43 st=25175041
+[+1469ms] restart_devnode_enable
+[+1859ms] restart_devnode_started_attempt=1
+[+1859ms] final_close_ctl_enter
+[+1859ms] final_close_ctl_exit
+[+1859ms] install_and_test_after_tests:udp_tx_rx_roundtrip_192.0.2.2_no_default_route_no_forwarding_poll_cancel_cleanup_surprise_remove_ok
+[+0ms] test_only_enter:pl_vnet
+[+15ms] vnet:1_ping
+[+47ms] vnet:2_link_and_impairment
+[+62ms] vnet:3_find_luid_and_isolation
+[+62ms] vnet:4_udp_tx_rx_roundtrip
+[+109ms] vnet:5_poll_cancel_cleanup
+[+218ms] vnet:6_surprise_remove
+[+750ms] vnet:6_restart
+[+750ms] restart_devnode_enter
+[+750ms] restart_devnode_disable_attempt=0 prob=43 st=25175041
+[+1015ms] restart_devnode_enable
+[+1281ms] restart_devnode_started_attempt=1
+[+1281ms] final_close_ctl_enter
+[+1281ms] final_close_ctl_exit
+[+0ms] remove_enter:pl_vnet
+[+0ms] remove_di_uninstall_call:ROOT\PERIPHERALLINK_VNET\0000
+[+125ms] remove_di_uninstall_ret=true
+[+125ms] remove_no_more_devnode
+[+125ms] remove_exit
