@@ -2,9 +2,9 @@
  * PeripheralLink Virtual USB Host Controller Driver Core + KMDF/UdeCx Entry Points.
  *
  * The core state machine (`pl_vusb_*`) is unit-tested and fuzzed in user mode;
- * the KMDF + UdeCx WDK path (`PL_BUILD_WDK_KMDF`) compiles at /W4 /WX and links
- * unsigned (`pl_vusb.sys`) in CI against NuGet WDK (never loaded; broker URB
- * forwarding and VM runtime verification pending).
+ * the KMDF + UdeCx WDK path (`PL_BUILD_WDK_KMDF`) forwards endpoint URBs
+ * through a manual WDFQUEUE to the user-mode broker via `IOCTL_PL_POLL_EVENT`
+ * and `PL_USB_OP_COMPLETE_URB`, and compiles at /W4 /WX against NuGet WDK.
  *
  * Test USB identity policy: pid.codes VID 0x1209, PIDs 0x0001..0x000F
  * (for private testing only; not unique; must not be redistributed on physical hardware).
@@ -2129,6 +2129,7 @@ static BOOLEAN PlVUsbCompleteUrbByToken(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
     WDFREQUEST retrieved = NULL;
     BOOLEAN isIn = FALSE;
     ULONG i;
+    ULONG restarts = 0u;
 
     if (Token == 0u || ctx->Lock == NULL) {
         return FALSE;
@@ -2159,6 +2160,11 @@ static BOOLEAN PlVUsbCompleteUrbByToken(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
             prev = NULL;
         }
         if (!NT_SUCCESS(st) || cur == NULL) {
+            if (st == STATUS_NOT_FOUND && restarts < 16u) {
+                restarts++;
+                prev = NULL;
+                continue;
+            }
             return FALSE;
         }
         if (cur == targetReq) {
@@ -2240,6 +2246,7 @@ _Use_decl_annotations_
 static VOID EvtPendingUrbCanceledOnQueue(WDFQUEUE Queue, WDFREQUEST Request) {
     WDFDEVICE device = WdfIoQueueGetDevice(Queue);
     PPL_VUSB_CONTROLLER_WDF_CTX ctx = PlVUsbGetControllerCtx(device);
+    BOOLEAN notify = FALSE;
     ULONG i;
 
     if (ctx->Lock != NULL) {
@@ -2247,6 +2254,16 @@ static VOID EvtPendingUrbCanceledOnQueue(WDFQUEUE Queue, WDFREQUEST Request) {
         if (ctx->Broker != NULL) {
             for (i = 0u; i < PL_VUSB_MAX_PENDING_URBS; ++i) {
                 if (ctx->Broker->Pending[i].InUse && ctx->Broker->Pending[i].Request == Request) {
+                    if (ctx->Broker->Pending[i].Delivered && ctx->Core != NULL) {
+                        PlCancelPayload cp;
+                        uint8_t cpRaw[PL_CANCEL_PAYLOAD_SIZE];
+                        cp.target_request_id = ctx->Broker->Pending[i].Token;
+                        if (pl_cancel_encode(&cp, cpRaw, sizeof(cpRaw)) == PL_CSTATUS_OK) {
+                            usb_push_event(ctx->Core, PL_FAMILY_CONTROL, PL_OP_CANCEL,
+                                           ctx->Broker->Pending[i].DeviceId, cpRaw, sizeof(cpRaw));
+                            notify = TRUE;
+                        }
+                    }
                     ctx->Broker->Pending[i].InUse = FALSE;
                     break;
                 }
@@ -2255,6 +2272,9 @@ static VOID EvtPendingUrbCanceledOnQueue(WDFQUEUE Queue, WDFREQUEST Request) {
         WdfSpinLockRelease(ctx->Lock);
     }
     PlVUsbCompleteUrb(Request, STATUS_CANCELLED, 0, FALSE, 0u);
+    if (notify) {
+        PlVUsbDrainPollQueue(ctx);
+    }
 }
 
 _Use_decl_annotations_
@@ -2918,12 +2938,13 @@ static VOID EvtCtlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                           ? (reqPayload + PL_USB_URB_HEADER_SIZE)
                                           : NULL;
                     size_t inDataLen = reqPayloadLen - PL_USB_URB_HEADER_SIZE;
-                    if (PlVUsbCompleteUrbByToken(ctx, reqHdr.request_id, &compUrb, inData, inDataLen)) {
+                    {
+                        BOOLEAN done = PlVUsbCompleteUrbByToken(ctx, reqHdr.request_id, &compUrb, inData, inDataLen);
                         PlContractHeader ack;
                         pl_contract_header_init(&ack, PL_FAMILY_USB, PL_USB_OP_COMPLETE_URB,
                                                 reqHdr.request_id, reqHdr.session_id, reqHdr.device_id);
                         ack.flags = PL_CFLAG_RESPONSE;
-                        ack.status = PL_CSTATUS_OK;
+                        ack.status = done ? PL_CSTATUS_OK : PL_CSTATUS_NOT_FOUND;
                         if (ctx->Lock != NULL) {
                             WdfSpinLockAcquire(ctx->Lock);
                             if (ctx->Core != NULL) {

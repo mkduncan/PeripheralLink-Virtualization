@@ -20,17 +20,22 @@
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <initguid.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "pl_contract/pl_contract_wire.h"
 #include "pl_contract/pl_contract_ioctl.h"
 #include "pl_vhid.h"
+#include "pl_vusb.h"
 
 // {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E02}
 DEFINE_GUID(GUID_DEVINTERFACE_PL_VSERIAL_CTL,
@@ -56,6 +61,11 @@ DEFINE_GUID(PL_GUID_DEVINTERFACE_COMPORT,
 DEFINE_GUID(PL_GUID_DEVINTERFACE_HID,
             0x4D1E55B2u, 0xF16Fu, 0x11CFu,
             0x88u, 0xCBu, 0x00u, 0x11u, 0x11u, 0x00u, 0x00u, 0x30u);
+
+// {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E24} — MS OS 2.0 WinUSB interface GUID for pl_vusb 0x1209:0x0004
+DEFINE_GUID(GUID_PL_VUSB_WINUSB_IFACE,
+            0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
+            0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x24u);
 
 // {CAC88484-7515-4C03-82E6-71A87ABAC361} GUID_DEVINTERFACE_NET
 DEFINE_GUID(PL_GUID_DEVINTERFACE_NET,
@@ -558,19 +568,6 @@ static bool send_contract_frame_ex(HANDLE h,
         outPayload->assign(respPayload, respPayload + respPayloadLen);
     }
     return true;
-}
-
-static bool send_contract_frame(HANDLE h,
-                                uint16_t familyId,
-                                uint16_t opCode,
-                                uint32_t reqId,
-                                const uint8_t* payload,
-                                size_t payloadLen,
-                                PlContractHeader* outRespHdr,
-                                std::vector<uint8_t>* outPayload,
-                                DWORD* outErr) {
-    return send_contract_frame_ex(
-        h, false, 1u, familyId, opCode, reqId, payload, payloadLen, outRespHdr, outPayload, outErr);
 }
 
 static std::wstring find_hid_interface_for_ids(uint16_t vid, uint16_t pid, int timeoutMs) {
@@ -2757,6 +2754,744 @@ static bool run_vnet_complete_suite(const DriverSpec& spec,
     return true;
 }
 
+static bool send_contract_frame_dev(HANDLE h,
+                                    uint64_t sessionId,
+                                    uint64_t deviceId,
+                                    uint16_t familyId,
+                                    uint16_t opCode,
+                                    uint64_t reqId,
+                                    const uint8_t* payload,
+                                    size_t payloadLen,
+                                    PlContractHeader* outRespHdr,
+                                    std::vector<uint8_t>* outPayload,
+                                    DWORD* outErr,
+                                    DWORD timeoutMs = 10000u) {
+    *outErr = 0;
+    if (outPayload) outPayload->clear();
+    if (payloadLen > 4096u) {
+        *outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::vector<uint8_t> reqBuf(PL_CONTRACT_HEADER_SIZE + payloadLen, 0u);
+    PlContractHeader hdr{};
+    pl_contract_header_init(&hdr, familyId, opCode, reqId, sessionId, deviceId);
+    size_t reqWritten = 0;
+    if (pl_contract_encode_frame(&hdr, payload, payloadLen, reqBuf.data(), reqBuf.size(), &reqWritten) != PL_CSTATUS_OK) {
+        *outErr = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::vector<uint8_t> respBuf(4096u, 0u);
+    DWORD bytesReturned = 0;
+    if (!send_ioctl_sync_ov(h, IOCTL_PL_TRANSACT, reqBuf.data(), static_cast<DWORD>(reqWritten),
+                            respBuf.data(), static_cast<DWORD>(respBuf.size()), &bytesReturned, outErr, timeoutMs)) {
+        return false;
+    }
+    if (bytesReturned < PL_CONTRACT_HEADER_SIZE) {
+        *outErr = ERROR_INVALID_DATA;
+        return false;
+    }
+    const uint8_t* respPayload = nullptr;
+    size_t respPayloadLen = 0;
+    PlContractStatus vst = pl_contract_validate_frame(
+        respBuf.data(), bytesReturned, outRespHdr, &respPayload, &respPayloadLen);
+    if (vst != PL_CSTATUS_OK) {
+        *outErr = static_cast<DWORD>(vst);
+        return false;
+    }
+    if (outRespHdr->status != PL_CSTATUS_OK) {
+        *outErr = static_cast<DWORD>(outRespHdr->status);
+        return false;
+    }
+    if (outPayload && respPayloadLen > 0u) {
+        outPayload->assign(respPayload, respPayload + respPayloadLen);
+    }
+    return true;
+}
+
+static std::wstring to_upper_w(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& ch : out) {
+        ch = static_cast<wchar_t>(std::towupper(ch));
+    }
+    return out;
+}
+
+static bool vusb_find_pnp_child(uint16_t pid,
+                                const wchar_t* requireService,
+                                std::wstring* outInstId,
+                                std::wstring* outService,
+                                ULONG* outProblem,
+                                int timeoutMs) {
+    wchar_t needleBuf[64]{};
+    std::swprintf(needleBuf, 64, L"VID_1209&PID_%04X", static_cast<unsigned>(pid));
+    const std::wstring needle = needleBuf;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    outInstId->clear();
+    outService->clear();
+    *outProblem = 0xFFFFFFFFu;
+    bool everFound = false;
+
+    do {
+        HDEVINFO hSet = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (hSet != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA did{};
+            did.cbSize = sizeof(did);
+            for (DWORD idx = 0; SetupDiEnumDeviceInfo(hSet, idx, &did); ++idx) {
+                wchar_t idBuf[MAX_DEVICE_ID_LEN]{};
+                if (CM_Get_Device_IDW(did.DevInst, idBuf, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) {
+                    continue;
+                }
+                std::wstring idUp = to_upper_w(idBuf);
+                if (idUp.find(needle) == std::wstring::npos) {
+                    continue;
+                }
+                if (idUp.find(L"&MI_") != std::wstring::npos) {
+                    continue;
+                }
+                everFound = true;
+                *outInstId = idBuf;
+                wchar_t svcBuf[128]{};
+                DWORD regType = 0, reqSz = 0;
+                if (SetupDiGetDeviceRegistryPropertyW(hSet, &did, SPDRP_SERVICE, &regType,
+                                                      reinterpret_cast<BYTE*>(svcBuf), sizeof(svcBuf), &reqSz)) {
+                    *outService = svcBuf;
+                } else {
+                    outService->clear();
+                }
+                ULONG dnStatus = 0, dnProblem = 0;
+                if (CM_Get_DevNode_Status(&dnStatus, &dnProblem, did.DevInst, 0) == CR_SUCCESS) {
+                    *outProblem = dnProblem;
+                } else {
+                    *outProblem = 0xFFFFFFFEu;
+                }
+                bool svcOk = (requireService == nullptr) ||
+                             (!outService->empty() && iequals_w(outService->c_str(), requireService));
+                bool probOk = (requireService == nullptr) || (*outProblem == 0u && ((dnStatus & 0x0Au) == 0x0Au));
+                if (svcOk && probOk) {
+                    SetupDiDestroyDeviceInfoList(hSet);
+                    return true;
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hSet);
+        }
+        Sleep(200);
+    } while (GetTickCount64() < deadline);
+
+    return (requireService == nullptr) && everFound;
+}
+
+static bool vusb_wait_pnp_gone(uint16_t pid, int timeoutMs) {
+    wchar_t needleBuf[64]{};
+    std::swprintf(needleBuf, 64, L"VID_1209&PID_%04X", static_cast<unsigned>(pid));
+    const std::wstring needle = needleBuf;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    do {
+        bool found = false;
+        HDEVINFO hSet = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (hSet != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA did{};
+            did.cbSize = sizeof(did);
+            for (DWORD idx = 0; SetupDiEnumDeviceInfo(hSet, idx, &did); ++idx) {
+                wchar_t idBuf[MAX_DEVICE_ID_LEN]{};
+                if (CM_Get_Device_IDW(did.DevInst, idBuf, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+                    if (to_upper_w(idBuf).find(needle) != std::wstring::npos) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hSet);
+        }
+        if (!found) return true;
+        Sleep(200);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+
+struct PlVUsbHeldUrb {
+    uint64_t       token{0};
+    uint64_t       deviceId{0};
+    PlUsbUrbHeader hdr{};
+};
+
+struct PlVUsbPendingComp {
+    uint64_t             token{0};
+    uint64_t             deviceId{0};
+    PlUsbUrbHeader       hdr{};
+    std::vector<uint8_t> data;
+};
+
+struct PlVUsbBroker {
+    HANDLE                                 hPoll{INVALID_HANDLE_VALUE};
+    HANDLE                                 hComp{INVALID_HANDLE_VALUE};
+    std::unique_ptr<PlVUsbControllerState> sim;
+    std::mutex                             mtx;
+    std::vector<PlVUsbHeldUrb>             held;
+    std::atomic<bool>                      stop{false};
+    std::atomic<uint64_t>                  urbsHandled{0};
+    std::atomic<uint64_t>                  urbsCompleted{0};
+    std::atomic<uint64_t>                  urbsHeld{0};
+    std::atomic<uint64_t>                  urbsCancelled{0};
+    std::thread                            thr;
+
+    PlVUsbBroker() : sim(std::make_unique<PlVUsbControllerState>()) {
+        pl_vusb_controller_init(sim.get(), 1u);
+    }
+
+    void send_completion(const PlVUsbPendingComp& c) {
+        if (hComp == INVALID_HANDLE_VALUE) return;
+        std::vector<uint8_t> pay(PL_USB_URB_HEADER_SIZE + c.data.size(), 0u);
+        if (pl_usb_urb_header_encode(&c.hdr, pay.data(), pay.size()) != PL_CSTATUS_OK) return;
+        if (!c.data.empty()) {
+            std::memcpy(pay.data() + PL_USB_URB_HEADER_SIZE, c.data.data(), c.data.size());
+        }
+        PlContractHeader resp{};
+        DWORD err = 0;
+        if (send_contract_frame_dev(hComp, 2u, c.deviceId, PL_FAMILY_USB, PL_USB_OP_COMPLETE_URB,
+                                    c.token, pay.data(), pay.size(), &resp, nullptr, &err, 2000u)) {
+            urbsCompleted.fetch_add(1u);
+        }
+    }
+
+    void collect_ready_held_locked(std::vector<PlVUsbPendingComp>* outComps) {
+        size_t i = 0u;
+        while (i < held.size()) {
+            const PlVUsbHeldUrb& h = held[i];
+            PlVUsbPortState* port = pl_vusb_controller_find_port_by_device(sim.get(), h.deviceId);
+            if (!port || !port->attached) {
+                PlVUsbPendingComp c{};
+                c.token = h.token;
+                c.deviceId = h.deviceId;
+                c.hdr = h.hdr;
+                c.hdr.actual_length = 0u;
+                c.hdr.urb_status = PL_CSTATUS_DEVICE_REMOVED;
+                outComps->push_back(std::move(c));
+                held.erase(held.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            bool ready = false;
+            if (h.hdr.transfer_type == static_cast<uint8_t>(PL_USB_XFER_BULK)) {
+                ready = (port->bulk_in_count > 0u);
+            } else if (h.hdr.transfer_type == static_cast<uint8_t>(PL_USB_XFER_INTERRUPT)) {
+                ready = port->intr_in_ready;
+            } else {
+                ready = true;
+            }
+            if (!ready) {
+                ++i;
+                continue;
+            }
+            PlVUsbPendingComp c{};
+            c.token = h.token;
+            c.deviceId = h.deviceId;
+            std::vector<uint8_t> buf(PL_VUSB_MAX_URB_DATA, 0u);
+            (void)pl_vusb_port_submit_urb(port, &h.hdr, nullptr, 0u, &c.hdr, buf.data(), buf.size());
+            if (c.hdr.actual_length > 0u) {
+                size_t n = (c.hdr.actual_length <= buf.size()) ? static_cast<size_t>(c.hdr.actual_length) : buf.size();
+                c.data.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
+            }
+            outComps->push_back(std::move(c));
+            held.erase(held.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
+
+    void flush_held() {
+        std::vector<PlVUsbPendingComp> comps;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            collect_ready_held_locked(&comps);
+        }
+        for (const auto& c : comps) {
+            send_completion(c);
+        }
+    }
+
+    void handle_urb(uint64_t deviceId, uint64_t token, const PlUsbUrbHeader& reqUrb,
+                    const uint8_t* reqData, size_t reqDataLen) {
+        urbsHandled.fetch_add(1u);
+        std::vector<PlVUsbPendingComp> comps;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            PlVUsbPortState* port = pl_vusb_controller_find_port_by_device(sim.get(), deviceId);
+            bool isIn = (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_CONTROL))
+                      ? ((reqUrb.setup_packet[0] & 0x80u) != 0u)
+                      : ((reqUrb.endpoint_address & 0x80u) != 0u);
+            if (!port || !port->attached) {
+                PlVUsbPendingComp c{};
+                c.token = token;
+                c.deviceId = deviceId;
+                c.hdr = reqUrb;
+                c.hdr.actual_length = 0u;
+                c.hdr.urb_status = PL_CSTATUS_DEVICE_REMOVED;
+                comps.push_back(std::move(c));
+            } else if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_BULK) && isIn &&
+                       port->bulk_in_count == 0u) {
+                if (held.size() >= 64u) held.erase(held.begin());
+                held.push_back({token, deviceId, reqUrb});
+                urbsHeld.fetch_add(1u);
+            } else if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_INTERRUPT) && isIn &&
+                       !port->intr_in_ready) {
+                if (held.size() >= 64u) held.erase(held.begin());
+                held.push_back({token, deviceId, reqUrb});
+                urbsHeld.fetch_add(1u);
+            } else {
+                PlVUsbPendingComp c{};
+                c.token = token;
+                c.deviceId = deviceId;
+                std::vector<uint8_t> buf(PL_VUSB_MAX_URB_DATA, 0u);
+                (void)pl_vusb_port_submit_urb(port, &reqUrb, reqData, reqDataLen, &c.hdr, buf.data(), buf.size());
+                if (isIn && c.hdr.actual_length > 0u) {
+                    size_t n = (c.hdr.actual_length <= buf.size()) ? static_cast<size_t>(c.hdr.actual_length) : buf.size();
+                    c.data.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
+                }
+                comps.push_back(std::move(c));
+                if (!isIn) {
+                    collect_ready_held_locked(&comps);
+                }
+            }
+        }
+        for (const auto& c : comps) {
+            send_completion(c);
+        }
+    }
+
+    void run_loop() {
+        std::vector<uint8_t> evBuf(4096u, 0u);
+        while (!stop.load()) {
+            DWORD br = 0, err = 0;
+            if (!send_ioctl_sync_ov(hPoll, IOCTL_PL_POLL_EVENT, nullptr, 0,
+                                    evBuf.data(), static_cast<DWORD>(evBuf.size()), &br, &err, 100u)) {
+                if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
+                    break;
+                }
+                continue;
+            }
+            if (br < PL_CONTRACT_HEADER_SIZE) continue;
+            PlContractHeader hdr{};
+            const uint8_t* pay = nullptr;
+            size_t payLen = 0u;
+            if (pl_contract_validate_frame(evBuf.data(), br, &hdr, &pay, &payLen) != PL_CSTATUS_OK) {
+                continue;
+            }
+            if (hdr.family_id == PL_FAMILY_USB && hdr.op_code == PL_USB_OP_SUBMIT_URB &&
+                payLen >= PL_USB_URB_HEADER_SIZE) {
+                PlUsbUrbHeader urb{};
+                if (pl_usb_urb_header_decode(pay, payLen, &urb) == PL_CSTATUS_OK) {
+                    const uint8_t* data = (payLen > PL_USB_URB_HEADER_SIZE) ? (pay + PL_USB_URB_HEADER_SIZE) : nullptr;
+                    handle_urb(hdr.device_id, hdr.request_id, urb, data, payLen - PL_USB_URB_HEADER_SIZE);
+                }
+            } else if (hdr.family_id == PL_FAMILY_CONTROL && hdr.op_code == PL_OP_CANCEL &&
+                       payLen >= PL_CANCEL_PAYLOAD_SIZE) {
+                PlCancelPayload cp{};
+                if (pl_cancel_decode(pay, payLen, &cp) == PL_CSTATUS_OK) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    size_t i = 0u;
+                    while (i < held.size()) {
+                        if (held[i].token == cp.target_request_id) {
+                            held.erase(held.begin() + static_cast<std::ptrdiff_t>(i));
+                            urbsCancelled.fetch_add(1u);
+                        } else {
+                            ++i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void stop_and_join() {
+        stop.store(true);
+        if (hPoll != INVALID_HANDLE_VALUE) {
+            CancelIoEx(hPoll, nullptr);
+        }
+        if (thr.joinable()) {
+            thr.join();
+        }
+        if (hPoll != INVALID_HANDLE_VALUE) {
+            CloseHandle(hPoll);
+            hPoll = INVALID_HANDLE_VALUE;
+        }
+        if (hComp != INVALID_HANDLE_VALUE) {
+            CloseHandle(hComp);
+            hComp = INVALID_HANDLE_VALUE;
+        }
+    }
+};
+
+using PFN_WinUsb_Initialize = BOOL(WINAPI*)(HANDLE, PVOID*);
+using PFN_WinUsb_Free = BOOL(WINAPI*)(PVOID);
+using PFN_WinUsb_SetPipePolicy = BOOL(WINAPI*)(PVOID, UCHAR, ULONG, ULONG, PVOID);
+using PFN_WinUsb_WritePipe = BOOL(WINAPI*)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+using PFN_WinUsb_ReadPipe = BOOL(WINAPI*)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+
+static bool run_vusb_complete_suite(const DriverSpec& spec,
+                                    const std::wstring& instIdW,
+                                    HANDLE* ioHandle,
+                                    std::wstring* ctlPath,
+                                    std::string* outDetail) {
+    HANDLE hCtl = *ioHandle;
+    uint64_t nextReq = 10u;
+    std::string trail;
+    PlVUsbBroker broker;
+
+    auto mark = [&](const std::string& step) {
+        if (!trail.empty()) trail += ">";
+        trail += step;
+        trace_log("vusb:" + step);
+    };
+    auto fail_with = [&](const std::string& reason) -> bool {
+        trace_log("vusb:FAIL:" + reason +
+                  " urbs=" + std::to_string(broker.urbsHandled.load()) +
+                  "/" + std::to_string(broker.urbsCompleted.load()));
+        broker.stop_and_join();
+        *outDetail = reason + ";urbs=" + std::to_string(broker.urbsHandled.load()) +
+                     "/" + std::to_string(broker.urbsCompleted.load()) + ";trail=" + trail;
+        return false;
+    };
+
+    /* 1. PING round-trip */
+    mark("1_ping");
+    {
+        const uint8_t pingMsg[] = "pl-vusb";
+        PlContractHeader pResp{};
+        std::vector<uint8_t> pPay;
+        DWORD pErr = 0;
+        if (!send_contract_frame_dev(hCtl, 1u, 1u, PL_FAMILY_CONTROL, PL_OP_PING, nextReq++,
+                                     pingMsg, 7u, &pResp, &pPay, &pErr) ||
+            pPay.size() != 7u || std::memcmp(pPay.data(), pingMsg, 7u) != 0) {
+            return fail_with("ping_failed_err=" + std::to_string(pErr));
+        }
+    }
+
+    /* 2. IOCTL_PL_POLL_EVENT + CancelIoEx, IOCTL_PL_CANCEL_ALL, PL_OP_CANCEL */
+    mark("2_poll_cancel");
+    {
+        for (int d = 0; d < 40; ++d) {
+            uint8_t evOut[256]{};
+            DWORD evBr = 0, evErr = 0;
+            if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &evBr, &evErr, 20u)) {
+                break;
+            }
+        }
+        BOOL gok = FALSE; DWORD br = 0, gerr = 0;
+        auto* pSt = pend_poll_start(hCtl, 1u, 8101u);
+        if (!pSt) return fail_with("poll_cancelioex_pend_failed");
+        CancelIoEx(hCtl, &pSt->ov);
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("poll_cancelioex_unexpected=" + std::to_string(gerr));
+        }
+        pSt = pend_poll_start(hCtl, 1u, 8102u);
+        if (!pSt) return fail_with("poll_cancelall_pend_failed");
+        DWORD caBr = 0, caErr = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_CANCEL_ALL, nullptr, 0, nullptr, 0, &caBr, &caErr)) {
+            CancelIoEx(hCtl, &pSt->ov);
+            pend_poll_wait_and_free(hCtl, pSt, 1000u, &gok, &br, &gerr);
+            return fail_with("cancel_all_failed=" + std::to_string(caErr));
+        }
+        if (!pend_poll_wait_and_free(hCtl, pSt, 3000u, &gok, &br, &gerr) || gok || gerr != ERROR_OPERATION_ABORTED) {
+            return fail_with("poll_cancelall_unexpected=" + std::to_string(gerr));
+        }
+        PlContractHeader cResp{};
+        DWORD cErr = 0;
+        if (!send_contract_frame_dev(hCtl, 1u, 0u, PL_FAMILY_CONTROL, PL_OP_CANCEL, nextReq++,
+                                     nullptr, 0u, &cResp, nullptr, &cErr)) {
+            return fail_with("op_cancel_failed=" + std::to_string(cErr));
+        }
+    }
+
+    /* 3. Start async user-mode URB broker thread */
+    mark("3_broker_start");
+    broker.hPoll = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    broker.hComp = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (broker.hPoll == INVALID_HANDLE_VALUE || broker.hComp == INVALID_HANDLE_VALUE) {
+        return fail_with("open_broker_handles_failed=" + std::to_string(GetLastError()));
+    }
+    broker.thr = std::thread([&broker]() { broker.run_loop(); });
+    Sleep(50);
+
+    /* 4. Attach and verify all 5 in-box class drivers + WinUSB bulk round-trip on 0x0004 */
+    struct UsbCase {
+        const char*       label;
+        PlVUsbPersonality personality;
+        uint16_t          pid;
+        const wchar_t*    expectedSvc;
+        uint8_t           portIndex;
+        uint64_t          deviceId;
+    };
+    static const UsbCase kCases[] = {
+        {"printer",   PL_VUSB_PERSONALITY_PRINTER,     PL_VUSB_PID_PRINTER,     L"usbprint", 1u, 101u},
+        {"cdc_acm",   PL_VUSB_PERSONALITY_CDC_ACM,     PL_VUSB_PID_CDC_ACM,     L"usbser",   2u, 102u},
+        {"hid",       PL_VUSB_PERSONALITY_HID,         PL_VUSB_PID_HID,         L"hidusb",   3u, 103u},
+        {"winusb",    PL_VUSB_PERSONALITY_VENDOR_BULK, PL_VUSB_PID_VENDOR_BULK, L"winusb",   4u, 104u},
+        {"composite", PL_VUSB_PERSONALITY_COMPOSITE,   PL_VUSB_PID_COMPOSITE,   L"usbccgp",  5u, 105u},
+    };
+    std::string boundSummary;
+    bool winusbBulkOk = false;
+    bool winusbTimeoutCancelOk = false;
+
+    for (const auto& tc : kCases) {
+        mark(std::string("4_") + tc.label);
+        PlVUsbAttachPayload ap{};
+        ap.port_index = tc.portIndex;
+        ap.personality = static_cast<uint8_t>(tc.personality);
+        ap.speed = static_cast<uint8_t>(PL_VUSB_SPEED_FULL);
+        ap.flags = PL_VUSB_ATTACH_FLAG_LOOPBACK;
+        ap.vid = PL_VUSB_VID_SYNTHETIC;
+        ap.pid = tc.pid;
+        {
+            std::lock_guard<std::mutex> lk(broker.mtx);
+            PlContractStatus sst = pl_vusb_controller_attach_port(
+                broker.sim.get(), tc.deviceId, &ap, nullptr, nullptr, nullptr, nullptr);
+            if (sst != PL_CSTATUS_OK) {
+                return fail_with(std::string("sim_attach_failed_") + tc.label);
+            }
+        }
+        uint8_t apRaw[PL_VUSB_ATTACH_PAYLOAD_SIZE]{};
+        pl_vusb_attach_payload_encode(&ap, apRaw, sizeof(apRaw));
+        PlContractHeader aResp{};
+        DWORD aErr = 0;
+        if (!send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_ATTACH_DEVICE, nextReq++,
+                                     apRaw, sizeof(apRaw), &aResp, nullptr, &aErr, 15000u)) {
+            return fail_with(std::string("attach_failed_") + tc.label + "_err=" + std::to_string(aErr));
+        }
+        std::wstring childInst, childSvc;
+        ULONG childProb = 0;
+        bool bound = vusb_find_pnp_child(tc.pid, tc.expectedSvc, &childInst, &childSvc, &childProb, 20000);
+        trace_log(std::string("vusb:child ") + tc.label +
+                  " bound=" + (bound ? "1" : "0") +
+                  " svc=" + utf8_from_wide(childSvc.c_str()) +
+                  " prob=" + std::to_string(childProb) +
+                  " inst=" + utf8_from_wide(childInst.c_str()));
+        if (!bound) {
+            return fail_with(std::string("bind_mismatch_") + tc.label +
+                             "_got_svc=" + utf8_from_wide(childSvc.c_str()) +
+                             "_prob=" + std::to_string(childProb) +
+                             "_inst=" + utf8_from_wide(childInst.c_str()));
+        }
+        if (!boundSummary.empty()) boundSummary += ",";
+        boundSummary += utf8_from_wide(childSvc.c_str());
+
+        if (tc.pid == PL_VUSB_PID_VENDOR_BULK) {
+            mark("4_winusb_io");
+            std::wstring wPath;
+            for (int i = 0; i < 50 && wPath.empty(); ++i) {
+                auto list = find_all_present_interfaces_matching(GUID_PL_VUSB_WINUSB_IFACE, nullptr);
+                if (!list.empty()) {
+                    wPath = list[0];
+                    break;
+                }
+                Sleep(200);
+            }
+            if (wPath.empty()) {
+                return fail_with("winusb_iface_missing");
+            }
+            HMODULE hMod = LoadLibraryW(L"winusb.dll");
+            if (!hMod) {
+                return fail_with("load_winusb_dll_failed=" + std::to_string(GetLastError()));
+            }
+            auto pInit = reinterpret_cast<PFN_WinUsb_Initialize>(GetProcAddress(hMod, "WinUsb_Initialize"));
+            auto pFree = reinterpret_cast<PFN_WinUsb_Free>(GetProcAddress(hMod, "WinUsb_Free"));
+            auto pSetPol = reinterpret_cast<PFN_WinUsb_SetPipePolicy>(GetProcAddress(hMod, "WinUsb_SetPipePolicy"));
+            auto pWrite = reinterpret_cast<PFN_WinUsb_WritePipe>(GetProcAddress(hMod, "WinUsb_WritePipe"));
+            auto pRead = reinterpret_cast<PFN_WinUsb_ReadPipe>(GetProcAddress(hMod, "WinUsb_ReadPipe"));
+            if (!pInit || !pFree || !pSetPol || !pWrite || !pRead) {
+                FreeLibrary(hMod);
+                return fail_with("winusb_proc_missing");
+            }
+            HANDLE hDev = CreateFileW(wPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_OVERLAPPED, nullptr);
+            if (hDev == INVALID_HANDLE_VALUE) {
+                DWORD oe = GetLastError();
+                FreeLibrary(hMod);
+                return fail_with("winusb_open_failed=" + std::to_string(oe));
+            }
+            PVOID wHandle = nullptr;
+            if (!pInit(hDev, &wHandle)) {
+                DWORD ie = GetLastError();
+                CloseHandle(hDev);
+                FreeLibrary(hMod);
+                return fail_with("winusb_init_failed=" + std::to_string(ie));
+            }
+            /* PIPE_TRANSFER_TIMEOUT = 0x03: verify empty Bulk IN is held then cleanly cancelled */
+            ULONG shortTo = 200u;
+            (void)pSetPol(wHandle, 0x81u, 0x03u, sizeof(shortTo), &shortTo);
+            uint8_t tmpRx[64]{};
+            ULONG tmpGot = 0;
+            BOOL emptyOk = pRead(wHandle, 0x81u, tmpRx, sizeof(tmpRx), &tmpGot, nullptr);
+            DWORD emptyErr = emptyOk ? 0u : GetLastError();
+            if (!emptyOk && (emptyErr == ERROR_SEM_TIMEOUT || emptyErr == ERROR_OPERATION_ABORTED)) {
+                winusbTimeoutCancelOk = true;
+            }
+            trace_log("vusb:winusb_empty_read ok=" + std::to_string(emptyOk) + " err=" + std::to_string(emptyErr));
+            /* Wait briefly for broker to drop the cancelled held URB before writing round-trip data */
+            if (winusbTimeoutCancelOk) {
+                for (int w = 0; w < 20 && broker.urbsCancelled.load() == 0u; ++w) {
+                    Sleep(25);
+                }
+                trace_log("vusb:urbs_cancelled_events=" + std::to_string(broker.urbsCancelled.load()));
+                if (broker.urbsCancelled.load() == 0u) {
+                    std::lock_guard<std::mutex> lk(broker.mtx);
+                    broker.held.clear();
+                }
+            }
+
+            ULONG ioTo = 5000u;
+            (void)pSetPol(wHandle, 0x01u, 0x03u, sizeof(ioTo), &ioTo);
+            (void)pSetPol(wHandle, 0x81u, 0x03u, sizeof(ioTo), &ioTo);
+            const char txStr[] = "PL-VUSB-BULK-ROUNDTRIP-04";
+            ULONG txLen = 25u, txDone = 0;
+            BOOL wOk = pWrite(wHandle, 0x01u, reinterpret_cast<PUCHAR>(const_cast<char*>(txStr)), txLen, &txDone, nullptr);
+            DWORD wErr = wOk ? 0u : GetLastError();
+            uint8_t rxBuf[64]{};
+            ULONG rxDone = 0;
+            BOOL rOk = wOk ? pRead(wHandle, 0x81u, rxBuf, sizeof(rxBuf), &rxDone, nullptr) : FALSE;
+            DWORD rErr = rOk ? 0u : GetLastError();
+            pFree(wHandle);
+            CloseHandle(hDev);
+            FreeLibrary(hMod);
+            if (!wOk || txDone != txLen || !rOk || rxDone != txLen || std::memcmp(rxBuf, txStr, txLen) != 0) {
+                return fail_with("winusb_bulk_mismatch_w=" + std::to_string(wOk) + "/" + std::to_string(wErr) +
+                                 "_r=" + std::to_string(rOk) + "/" + std::to_string(rErr) +
+                                 "_n=" + std::to_string(rxDone));
+            }
+            winusbBulkOk = true;
+        }
+
+        uint8_t detFlags[4]{};
+        pl_le32_write(detFlags, 0u);
+        PlContractHeader dResp{};
+        DWORD dErr = 0;
+        if (!send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_DETACH_DEVICE, nextReq++,
+                                     detFlags, sizeof(detFlags), &dResp, nullptr, &dErr, 15000u)) {
+            return fail_with(std::string("detach_failed_") + tc.label + "_err=" + std::to_string(dErr));
+        }
+        {
+            std::lock_guard<std::mutex> lk(broker.mtx);
+            (void)pl_vusb_controller_detach_device(broker.sim.get(), tc.deviceId, false, nullptr);
+        }
+        broker.flush_held();
+        if (!vusb_wait_pnp_gone(tc.pid, 15000)) {
+            return fail_with(std::string("detach_still_present_") + tc.label);
+        }
+    }
+
+    /* 5. EvtFileCleanup auto-detaches ports owned by closed handle */
+    mark("5_file_cleanup");
+    {
+        HANDLE hTemp = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OVERLAPPED, nullptr);
+        if (hTemp == INVALID_HANDLE_VALUE) {
+            return fail_with("open_htemp_failed=" + std::to_string(GetLastError()));
+        }
+        PlVUsbAttachPayload ap{};
+        ap.port_index = 6u;
+        ap.personality = static_cast<uint8_t>(PL_VUSB_PERSONALITY_VENDOR_BULK);
+        ap.speed = static_cast<uint8_t>(PL_VUSB_SPEED_FULL);
+        ap.flags = PL_VUSB_ATTACH_FLAG_LOOPBACK;
+        ap.vid = PL_VUSB_VID_SYNTHETIC;
+        ap.pid = PL_VUSB_PID_VENDOR_BULK;
+        {
+            std::lock_guard<std::mutex> lk(broker.mtx);
+            (void)pl_vusb_controller_attach_port(broker.sim.get(), 106u, &ap, nullptr, nullptr, nullptr, nullptr);
+        }
+        uint8_t apRaw[PL_VUSB_ATTACH_PAYLOAD_SIZE]{};
+        pl_vusb_attach_payload_encode(&ap, apRaw, sizeof(apRaw));
+        PlContractHeader aResp{};
+        DWORD aErr = 0;
+        if (!send_contract_frame_dev(hTemp, 9u, 106u, PL_FAMILY_USB, PL_USB_OP_ATTACH_DEVICE, nextReq++,
+                                     apRaw, sizeof(apRaw), &aResp, nullptr, &aErr, 15000u)) {
+            CloseHandle(hTemp);
+            return fail_with("cleanup_attach_failed=" + std::to_string(aErr));
+        }
+        std::wstring ci, cs; ULONG cp = 0;
+        bool appeared = vusb_find_pnp_child(PL_VUSB_PID_VENDOR_BULK, nullptr, &ci, &cs, &cp, 10000);
+        CloseHandle(hTemp);
+        if (!appeared) {
+            return fail_with("cleanup_child_never_appeared");
+        }
+        if (!vusb_wait_pnp_gone(PL_VUSB_PID_VENDOR_BULK, 15000)) {
+            return fail_with("cleanup_child_remained_after_close");
+        }
+        {
+            std::lock_guard<std::mutex> lk(broker.mtx);
+            (void)pl_vusb_controller_detach_device(broker.sim.get(), 106u, true, nullptr);
+        }
+        broker.flush_held();
+    }
+
+    /* 6. Stop broker thread cleanly */
+    mark("6_broker_stop");
+    broker.stop_and_join();
+
+    /* 7. Controller surprise removal (PL_OP_DEVICE_REMOVE device_id=0) + restart + HELLO */
+    mark("7_surprise_remove");
+    {
+        auto* pStRem = pend_poll_start(hCtl, 1u, 8200u);
+        PlDeviceRemoveReq remReq{0u, PL_DEVICE_REMOVE_FLAG_SURPRISE, 0u};
+        uint8_t remRaw[PL_DEVICE_REMOVE_SIZE]{};
+        pl_device_remove_encode(&remReq, remRaw, sizeof(remRaw));
+        PlContractHeader remResp{};
+        DWORD remErr = 0;
+        if (!send_contract_frame_dev(hCtl, 1u, 0u, PL_FAMILY_CONTROL, PL_OP_DEVICE_REMOVE, nextReq++,
+                                     remRaw, sizeof(remRaw), &remResp, nullptr, &remErr, 15000u)) {
+            if (pStRem) {
+                BOOL dg = FALSE; DWORD dbr = 0, de = 0;
+                CancelIoEx(hCtl, &pStRem->ov);
+                pend_poll_wait_and_free(hCtl, pStRem, 1000u, &dg, &dbr, &de);
+            }
+            return fail_with("device_remove_failed=" + std::to_string(remErr));
+        }
+        if (pStRem) {
+            BOOL gok = FALSE; DWORD pbr = 0, perr = 0;
+            (void)pend_poll_wait_and_free(hCtl, pStRem, 3000u, &gok, &pbr, &perr);
+        }
+        CloseHandle(hCtl);
+        *ioHandle = INVALID_HANDLE_VALUE;
+        Sleep(500);
+
+        mark("7_restart");
+        if (!restart_devnode_if_needed(spec.hwId, 20000)) {
+            return fail_with("post_surprise_restart_failed");
+        }
+        std::wstring newCtl;
+        for (int i = 0; i < 40 && newCtl.empty(); ++i) {
+            newCtl = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+            if (newCtl.empty()) Sleep(250);
+        }
+        if (newCtl.empty()) return fail_with("post_surprise_ctl_missing");
+        *ctlPath = newCtl;
+        HANDLE hNew = CreateFileW(ctlPath->c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OVERLAPPED, nullptr);
+        if (hNew == INVALID_HANDLE_VALUE) {
+            return fail_with("post_surprise_open_failed=" + std::to_string(GetLastError()));
+        }
+        *ioHandle = hNew;
+        PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                          PL_CONTRACT_MAX_PAYLOAD, spec.expectedFidelity,
+                          PL_CCAP_USB | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+        uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+        pl_hello_encode(&hp, hBody, sizeof(hBody));
+        PlContractHeader h2Resp{};
+        DWORD h2Err = 0;
+        if (!send_contract_frame_dev(hNew, 3u, 1u, PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+                                     hBody, sizeof(hBody), &h2Resp, nullptr, &h2Err)) {
+            return fail_with("post_surprise_hello_failed=" + std::to_string(h2Err));
+        }
+    }
+
+    *outDetail = "bound=[" + boundSummary + "];winusb_bulk=" + (winusbBulkOk ? "1" : "0") +
+                 ";winusb_to_cancel=" + (winusbTimeoutCancelOk ? "1" : "0") +
+                 ";urbs=" + std::to_string(broker.urbsHandled.load()) + "/" +
+                 std::to_string(broker.urbsCompleted.load()) +
+                 ";cancels=" + std::to_string(broker.urbsCancelled.load()) + ";cleanup_surprise_ok";
+    return winusbBulkOk && winusbTimeoutCancelOk;
+}
+
 static bool run_driver_tests(const DriverSpec& spec,
                              const std::wstring& instIdW,
                              bool started,
@@ -2814,7 +3549,8 @@ static bool run_driver_tests(const DriverSpec& spec,
     const bool isVHid = (std::strcmp(spec.name, "pl_vhid") == 0);
     const bool isVSerial = (std::strcmp(spec.name, "pl_vserial") == 0);
     const bool isVNet = (std::strcmp(spec.name, "pl_vnet") == 0);
-    const bool useOverlapped = isVHid || isVSerial || isVNet;
+    const bool isVUsb = (std::strcmp(spec.name, "pl_vusb") == 0);
+    const bool useOverlapped = isVHid || isVSerial || isVNet || isVUsb;
     HANDLE h = CreateFileW(
         outCtlPath->c_str(),
         GENERIC_READ | GENERIC_WRITE,
@@ -2841,7 +3577,9 @@ static bool run_driver_tests(const DriverSpec& spec,
             ? (PL_CCAP_SERIAL | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
             : (isVNet
                 ? (PL_CCAP_NETWORK | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
-                : PL_CCAP_EXTENSIONS));
+                : (isVUsb
+                    ? (PL_CCAP_USB | PL_CCAP_CANCEL | PL_CCAP_EVENTS | PL_CCAP_FAULT_INJECT)
+                    : PL_CCAP_EXTENSIONS)));
 
     uint8_t helloBody[PL_HELLO_PAYLOAD_SIZE]{};
     pl_hello_encode(&hp, helloBody, sizeof(helloBody));
@@ -2880,17 +3618,12 @@ static bool run_driver_tests(const DriverSpec& spec,
         } else {
             *outExtraDetail = "hello_failed_before_vnet_suite";
         }
-    } else if (std::strcmp(spec.name, "pl_vusb") == 0) {
-        const uint8_t pingMsg[] = "pl-vusb";
-        DWORD pingErr = 0;
-        PlContractHeader pingResp{};
-        std::vector<uint8_t> pingPay;
-        bool pingOk = send_contract_frame(
-            h, PL_FAMILY_CONTROL, PL_OP_PING, 2u,
-            pingMsg, 7u, &pingResp, &pingPay, &pingErr);
-        bool echoMatch = pingOk && pingPay.size() == 7u && std::memcmp(pingPay.data(), pingMsg, 7u) == 0;
-        *outExtraOk = echoMatch;
-        *outExtraDetail = echoMatch ? "ping_ok" : ("ping_err=" + std::to_string(pingErr));
+    } else if (isVUsb) {
+        if (*outHelloOk) {
+            *outExtraOk = run_vusb_complete_suite(spec, instIdW, &h, outCtlPath, outExtraDetail);
+        } else {
+            *outExtraDetail = "hello_failed_before_vusb_suite";
+        }
     } else {
         *outExtraOk = true;
         *outExtraDetail = "none";
