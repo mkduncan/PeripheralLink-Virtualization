@@ -11,6 +11,7 @@
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     static PlVSerialCoreState ser;
     static PlVNetCoreState net;
+    static PlVNetDatapath net_dp;
     static PlVHidCoreState hid;
     static PlVUsbControllerState usb;
     static uint8_t out_buf[4096];
@@ -21,6 +22,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     pl_vserial_core_init(&ser, 101u);
     pl_vnet_core_init(&net, 201u, 0x01u);
+    pl_vnet_core_attach_datapath(&net, &net_dp);
     pl_vhid_core_init(&hid, 301u);
     pl_vusb_controller_init(&usb, 401u);
 
@@ -82,6 +84,13 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         pl_vserial_core_inject_errors(&ser, data[0]);
         (void)pl_vserial_core_app_write_immediate(&ser, data[0]);
         pl_vserial_core_session_cleanup(&ser, 1u);
+
+        if (size <= PL_VNET_MAX_FRAME_BYTES) {
+            (void)pl_vnet_core_enqueue_tx(&net, data, size);
+        }
+        (void)pl_vnet_core_pop_event_frame(&net, 1u, 1u, out_buf, sizeof(out_buf), &written);
+        (void)pl_vnet_core_dequeue_rx(&net, out_buf, sizeof(out_buf), &out_tmp_len);
+        pl_vnet_core_session_cleanup(&net, 1u);
     }
 
     return 0;

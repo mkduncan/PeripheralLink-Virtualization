@@ -261,7 +261,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vnet:
-    name: "Hosted Windows 2025: pl_vnet NetAdapterCx Load & Handshake (Framework Verifier Enabled)"
+    name: "Hosted Windows 2025: pl_vnet NetAdapterCx UDP TX/RX, Isolation & Cancel/Removal (Framework Verifier)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:

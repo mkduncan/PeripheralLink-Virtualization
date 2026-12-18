@@ -329,6 +329,19 @@ try {
     $pnpDevicesText = (Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
         Where-Object { $_.FriendlyName -like "*PeripheralLink*" -or $_.InstanceId -like "*PeripheralLink*" -or $_.InstanceId -like "*VID_1209*" } |
         Format-List | Out-String)
+    if ($DriverName -eq "pl_vnet") {
+        $vnetAdapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
+        if ($vnetAdapter) {
+            $vnetBindings = @(Get-NetAdapterBinding -Name $vnetAdapter.Name -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
+            $bridgeHits = @($vnetBindings | Where-Object { $_.ComponentID -match 'bridge|vms_pp|ms_implat' })
+            $defRoutes = @(Get-NetRoute -InterfaceIndex $vnetAdapter.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0" })
+            Write-Host ("pl_vnet adapter=$($vnetAdapter.Name) ifIndex=$($vnetAdapter.ifIndex) enabledBindings=[$((@($vnetBindings.ComponentID)) -join ',')] bridgeHits=$($bridgeHits.Count) defaultRoutes=$($defRoutes.Count)")
+            $pnpDevicesText += "`r`n=== pl_vnet isolation check ===`r`nName=$($vnetAdapter.Name) ifIndex=$($vnetAdapter.ifIndex) bridgeHits=$($bridgeHits.Count) defaultRoutes=$($defRoutes.Count)`r`nBindings: $((@($vnetBindings.ComponentID)) -join ', ')`r`n"
+            if ($bridgeHits.Count -gt 0 -or $defRoutes.Count -gt 0) {
+                throw "pl_vnet isolation check FAILED: bridgeHits=$($bridgeHits.Count) defaultRoutes=$($defRoutes.Count)"
+            }
+        }
+    }
     End-Step "inspect_pnp_and_service"
 
     if ($DriverName -eq "pl_vserial" -and $PlCliExe -and (Test-Path $PlCliExe)) {
