@@ -5,6 +5,11 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(PL_STATIC_RUNTIME    "Link static MSVC C/C++ runtime (/MT)" OFF)
+if(PL_STATIC_RUNTIME AND MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 option(PL_VIRT_BUILD_TESTS  "Build virtualization driver-core & QMP unit tests" ON)
 option(PL_VIRT_BUILD_FUZZ   "Build Clang libFuzzer driver-core harness" OFF)
 option(PL_VIRT_ENABLE_ASAN  "Enable AddressSanitizer" OFF)

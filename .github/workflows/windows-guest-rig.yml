@@ -2,6 +2,12 @@ name: "Windows KVM Guest Rig (Server 2025 Eval + Persistent Driver Verifier)"
 
 on:
   workflow_dispatch:
+    inputs:
+      force_bugcheck:
+        description: "Run forced-bugcheck cdb.exe text-analysis self-test (pl_vhid only)"
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: '0 6 * * 0'
   push:
@@ -177,6 +183,7 @@ jobs:
           retention-days: 1
 
   windows-kvm-guest-verifier:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.force_bugcheck == true) }}
     name: "Windows Server 2025 Eval KVM (${{ matrix.driver }})"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers
@@ -193,7 +200,21 @@ jobs:
         with:
           name: windows-guest-unsigned-stage
           path: ${{ runner.temp }}/win-guest-stage
+      - name: Read Pinned SDK SHA (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - name: Run Windows Server 2025 Eval Guest Rig under KVM + Persistent Driver Verifier (${{ matrix.driver }})
+        env:
+          PL_RUN_ID: ${{ github.run_id }}
+          PL_LAB_COMMIT: ${{ github.sha }}
+          PL_SDK_COMMIT: ${{ steps.lock.outputs.sdk_sha }}
         run: |
           chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
           bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \
@@ -234,5 +255,46 @@ jobs:
         if: always()
         with:
           name: windows-guest-rig-${{ matrix.driver }}-reports
+          path: ${{ runner.temp }}/win-guest-results
+          retention-days: 14
+
+  forced-bugcheck-cdb-self-test:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.force_bugcheck == true }}
+    name: "Forced Bugcheck In-Guest cdb.exe Self-Test (pl_vhid, Zero .dmp Upload)"
+    runs-on: ubuntu-24.04
+    needs: build-unsigned-drivers
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-guest-unsigned-stage
+          path: ${{ runner.temp }}/win-guest-stage
+      - name: Run Forced Bugcheck & Verify In-Guest cdb.exe Text Analysis
+        env:
+          PL_RUN_ID: ${{ github.run_id }}
+          PL_LAB_COMMIT: ${{ github.sha }}
+          PL_SDK_COMMIT: forced-bugcheck-self-test
+        run: |
+          chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
+          bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \
+            "${{ runner.temp }}/win-guest-stage" \
+            "${{ runner.temp }}/win-guest-results" \
+            "pl_vhid" \
+            "true"
+      - name: Sanitize Results (Ensure Zero *.dmp or MS Binaries Uploaded)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d "${{ runner.temp }}/win-guest-results" ]; then
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh "${{ runner.temp }}/win-guest-results"
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "${{ runner.temp }}/win-guest-results"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-guest-forced-bugcheck-reports
           path: ${{ runner.temp }}/win-guest-results
           retention-days: 14

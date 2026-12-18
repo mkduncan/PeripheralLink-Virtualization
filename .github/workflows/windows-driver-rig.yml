@@ -544,6 +544,9 @@ jobs:
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
             -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_usb.exe" `
             -WinUsbTestExe "$env:RUNNER_TEMP\sdk-winusb-build\test_windows_winusb_v4.exe" `
+            -RunId "${{ github.run_id }}" `
+            -LabCommit "${{ github.sha }}" `
+            -SdkCommit "${{ steps.lock.outputs.sdk_sha }}" `
             -ReportDir "$env:RUNNER_TEMP\hosted-vusb-reports" `
             -RequireHelloOk
       - uses: actions/upload-artifact@v4

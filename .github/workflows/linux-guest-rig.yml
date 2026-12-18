@@ -220,27 +220,19 @@ jobs:
             "$RUNNER_TEMP/sdk-build/libperipherallink.a" \
             "$RUNNER_TEMP/sdk-build/contract_pkg/libperipherallink_contract.a" \
             -lpthread -ldl -o PeripheralLink-Virtualization/build/linux/test_pl_vtty_sdk
-      - name: Resolve Latest Linux 6.12 LTS Version
+      - name: Verify Pinned Linux 6.12.122 LTS Version & SHA-256
         id: kver
         run: |
-          KVER=$(python3 - <<'PY'
-          import json, sys, urllib.request
-          with urllib.request.urlopen("https://www.kernel.org/releases.json", timeout=20) as resp:
-              data = json.load(resp)
-          for rel in data.get("releases", []):
-              v = rel.get("version", "")
-              if v.startswith("6.12."):
-                  print(v)
-                  sys.exit(0)
-          sys.exit(1)
-          PY
-          )
+          set -euo pipefail
+          KVER="6.12.122"
+          KSHA="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+          KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
           echo "version=$KVER" >> "$GITHUB_OUTPUT"
-          echo "Resolved 6.12 LTS version: $KVER"
+          echo "sha256=$KSHA" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: /tmp/pl-debug-kernel-cache
-          key: linux-debug-kernel-6.12-pgp-v2-${{ steps.kver.outputs.version }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
+          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
       - name: Build (or Restore Cached) & Boot KASAN+UBSAN+lockdep Kernel Under KVM
         run: |
           VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
@@ -248,6 +240,7 @@ jobs:
           BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
           PL_VTTY_SDK_BIN="$PWD/PeripheralLink-Virtualization/build/linux/test_pl_vtty_sdk" \
           KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
+          KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}" \
           bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh
       - uses: actions/upload-artifact@v4
         if: always()

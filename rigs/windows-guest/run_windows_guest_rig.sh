@@ -14,6 +14,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 STAGE_DIR="${1:-}"
 RESULTS_DIR="${2:-${REPO_ROOT}/build/windows-guest-results}"
 DRIVER_NAME="${3:-pl_vhid}"
+FORCE_BUGCHECK="${4:-false}"
+PL_RUN_ID="${PL_RUN_ID:-unset}"
+PL_LAB_COMMIT="${PL_LAB_COMMIT:-unset}"
+PL_SDK_COMMIT="${PL_SDK_COMMIT:-unset}"
 
 case "${DRIVER_NAME}" in
   pl_vhid|pl_vnet|pl_vusb) DRV_EXT="sys" ;;
@@ -88,7 +92,7 @@ fi
 
 echo "=== Installing QEMU, OVMF, genisoimage, mtools, p7zip-full, osslsigncode, openssl ==="
 sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf genisoimage mtools p7zip-full dosfstools fdisk curl python3 osslsigncode openssl
+sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf genisoimage mtools p7zip-full dosfstools fdisk curl python3 osslsigncode openssl msitools
 
 OVMF_CODE="$(find /usr/share/OVMF -maxdepth 2 -type f -name 'OVMF_CODE*.fd' ! -iname '*secboot*' ! -iname '*ms*' ! -iname '*snakeoil*' | sort -r | head -n1 || true)"
 OVMF_VARS="$(find /usr/share/OVMF -maxdepth 2 -type f -name 'OVMF_VARS*.fd' ! -iname '*secboot*' ! -iname '*ms*' ! -iname '*snakeoil*' | sort -r | head -n1 || true)"
@@ -268,6 +272,57 @@ verify_iso_member "efi/boot/bootx64.efi" "bootx64"
 verify_iso_member "setup.exe" "setup"
 rm -rf "${ISO_EXTRACT}"
 
+echo "=== Downloading & verifying Windows SDK 10.1.26100.1742 X64 Debugging Tools (cdb.exe) ==="
+DBG_MSI_URL="https://download.microsoft.com/download/e/b/3/eb320eb1-b21e-4e6e-899e-d6aec552ecb0/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/X64%20Debuggers%20And%20Tools-x64_en-us.msi"
+DBG_MSI_EXPECTED_BYTES=40529920
+DBG_MSI_EXPECTED_SHA256="81210584ab6423560e15756f291f5b5c67dbad49e9b2f3453e6a6b6817bef67b"
+DBG_MSI="${WORKDIR}/x64-debuggers.msi"
+curl -fsSL --retry 4 --retry-delay 3 -o "${DBG_MSI}" "${DBG_MSI_URL}"
+DBG_MSI_BYTES="$(stat -c%s "${DBG_MSI}")"
+DBG_MSI_SHA256="$(sha256sum "${DBG_MSI}" | awk '{print $1}')"
+echo "Downloaded x64-debuggers.msi bytes=${DBG_MSI_BYTES} sha256=${DBG_MSI_SHA256}"
+test "${DBG_MSI_BYTES}" -eq "${DBG_MSI_EXPECTED_BYTES}" || { echo "ERROR: x64-debuggers.msi size mismatch" >&2; exit 1; }
+test "${DBG_MSI_SHA256}" = "${DBG_MSI_EXPECTED_SHA256}" || { echo "ERROR: x64-debuggers.msi SHA-256 mismatch" >&2; exit 1; }
+DBG_EXTRACT="${WORKDIR}/dbg_msi"
+mkdir -p "${DBG_EXTRACT}"
+msiextract -C "${DBG_EXTRACT}" "${DBG_MSI}" >/dev/null
+rm -f "${DBG_MSI}"
+CDB_PATH="$(find "${DBG_EXTRACT}" -type f -iname 'cdb.exe' | head -n1 || true)"
+test -n "${CDB_PATH}" && test -f "${CDB_PATH}" || { echo "ERROR: cdb.exe not found after msiextract" >&2; exit 1; }
+DBG_X64_DIR="$(dirname "${CDB_PATH}")"
+echo "Extracted cdb.exe at ${CDB_PATH}"
+verify_ms_pe() {
+  local fpath="$1"
+  local fsha ossl_out ossl_rc=0
+  fsha="$(sha256sum "${fpath}" | awk '{print $1}')"
+  ossl_out="$(osslsigncode verify -CAfile "${MS_ROOTS_PEM}" -TSA-CAfile "${TSA_ROOTS_PEM}" -in "${fpath}" 2>&1)" || ossl_rc=$?
+  if [[ "${ossl_rc}" -ne 0 ]] && grep -q "Error: certificate has expired" <<<"${ossl_out}" && grep -q "Timestamp time:" <<<"${ossl_out}"; then
+    local ts_epoch
+    ts_epoch="$(OSSL_OUT="${ossl_out}" python3 - <<'PY'
+import datetime, os, re, sys
+m = re.search(r'^\s*Timestamp time:\s*(.+)$', os.environ["OSSL_OUT"], re.MULTILINE)
+if not m: sys.exit(1)
+dt = datetime.datetime.strptime(" ".join(m.group(1).strip().split()), "%b %d %H:%M:%S %Y GMT").replace(tzinfo=datetime.timezone.utc)
+lo = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
+hi = datetime.datetime(2026, 12, 31, tzinfo=datetime.timezone.utc)
+if not (lo <= dt <= hi): sys.exit(1)
+print(int(dt.timestamp()))
+PY
+)"
+    ossl_rc=0
+    ossl_out="$(osslsigncode verify -CAfile "${MS_ROOTS_PEM}" -TSA-CAfile "${TSA_ROOTS_PEM}" -time "${ts_epoch}" -in "${fpath}" 2>&1)" || ossl_rc=$?
+  fi
+  if [[ "${ossl_rc}" -ne 0 ]] || ! grep -q "Signature verification: ok" <<<"${ossl_out}" || ! grep -Eq "O=Microsoft Corporation/CN=Microsoft (Windows|Corporation)" <<<"${ossl_out}"; then
+    echo "ERROR: Authenticode verify failed for ${fpath}" >&2
+    echo "${ossl_out}" >&2
+    exit 1
+  fi
+  echo "Verified Microsoft Authenticode on $(basename "${fpath}") (sha256=${fsha})" | tee -a "${ISO_VERIFY_LOG}"
+}
+verify_ms_pe "${CDB_PATH}"
+if [[ -f "${DBG_X64_DIR}/dbgeng.dll" ]]; then verify_ms_pe "${DBG_X64_DIR}/dbgeng.dll"; fi
+if [[ -f "${DBG_X64_DIR}/dbghelp.dll" ]]; then verify_ms_pe "${DBG_X64_DIR}/dbghelp.dll"; fi
+
 OEM_DIR="${WORKDIR}/oemdrv"
 mkdir -p "${OEM_DIR}"
 cp "${SCRIPT_DIR}/firstlogon.ps1" "${OEM_DIR}/firstlogon.ps1"
@@ -293,12 +348,26 @@ qemu-img create -f qcow2 "${SYS_DISK}" 30G >/dev/null
 
 printf '%s\n' "${DRIVER_NAME}" > "${WORKDIR}/target_driver.txt"
 
+python3 - "${WORKDIR}/run_meta.json" "${PL_RUN_ID}" "${PL_LAB_COMMIT}" "${PL_SDK_COMMIT}" "${FORCE_BUGCHECK}" <<'PY'
+import json, sys
+out_p, rid, lsha, ssha, fb = sys.argv[1:6]
+with open(out_p, "w", encoding="utf-8", newline="\n") as f:
+    json.dump({
+        "run_id": rid,
+        "lab_commit": lsha,
+        "sdk_commit": ssha,
+        "rig": "guest",
+        "force_bugcheck": fb.lower() == "true",
+    }, f, indent=2)
+    f.write("\n")
+PY
+
 IO_IMG="${WORKDIR}/io.img"
-truncate -s 256M "${IO_IMG}"
+truncate -s 512M "${IO_IMG}"
 printf 'label: dos\n2048,,c\n' | sfdisk --quiet "${IO_IMG}"
 mkfs.vfat -F 32 -n "PLIO" --offset=2048 "${IO_IMG}" >/dev/null
 IO_PART="${IO_IMG}@@1M"
-mmd -i "${IO_PART}" ::/drivers "::/drivers/${DRIVER_NAME}" ::/tools ::/scripts ::/results
+mmd -i "${IO_PART}" ::/drivers "::/drivers/${DRIVER_NAME}" ::/tools ::/tools/dbg ::/scripts ::/results
 mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/${DRIVER_NAME}"/* "::/drivers/${DRIVER_NAME}/"
 mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/hosted_driver_load.exe" ::/tools/
 for opt_tool in pl-cli.exe test_windows_winusb_v4.exe; do
@@ -310,7 +379,16 @@ done
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/firstlogon.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${WORKDIR}/target_driver.txt" ::/scripts/target_driver.txt
+mcopy -i "${IO_PART}" "${WORKDIR}/run_meta.json" ::/scripts/run_meta.json
+# Copy cdb.exe, runtime DLLs, and core debugger extensions (winext/winxp/winnt) into ephemeral PLIO (never uploaded)
+for item in "${DBG_X64_DIR}"/cdb.exe "${DBG_X64_DIR}"/*.dll "${DBG_X64_DIR}"/winext "${DBG_X64_DIR}"/winxp "${DBG_X64_DIR}"/winnt "${DBG_X64_DIR}"/triage; do
+  if [[ -e "${item}" ]]; then
+    mcopy -s -i "${IO_PART}" "${item}" ::/tools/dbg/
+  fi
+done
+rm -rf "${DBG_EXTRACT}"
 mdir -i "${IO_PART}" ::
+mdir -i "${IO_PART}" ::/tools/dbg | head -n 30
 
 SERIAL_LOG="${RESULTS_DIR}/guest-serial.log"
 : > "${SERIAL_LOG}"
@@ -479,11 +557,30 @@ with s:
     print(f"Sent 4 QMP 'ret' keystrokes (saw_cdboot={saw_cdboot})", flush=True)
 PY
 
+send_qmp_nmi() {
+  python3 - "${QMP_SOCK}" <<'PY' || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+s.connect(sys.argv[1])
+with s:
+    f = s.makefile("rwb", buffering=0)
+    f.readline()
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.readline()
+    f.write(b'{"execute":"inject-nmi"}\n')
+    resp = f.readline().decode("utf-8", "replace").strip()
+    print(f"Sent QMP inject-nmi -> {resp}", flush=True)
+PY
+}
+
 TIMEOUT_SECS=1500
 ELAPSED=0
 TIMED_OUT=0
 LAST_SER_BYTES=0
-echo "=== Waiting up to ${TIMEOUT_SECS}s for unattended install + 2 reboots + Driver Verifier + shutdown ==="
+NMI_SENT=0
+NMI_SENT_AT=0
+echo "=== Waiting up to ${TIMEOUT_SECS}s for unattended install + reboots + Driver Verifier + shutdown (force_bugcheck=${FORCE_BUGCHECK}) ==="
 while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if [[ "${ELAPSED}" -ge "${TIMEOUT_SECS}" ]]; then
     TIMED_OUT=1
@@ -500,6 +597,17 @@ while kill -0 "${QEMU_PID}" 2>/dev/null; do
   if [[ "${ser_bytes}" -gt "${LAST_SER_BYTES}" ]]; then
     dd if="${SERIAL_LOG}" bs=1 skip="${LAST_SER_BYTES}" count="$((ser_bytes - LAST_SER_BYTES))" status=none || true
     LAST_SER_BYTES="${ser_bytes}"
+  fi
+  if [[ "${FORCE_BUGCHECK}" == "true" && "${NMI_SENT}" -eq 0 ]] && grep -q "PL_FORCE_BUGCHECK_ARMED" "${SERIAL_LOG}" 2>/dev/null; then
+    echo "=== Detected PL_FORCE_BUGCHECK_ARMED; waiting 3s and injecting NMI via QMP ==="
+    sleep 3
+    send_qmp_nmi
+    NMI_SENT=1
+    NMI_SENT_AT="${ELAPSED}"
+  elif [[ "${FORCE_BUGCHECK}" == "true" && "${NMI_SENT}" -eq 1 && $((ELAPSED - NMI_SENT_AT)) -ge 30 ]] && grep -q "PL_FORCE_BUGCHECK_WAITING" "${SERIAL_LOG}" 2>/dev/null; then
+    echo "=== Guest still waiting after first NMI; retrying inject-nmi ==="
+    send_qmp_nmi
+    NMI_SENT=2
   fi
   if (( ELAPSED % 60 == 0 )); then
     qcow_mb="$(du -m "${SYS_DISK}" 2>/dev/null | cut -f1 || echo 0)"
@@ -547,12 +655,16 @@ if [[ -f "${RESULTS_DIR}/plio/guest.log" ]]; then
   echo "=== plio/guest.log ==="
   cat "${RESULTS_DIR}/plio/guest.log"
 fi
-for vqf in "${RESULTS_DIR}/plio"/verifier-query-*.txt; do
+for vqf in "${RESULTS_DIR}/plio"/verifier-query-*.txt "${RESULTS_DIR}/plio"/crash-dump-analysis-*.txt; do
   if [[ -f "${vqf}" ]]; then
     echo "=== $(basename "${vqf}") ==="
     cat "${vqf}"
   fi
 done
+if [[ -f "${RESULTS_DIR}/plio/winusb-v4-guest.json" ]]; then
+  echo "=== winusb-v4-guest.json ==="
+  cat "${RESULTS_DIR}/plio/winusb-v4-guest.json"
+fi
 
 SUMMARY_JSON="${RESULTS_DIR}/plio/guest-summary.json"
 if [[ "${TIMED_OUT}" -ne 0 || ! -f "${SUMMARY_JSON}" ]]; then
@@ -563,10 +675,12 @@ fi
 echo "=== plio/guest-summary.json ==="
 cat "${SUMMARY_JSON}"
 
-python3 - "${SUMMARY_JSON}" "${DRIVER_NAME}" <<'PY'
-import json, sys
+python3 - "${SUMMARY_JSON}" "${DRIVER_NAME}" "${FORCE_BUGCHECK}" "${RESULTS_DIR}" <<'PY'
+import glob, json, os, re, sys
 raw = open(sys.argv[1], "rb").read().decode("utf-8-sig")
 expected_driver = sys.argv[2]
+force_bc = sys.argv[3].lower() == "true"
+res_dir = sys.argv[4]
 d = json.loads(raw)
 print("Parsed guest-summary:",
       "driver=", d.get("driver"),
@@ -588,6 +702,23 @@ print("Parsed guest-summary:",
       "minidumps=", d.get("minidump_count"))
 is_umdf = (expected_driver == "pl_vserial")
 assert d.get("driver") == expected_driver, f"Driver mismatch: {d.get('driver')} != {expected_driver}"
+if force_bc:
+    assert d.get("bugcheck_detected") is True, f"Expected forced bugcheck_detected=True: {d}"
+    assert int(d.get("minidump_count", 0)) >= 1, f"Expected minidump_count >= 1: {d}"
+    assert d.get("cdb_used") is True, f"Expected cdb_used=True: {d}"
+    dmps = []
+    for root, _, files in os.walk(res_dir):
+        for fn in files:
+            if fn.lower().endswith(".dmp"):
+                dmps.append(os.path.join(root, fn))
+    assert not dmps, f"Found forbidden .dmp files: {dmps}"
+    analyses = sorted(glob.glob(os.path.join(res_dir, "plio", "crash-dump-analysis-*.txt")))
+    assert analyses, f"Missing crash-dump-analysis-*.txt in {res_dir}/plio"
+    atxt = open(analyses[0], encoding="utf-8", errors="replace").read()
+    assert "cdb.exe path=" in atxt, "Analysis file missing cdb.exe header"
+    assert re.search(r"(BugCheck|BUGCHECK_CODE|NMI_HARDWARE_FAILURE|MANUALLY_INITIATED_CRASH|0x00000080|0x000000E2)", atxt, re.I), "Analysis file missing bugcheck code"
+    print(f"FORCED_BUGCHECK_CDB_ANALYSIS_OK file={analyses[0]} bytes={len(atxt)} dmps=0")
+    sys.exit(0)
 assert d.get("status") == "pass", f"Guest rig failed: {d}"
 assert d.get("testsigning_enabled") is True, f"Test-signing off: {d}"
 assert d.get("wdf_verifier_readback_ok") is True, f"WDF Framework Verifier registry readback failed: {d}"

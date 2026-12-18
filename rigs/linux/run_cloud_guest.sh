@@ -299,26 +299,60 @@ echo "=== Exercising real QEMU QGA + QMP hot-plug (serial/USB/NIC), snapshot & r
 "$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms 60000
 QGA_PRE="$("$BUILD_DIR/pl_qemu_cli" qga-exec --qga-unix "$QGA_SOCK" -- /bin/uname -sr)"
 echo "QGA_PRE=$QGA_PRE"
+echo "=== Planted-fault negative check (skip USB attach; must exit non-zero with ok=false, usb_hotplug=false) ==="
+FAULT_RC=0
+FAULT_JSON="$("$BUILD_DIR/pl_qemu_cli" hotplug-test \
+    --qmp-unix "$QMP_SOCK" \
+    --qga-unix "$QGA_SOCK" \
+    --serial-sock "$WORK_DIR/hpser-fault.sock" \
+    --no-snapshot --no-reset \
+    --planted-fault usb)" || FAULT_RC=$?
+echo "FAULT_RC=$FAULT_RC FAULT_JSON=$FAULT_JSON"
+test "$FAULT_RC" -ne 0 || { echo "ERROR: planted-fault=usb unexpectedly returned 0" >&2; exit 1; }
+python3 - "$FAULT_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+assert d["planted_fault"] == "usb", d
+assert d["usb_hotplug"] is False and d["usb_qmp_added"] is False and d["usb_guest_present"] is False, d
+assert d["serial_hotplug"] is True and d["nic_hotplug"] is True, d
+print("QEMU_PLANTED_FAULT_GATE_OK")
+PY
+
 HOTPLUG_JSON="$("$BUILD_DIR/pl_qemu_cli" hotplug-test \
     --qmp-unix "$QMP_SOCK" \
-    --serial-file "$OUT_DIR/hotplug-serial.log" \
+    --qga-unix "$QGA_SOCK" \
+    --serial-sock "$WORK_DIR/hpser0.sock" \
     --diag-dir "$OUT_DIR/qemu-orchestrator-diag")"
 echo "HOTPLUG_JSON=$HOTPLUG_JSON"
 "$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms 120000
 QGA_POST="$("$BUILD_DIR/pl_qemu_cli" qga-exec --qga-unix "$QGA_SOCK" -- /bin/echo pl-qga-post-reset-ok)"
 echo "QGA_POST=$QGA_POST"
-python3 - "$OUT_DIR/qemu-real-qmp-qga-summary.json" "$LAUNCH_JSON" "$QGA_PRE" "$HOTPLUG_JSON" "$QGA_POST" <<'PY'
+python3 - "$OUT_DIR/qemu-real-qmp-qga-summary.json" "$LAUNCH_JSON" "$QGA_PRE" "$HOTPLUG_JSON" "$QGA_POST" "$FAULT_JSON" "$FAULT_RC" <<'PY'
 import json, sys
-out_path, launch_s, pre_s, hp_s, post_s = sys.argv[1:6]
+out_path, launch_s, pre_s, hp_s, post_s, fault_s, fault_rc = sys.argv[1:8]
 summary = {
     "status": "pass",
+    "accelerator_tested": "kvm",
     "launch": json.loads(launch_s),
     "qga_pre": json.loads(pre_s),
+    "planted_fault_usb": {"exit_code": int(fault_rc), "result": json.loads(fault_s)},
     "hotplug_snapshot_reset": json.loads(hp_s),
     "qga_post_reset": json.loads(post_s),
 }
 assert summary["qga_pre"]["exit_code"] == 0 and "Linux" in summary["qga_pre"]["stdout"]
-assert summary["hotplug_snapshot_reset"]["ok"] is True
+hp = summary["hotplug_snapshot_reset"]
+for key in (
+    "ok",
+    "serial_hotplug", "serial_qmp_added", "serial_guest_present", "serial_echo_ok",
+    "serial_deleted_event", "serial_qmp_removed", "serial_guest_gone",
+    "usb_hotplug", "usb_qmp_added", "usb_guest_present", "usb_desc_ok",
+    "usb_deleted_event", "usb_qmp_removed", "usb_guest_gone",
+    "nic_hotplug", "nic_qmp_added", "nic_guest_present", "nic_ping_ok",
+    "nic_deleted_event", "nic_qmp_removed", "nic_guest_gone",
+    "snapshot", "reset",
+):
+    assert hp.get(key) is True, f"hotplug_snapshot_reset.{key} != True: {hp}"
 assert summary["qga_post_reset"]["exit_code"] == 0 and "pl-qga-post-reset-ok" in summary["qga_post_reset"]["stdout"]
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)

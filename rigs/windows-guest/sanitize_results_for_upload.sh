@@ -65,3 +65,10 @@ if [[ "${REMAINING}" -ne 0 ]]; then
   echo "ERROR: ${REMAINING} *.dmp file(s) still remain in ${TARGET_DIR}" >&2
   exit 1
 fi
+
+mapfile -d '' -t FORBIDDEN_BINS < <(find "${TARGET_DIR}" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.sys' -o -iname '*.msi' -o -iname '*.cab' \) -print0 | sort -z)
+if [[ "${#FORBIDDEN_BINS[@]}" -gt 0 ]]; then
+  echo "ERROR: Found ${#FORBIDDEN_BINS[@]} forbidden binary file(s) in ${TARGET_DIR}:" >&2
+  for fb in "${FORBIDDEN_BINS[@]}"; do echo "  ${fb}" >&2; done
+  exit 1
+fi

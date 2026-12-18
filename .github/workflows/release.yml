@@ -131,11 +131,18 @@ jobs:
           cp PeripheralLink-Virtualization/LICENSE PeripheralLink-Virtualization/CHANGELOG.md PeripheralLink-Virtualization/siblings.lock stage/
           python3 - <<'PY'
           import json, os, subprocess
-          bin_path = "stage/bin/pl_pty_bridge"
-          out = subprocess.check_output(["ldd", bin_path], text=True)
-          deps = sorted({line.strip().split(" => ")[0] for line in out.splitlines() if " => " in line or ".so" in line})
+          deps = set()
+          for bin_path in ("stage/bin/pl_pty_bridge", "stage/bin/pl_qemu_cli"):
+              out = subprocess.check_output(["ldd", bin_path], text=True)
+              for line in out.splitlines():
+                  if " => " in line or ".so" in line:
+                      name = line.strip().split(" => ")[0].split(" (")[0].strip()
+                      if name:
+                          deps.add(name)
+          deps_sorted = sorted(deps)
+          assert all("(0x" not in d for d in deps_sorted), f"load address leaked: {deps_sorted}"
           with open(f"meta/deps-{os.environ['PLAT']}.json", "w", encoding="utf-8") as f:
-              json.dump({"platform": os.environ["PLAT"], "tool": "ldd", "dependencies": deps}, f, indent=2)
+              json.dump({"platform": os.environ["PLAT"], "tool": "ldd", "dependencies": deps_sorted}, f, indent=2)
           PY
           tar -czf "out/peripherallink-virtualization-${TAG}-${PLAT}.tar.gz" -C stage .
       - name: Build, Test, Capture Dependencies & Archive (Windows)
@@ -147,7 +154,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON
           cmake --build PeripheralLink-Virtualization/build --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build --output-on-failure
           cmake --install PeripheralLink-Virtualization/build --prefix stage
@@ -193,7 +200,16 @@ jobs:
           foreach ($req in $allowedDrv) {
             if ($actualDrv -notcontains $req) { throw "Missing release driver artifact: $req" }
           }
-          $depOut = dumpbin /DEPENDENTS PeripheralLink-Virtualization/build/test_virt_serial_net.exe | Out-String
+          $impOut = dumpbin /IMPORTS stage/bin/pl_qemu_cli.exe | Out-String
+          if ($impOut -imatch 'VCRUNTIME|MSVCP|CONCRT') {
+            throw "stage/bin/pl_qemu_cli.exe imports dynamic VC++ runtime DLL"
+          }
+          $depOut = dumpbin /DEPENDENTS stage/bin/pl_qemu_cli.exe | Out-String
+          Write-Host "=== dumpbin /DEPENDENTS stage/bin/pl_qemu_cli.exe ==="
+          Write-Host $depOut
+          if ($depOut -imatch 'VCRUNTIME|MSVCP|CONCRT') {
+            throw "stage/bin/pl_qemu_cli.exe depends on dynamic VC++ runtime DLL"
+          }
           $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
           Compress-Archive -Path stage\* -DestinationPath "out/peripherallink-virtualization-$($env:TAG)-$($env:PLAT).zip"
@@ -233,6 +249,16 @@ jobs:
             --linux-rig-url "${{ needs.resolve-siblings.outputs.linux_rig_url }}" \
             --win-hosted-rig-url "${{ needs.resolve-siblings.outputs.win_hosted_rig_url }}" \
             --win-guest-rig-url "${{ needs.resolve-siblings.outputs.win_guest_rig_url }}"
+          python3 - <<'PY'
+          import json
+          sbom = json.load(open("dist/sbom-virtualization.cdx.json", encoding="utf-8"))
+          bad = [c["name"] for c in sbom.get("components", []) if "(0x" in c.get("name", "")]
+          assert not bad, f"SBOM component names contain load address: {bad}"
+          for c in sbom.get("components", []):
+              if c.get("name") == "mkduncan/PeripheralLink":
+                  assert not c.get("version", "").startswith("main-"), f"SDK SBOM version uses branch-sha: {c}"
+          print("SBOM_NAMES_CLEAN_OK")
+          PY
           (cd dist && sha256sum -c SHA256SUMS.txt)
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
@@ -243,8 +269,7 @@ jobs:
           name: virtualization-release-bundle
           path: dist/
           retention-days: 14
-      - name: Publish GitHub Pre-Release (on Version Tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Generate & Validate Release Notes (Dry-Run + Tag)
         env:
           GH_TOKEN: ${{ github.token }}
           CI_URL: ${{ needs.resolve-siblings.outputs.ci_url }}
@@ -255,6 +280,7 @@ jobs:
           CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
           SDK_TAG: ${{ needs.resolve-siblings.outputs.sdk_tag }}
           SDK_SHA: ${{ needs.resolve-siblings.outputs.sdk_sha }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -272,11 +298,12 @@ jobs:
           sdk_sha = os.environ["SDK_SHA"]
           for k, v in [("ci_url", ci_url), ("linux_rig_url", linux_rig_url), ("win_hosted_rig_url", win_hosted_rig_url), ("win_guest_rig_url", win_guest_rig_url), ("ct_sha", ct_sha), ("sdk_sha", sdk_sha)]:
               assert v and v.strip(), f"Release gate failed: missing {k}"
-          changelog = open("CHANGELOG.md", encoding="utf-8").read()
-          assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
+          if os.environ["IS_TAG"] == "true":
+              changelog = open("CHANGELOG.md", encoding="utf-8").read()
+              assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
           notes = (
               f"## PeripheralLink-Virtualization `{tag}` (Pre-1.0 Engineering Preview)\n\n"
-              "Virtual peripheral C11 driver-core state machines, unsigned Windows WDF driver packages & sources, Linux virtual device tooling, out-of-tree `pl_vtty` Linux kernel module (`GPL-2.0-only`), and QEMU QMP/QGA orchestrator (`pl_qemu_cli`).\n\n"
+              "Virtual peripheral C11 driver-core state machines, unsigned Windows WDF driver packages and sources, Linux virtual device tooling, out-of-tree `pl_vtty` Linux kernel module (`GPL-2.0-only`), and QEMU QMP/QGA client (`pl_qemu_cli`).\n\n"
               f"### Verified Release Gate (`main` commit `{sha}`)\n"
               f"- **CI (`ci.yml`):** {ci_url}\n"
               f"- **Linux Guest Rig (`linux-guest-rig.yml`):** {linux_rig_url}\n"
@@ -284,22 +311,32 @@ jobs:
               f"- **Windows KVM Guest Rig (`windows-guest-rig.yml`):** {win_guest_rig_url}\n"
               f"- **Pinned Siblings (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`), `mkduncan/PeripheralLink` `{sdk_tag}` (`{sdk_sha}`)\n\n"
               "### Per-Driver & Device Fidelity Labels\n"
-              "- **`pl_vhid.sys` (KMDF VHF, V3):** complete — test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (`0x001209bb`, non-zero counters) in the Windows KVM guest rig run above, and on hosted `windows-2025` with the framework verifier enabled.\n"
-              "- **`pl_vnet.sys` (KMDF NetAdapterCx 2.5, V3):** complete — test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (`0x001209bb`, non-zero counters) in the Windows KVM guest rig run above, and on hosted `windows-2025` with the framework verifier enabled.\n"
-              "- **`pl_vusb.sys` (KMDF UdeCx 1.1, V4):** complete — test-signed with a throwaway certificate and loaded in a disposable VM under Driver Verifier (`0x001209bb`, non-zero counters) in the Windows KVM guest rig run above, and on hosted `windows-2025` with the framework verifier enabled (all 5 class drivers bound + SDK WinUSB V4 byte-for-byte loopback across 1..4096 B).\n"
-              "- **`pl_vserial.dll` (UMDF 2.33, V3):** complete — user-mode driver test-signed with a throwaway certificate and loaded in a disposable VM with the framework verifier enabled in both Windows rigs above (COM port suite + pinned-SDK `pl-cli` parity; kernel Driver Verifier does not apply to UMDF).\n"
-              "- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified in Linux KVM guest rig (cross-wired modem lines + break pass on `pl_vtty`, fail on PTY).\n"
-              "- **Linux `dummy_hcd` / ConfigFS USB (V4), `mac80211_hwsim` Wi-Fi (V4), `/dev/uhid` & `hci_vhci` (V3), PTY & `netns`/`veth` (V3):** verified in Linux CI / guest rig runs above.\n"
-              "- **QEMU QMP/QGA client (`pl_qemu_cli`, V4):** verified against live QEMU/KVM Ubuntu 24.04 cloud guest (QGA, serial/USB/NIC hot-plug/unplug, snapshot, reset, quit) in the Linux guest rig run above.\n\n"
+              f"- **`pl_vhid.sys` (KMDF VHF, V3):** test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, non-zero counters), in CI run {win_guest_rig_url}. Also passed hosted `windows-2025` run {win_hosted_rig_url}.\n"
+              f"- **`pl_vnet.sys` (KMDF NetAdapterCx 2.5, V3):** test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, non-zero counters), in CI run {win_guest_rig_url}. Also passed hosted `windows-2025` run {win_hosted_rig_url}.\n"
+              f"- **`pl_vusb.sys` (KMDF UdeCx 1.1, V4):** test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, non-zero counters), in CI run {win_guest_rig_url}. Also passed hosted `windows-2025` run {win_hosted_rig_url}. All 5 in-box class drivers bound and SDK `test_windows_winusb_v4` (from pinned SDK commit `{sdk_sha}`) passed `1..4096` B loopback plus `V4`/`unverified` label assertions on both rigs.\n"
+              f"- **`pl_vserial.dll` (UMDF 2.33, V3, user-mode driver):** test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI run {win_guest_rig_url} (kernel Driver Verifier does not apply to UMDF; UMDF framework verifier `VerifierOn=1` read back before the COM port suite and pinned-SDK `{sdk_sha}` `pl-cli.exe` parity in both {win_hosted_rig_url} and {win_guest_rig_url}).\n"
+              f"- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified on pinned Linux `6.12.122` (`KASAN`+`UBSAN`+`lockdep`) and Ubuntu `6.8` in {linux_rig_url} with pinned SDK `{sdk_sha}`.\n"
+              f"- **Linux `dummy_hcd` / ConfigFS USB (V4), `mac80211_hwsim` Wi-Fi (V4), `/dev/uhid` and `hci_vhci` (V3), PTY and `netns`/`veth` (V3):** verified in {linux_rig_url} and {ci_url}.\n"
+              f"- **QEMU QMP/QGA client (`pl_qemu_cli`, KVM-only):** verified in {linux_rig_url} against QEMU `8.2.2` under KVM (WHPX and TCG untested): QMP `query-*` / `qom-list`, `DEVICE_DELETED` and `RESET` events, in-guest serial `virtserialport` echo (`V4`), USB binary device descriptor read (`V4`), isolated NIC ICMP ping (`V4`), device removal inside guest, `savevm`/`loadvm`, `system_reset`, and a planted-fault check (skipped USB attach exits non-zero with `ok=false`).\n\n"
               "### Included Packages, Integrity & License\n"
-              "- **`windows-x64`:** `drivers/x64/` (**unsigned** `.sys`/`.dll`, `.inf`, `.cat` for all 4 drivers; for disposable-VM testing only after test-signing with a throwaway certificate), `bin/pl_qemu_cli.exe`, `pl_virt_cores`, `pl_qemu_orchestrator`, sources/scripts.\n"
-              "- **`linux-x64`:** `bin/pl_pty_bridge`, `bin/pl_qemu_cli`, `pl_virt_cores`, `pl_qemu_orchestrator`, `linux/kmod/pl_vtty/` (`GPL-2.0-only`), sources/scripts.\n"
-              "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
+              "- **`windows-x64`:** `drivers/x64/` (**unsigned** `.sys`/`.dll`, `.inf`, `.cat` for all 4 drivers), statically linked (`/MT`, zero `VCRUNTIME` imports) `bin/pl_qemu_cli.exe`, `pl_virt_cores`, `pl_qemu_orchestrator`, sources and scripts.\n"
+              "- **`linux-x64`:** `bin/pl_pty_bridge`, `bin/pl_qemu_cli`, `pl_virt_cores`, `pl_qemu_orchestrator`, `linux/kmod/pl_vtty/` (`GPL-2.0-only`), sources and scripts.\n"
+              "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`, stripped `ldd` names with no `(0x` addresses), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`), except `linux/kmod/pl_vtty/` under `GPL-2.0-only`.\n"
           )
-          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+          with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:
               f.write(notes)
           PY
+          python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
+            --repo mkduncan/PeripheralLink-Virtualization \
+            --repo mkduncan/PeripheralLink \
+            --repo mkduncan/PeripheralLink-Contract
+      - name: Publish GitHub Pre-Release (on Version Tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" dist/* \
             -R "${{ github.repository }}" \
             --prerelease \

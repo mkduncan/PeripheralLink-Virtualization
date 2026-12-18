@@ -78,7 +78,7 @@ def main() -> int:
                 for dep in d.get("dependencies", []):
                     components.append({
                         "type": "operating-system",
-                        "name": dep,
+                        "name": dep.split(" (")[0].strip(),
                         "properties": [
                             {"name": "peripherallink:platform", "value": plat},
                             {"name": "peripherallink:discovery_tool", "value": d.get("tool", "")},
@@ -134,7 +134,7 @@ def main() -> int:
     notice_path = os.path.join(dist, "NOTICE.txt")
     with open(notice_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(
-            f"PeripheralLink-Virtualization ({args.tag}) — License & Driver Disclosure\n"
+            f"PeripheralLink-Virtualization ({args.tag}) -- License & Driver Disclosure\n"
             "=========================================================================\n\n"
             "License: MIT License (SPDX: MIT), Copyright (c) 2026 Michael Duncan.\n"
             "Exception: linux/kmod/pl_vtty/ (out-of-tree Linux null-modem TTY kernel module)\n"

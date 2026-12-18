@@ -28,6 +28,10 @@ $taskName = "PlGuestRig"
 $script:driverName = "pl_vhid"
 $script:sysFile = "pl_vhid.sys"
 $script:isUmdf = $false
+$script:cdbUsed = $false
+$script:cdbStaged = $false
+$script:cdbVersion = ""
+$script:runMeta = [PSCustomObject]@{ run_id = "unset"; lab_commit = "unset"; sdk_commit = "unset"; rig = "guest"; force_bugcheck = $false }
 
 function Write-RigLog([string]$msg) {
     $line = ("[{0}] {1}" -f ([DateTime]::UtcNow.ToString("o")), $msg)
@@ -204,32 +208,16 @@ function Add-MachineCertToStore([string]$StoreName, [string]$CerPath, [string]$E
     $attempts = New-Object System.Collections.Generic.List[string]
     $verified = $false
 
-    try {
-        Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\LocalMachine\$StoreName" | Out-Null
-        $impMsg = "Import-Certificate LocalMachine\${StoreName}: succeeded"
-        Write-RigLog $impMsg
-        $attempts.Add($impMsg)
-    } catch {
-        $impMsg = "Import-Certificate LocalMachine\${StoreName} failed: $($_.Exception.Message)"
-        Write-RigLog $impMsg
-        $attempts.Add($impMsg)
-    }
+    New-Item -Path $regBase -Force -ErrorAction SilentlyContinue | Out-Null
+    New-Item -Path $regCerts -Force -ErrorAction SilentlyContinue | Out-Null
+
+    $cuRes = Invoke-Native "certutil.exe" @("-addstore", "-f", $StoreName, $CerPath)
+    $cuMsg = "certutil -addstore -f ${StoreName}: exit=$($cuRes.ExitCode) out=$($cuRes.Output.Trim() -replace '\r?\n', ' ')"
+    Write-RigLog $cuMsg
+    $attempts.Add($cuMsg)
 
     $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
         ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
-
-    if (-not $verified) {
-        New-Item -Path $regBase -Force -ErrorAction SilentlyContinue | Out-Null
-        New-Item -Path $regCerts -Force -ErrorAction SilentlyContinue | Out-Null
-
-        $cuRes = Invoke-Native "certutil.exe" @("-addstore", "-f", $StoreName, $CerPath)
-        $cuMsg = "certutil -addstore -f ${StoreName}: exit=$($cuRes.ExitCode) out=$($cuRes.Output.Trim() -replace '\r?\n', ' ')"
-        Write-RigLog $cuMsg
-        $attempts.Add($cuMsg)
-
-        $verified = (Test-Path "Cert:\LocalMachine\$StoreName\$ExpectedThumb") -or
-            ((Invoke-Native "certutil.exe" @("-verifystore", $StoreName, $ExpectedThumb)).ExitCode -eq 0)
-    }
 
     if (-not $verified) {
         try {
@@ -265,13 +253,8 @@ function Add-MachineCertToStore([string]$StoreName, [string]$CerPath, [string]$E
     }
 
     if ($StoreName -eq "Root") {
-        try {
-            Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
-            Write-RigLog "Import-Certificate CurrentUser\Root: succeeded"
-        } catch {
-            $uRes = Invoke-Native "certutil.exe" @("-user", "-addstore", "-f", "Root", $CerPath)
-            Write-RigLog "certutil -user -addstore -f Root: exit=$($uRes.ExitCode) out=$($uRes.Output.Trim() -replace '\r?\n', ' ')"
-        }
+        $uRes = Invoke-Native "certutil.exe" @("-user", "-addstore", "-f", "Root", $CerPath)
+        Write-RigLog "certutil -user -addstore -f Root: exit=$($uRes.ExitCode) out=$($uRes.Output.Trim() -replace '\r?\n', ' ')"
     }
 
     Write-RigLog "Add-MachineCertToStore store=$StoreName verified=$verified"
@@ -351,6 +334,7 @@ function Invoke-DumpTextAnalysis([object[]]$Dumps, [object[]]$BugcheckEvents, [s
 
     $cdbExe = $null
     foreach ($cand in @(
+        "C:\pl_tools\dbg\cdb.exe",
         "C:\pl_tools\cdb.exe",
         (Join-Path $env:SystemRoot "System32\cdb.exe"),
         "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe",
@@ -401,11 +385,15 @@ function Invoke-DumpTextAnalysis([object[]]$Dumps, [object[]]$BugcheckEvents, [s
 
         if ($cdbExe) {
             try {
-                $cdbRes = Invoke-Native $cdbExe @("-z", $d.FullName, "-c", "!analyze -v;q")
-                $reportLines.Add("cdb.exe exit=$($cdbRes.ExitCode):")
+                Write-RigLog "PL_CDB_INVOKED path=$cdbExe dump=$($d.FullName)"
+                $cdbRes = Invoke-Native $cdbExe @("-z", $d.FullName, "-c", ".lastevent;k;!analyze -v;q")
+                $script:cdbUsed = $true
+                $reportLines.Add("cdb.exe path=$cdbExe exit=$($cdbRes.ExitCode):")
                 $reportLines.Add($cdbRes.Output)
+                Write-RigLog "PL_CDB_DONE exit=$($cdbRes.ExitCode) out_chars=$($cdbRes.Output.Length)"
             } catch {
                 $reportLines.Add("cdb.exe invocation error: $($_.Exception.Message)")
+                Write-RigLog "PL_CDB_ERROR $($_.Exception.Message)"
             }
         }
 
@@ -532,6 +520,19 @@ try {
     }
     $script:isUmdf = ($script:driverName -eq "pl_vserial")
     $script:sysFile = if ($script:isUmdf) { "$($script:driverName).dll" } else { "$($script:driverName).sys" }
+    $metaFile = Join-Path $ioRoot "scripts\run_meta.json"
+    if (Test-Path $metaFile) {
+        try {
+            $script:runMeta = (Get-Content -Raw $metaFile) | ConvertFrom-Json
+            Write-RigLog "Loaded run_meta.json: run_id=$($script:runMeta.run_id) sdk=$($script:runMeta.sdk_commit) force_bugcheck=$($script:runMeta.force_bugcheck)"
+        } catch {
+            Write-RigLog "WARN: failed to parse run_meta.json: $($_.Exception.Message)"
+        }
+    }
+    if (Test-Path "C:\pl_tools\dbg\cdb.exe") {
+        $script:cdbStaged = $true
+        $script:cdbVersion = "$((Get-Item 'C:\pl_tools\dbg\cdb.exe').VersionInfo.FileVersion)"
+    }
     End-Step "locate_plio ioRoot=$ioRoot driver=$($script:driverName)"
 
     Begin-Step "read_stage_and_os"
@@ -551,6 +552,17 @@ try {
         Set-ItemProperty -Path $ccKey -Name AutoReboot -Value 1 -Type DWord
         Set-ItemProperty -Path $ccKey -Name Overwrite -Value 1 -Type DWord
         Set-ItemProperty -Path $ccKey -Name MinidumpDir -Value "%SystemRoot%\Minidump" -Type ExpandString
+        if ($script:runMeta.force_bugcheck -eq $true) {
+            Set-ItemProperty -Path $ccKey -Name NMICrashDump -Value 1 -Type DWord
+            foreach ($kbdKey in @(
+                "HKLM:\SYSTEM\CurrentControlSet\Services\i8042prt\Parameters",
+                "HKLM:\SYSTEM\CurrentControlSet\Services\kbdhid\Parameters"
+            )) {
+                New-Item -Path $kbdKey -Force | Out-Null
+                Set-ItemProperty -Path $kbdKey -Name CrashOnCtrlScroll -Value 1 -Type DWord
+            }
+            Write-RigLog "Enabled NMICrashDump=1 and CrashOnCtrlScroll=1 for forced-bugcheck self-test"
+        }
         End-Step "stage1_crashcontrol"
 
         Begin-Step "stage1_check_inbox_drivers"
@@ -603,6 +615,29 @@ try {
                 Copy-Item -Path $optSrc -Destination (Join-Path $toolDstRoot $optName) -Force
                 Write-RigLog "Staged optional guest tool: $optName"
             }
+        }
+        $dbgSrc = Join-Path $ioRoot "tools\dbg"
+        if (Test-Path (Join-Path $dbgSrc "cdb.exe")) {
+            $dbgDst = Join-Path $toolDstRoot "dbg"
+            Copy-Item -Path $dbgSrc -Destination $dbgDst -Recurse -Force
+            foreach ($dbgBin in @("cdb.exe", "dbgeng.dll")) {
+                $bp = Join-Path $dbgDst $dbgBin
+                if (Test-Path $bp) {
+                    $sig = Get-AuthenticodeSignature -FilePath $bp
+                    $subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "" }
+                    Write-RigLog "Debugger Authenticode check $dbgBin Status=$($sig.Status) Msg=[$($sig.StatusMessage)] Subject=[$subj]"
+                    if ($subj -notlike "*Microsoft*" -or ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid -and $sig.Status -ne [System.Management.Automation.SignatureStatus]::UnknownError)) {
+                        throw "Debugger binary $dbgBin failed Microsoft signature check: Status=$($sig.Status) Subject=[$subj]"
+                    }
+                    # Note: in an air-gapped guest without CRL network access, Windows SDK timestamped certs
+                    # are verified by osslsigncode against pinned Microsoft Root CAs on the host before staging;
+                    # here we also confirm Microsoft signer subject and Valid status (or Valid/NoRevocation in air-gap).
+                }
+            }
+            $cdbVer = (Get-Item (Join-Path $dbgDst "cdb.exe")).VersionInfo.FileVersion
+            $script:cdbStaged = $true
+            $script:cdbVersion = "$cdbVer"
+            Write-RigLog "PL_CDB_STAGED_VERIFIED path=$dbgDst\cdb.exe version=$cdbVer"
         }
         End-Step "stage1_stage_binaries"
 
@@ -824,6 +859,8 @@ try {
                 verifier_flags_nonzero = $false
                 bugcheck_detected      = $true
                 minidump_count         = $priorBc.minidumps.Count
+                cdb_used               = $script:cdbUsed
+                force_bugcheck         = [bool]$script:runMeta.force_bugcheck
                 bugcheck_events        = $priorBc.bugcheck_events
                 error                  = "Guest bugchecked in Stage 3 before completion"
             }
@@ -837,6 +874,20 @@ try {
             exit 1
         }
         End-Step "stage3_check_prior_bugcheck bugcheck=False"
+
+        if ($script:runMeta.force_bugcheck -eq $true) {
+            Begin-Step "stage3_force_bugcheck"
+            if (-not (Test-Path "C:\pl_tools\dbg\cdb.exe")) {
+                throw "force_bugcheck requested but C:\pl_tools\dbg\cdb.exe is missing"
+            }
+            Write-RigLog "PL_FORCE_BUGCHECK_ARMED driver=$($script:driverName) cdb=C:\pl_tools\dbg\cdb.exe"
+            Flush-PlioVolume
+            for ($fb = 0; $fb -lt 90; $fb++) {
+                Start-Sleep -Seconds 1
+                if ($fb % 15 -eq 14) { Write-RigLog "PL_FORCE_BUGCHECK_WAITING sec=$($fb + 1)" }
+            }
+            throw "Forced bugcheck was not triggered within 90s after PL_FORCE_BUGCHECK_ARMED"
+        }
 
         Begin-Step "stage3_wait_driver_running"
         $scState = ""
@@ -929,8 +980,15 @@ try {
         $winUsbV4Ok = $false
         $winUsbV4Detail = "not_applicable"
         if ($script:driverName -eq "pl_vusb" -and (Test-Path $winUsbTestExe)) {
-            $testArgs += @("--winusb-test", $winUsbTestExe, "--winusb-json", $winUsbJsonPath)
-            Write-RigLog "Enabling SDK WinUSB V4 test: $winUsbTestExe -> $winUsbJsonPath"
+            $testArgs += @(
+                "--winusb-test", $winUsbTestExe,
+                "--winusb-json", $winUsbJsonPath,
+                "--winusb-run-id", "$($script:runMeta.run_id)",
+                "--winusb-lab-commit", "$($script:runMeta.lab_commit)",
+                "--winusb-sdk-commit", "$($script:runMeta.sdk_commit)",
+                "--winusb-rig", "guest"
+            )
+            Write-RigLog "Enabling SDK WinUSB V4 test: $winUsbTestExe -> $winUsbJsonPath (run=$($script:runMeta.run_id) sdk=$($script:runMeta.sdk_commit))"
         } elseif ($script:driverName -eq "pl_vusb") {
             $winUsbV4Detail = "missing_test_exe"
             Write-RigLog "WARN: test_windows_winusb_v4.exe not staged at $winUsbTestExe"
@@ -955,10 +1013,14 @@ try {
             }
         }
         if ($script:driverName -eq "pl_vusb" -and (Test-Path $winUsbTestExe)) {
+            $winUsbLogPath = "$winUsbJsonPath.log"
+            if (Test-Path $winUsbLogPath) {
+                Write-RigLog ("WINUSB_LOG: " + ((Get-Content -Raw $winUsbLogPath) -replace '\r?\n', ' | '))
+            }
             if (Test-Path $winUsbJsonPath) {
                 try {
                     $wj = (Get-Content -Raw $winUsbJsonPath) | ConvertFrom-Json
-                    $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0)
+                    $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0 -and $wj.label_assert_ok -eq $true -and $wj.pl_vusb_fidelity -eq "V4")
                     $winUsbV4Detail = (Get-Content -Raw $winUsbJsonPath).Trim()
                 } catch {
                     $winUsbV4Ok = $false
@@ -1220,6 +1282,9 @@ try {
             remove_under_dv_ok              = $removeUnderDvOk
             bugcheck_detected               = $bugcheckDetected
             minidump_count                  = $minidumps.Count
+            cdb_staged                      = $script:cdbStaged
+            cdb_version                     = $script:cdbVersion
+            cdb_used                        = $script:cdbUsed
             bugcheck_events                 = $bugcheckEvents
             install_result                  = $installObj
             test_result                     = $testObj

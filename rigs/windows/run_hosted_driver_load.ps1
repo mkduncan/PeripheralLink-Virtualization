@@ -16,6 +16,9 @@ param(
     [string]$ReportDir,
     [string]$PlCliExe = "",
     [string]$WinUsbTestExe = "",
+    [string]$RunId = "unset",
+    [string]$LabCommit = "unset",
+    [string]$SdkCommit = "unset",
     [switch]$RequireHelloOk = $false,
     [switch]$RequireVerifierCounters = $false
 )
@@ -245,12 +248,14 @@ try {
     }
     End-Step "pnputil_add_driver"
 
-    # 5. Create root devnode, bind driver, verify started, exercise IOCTLs
+    # 5. Create root devnode and bind driver. For UMDF, defer tests (--install-only) until
+    #    WDF Framework Verifier VerifierOn=1 is verified after any service-creation reset & restart.
+    $installMode = if ($Kind -eq "umdf") { "--install-only" } else { "--install-and-test" }
     Begin-Step "install_and_test_driver"
-    $installRes = Invoke-HarnessStep @("--install-and-test", "--driver", $DriverName, "--inf", $infPath) 120
+    $installRes = Invoke-HarnessStep @($installMode, "--driver", $DriverName, "--inf", $infPath) 120
     $installOut = $installRes.Output
     $installExit = $installRes.ExitCode
-    Write-Host "hosted_driver_load (--install-and-test) exit=$installExit output=$installOut"
+    Write-Host "hosted_driver_load ($installMode) exit=$installExit output=$installOut"
     $trimmedInstall = $installOut.Trim()
     if ($trimmedInstall.StartsWith("{")) {
         $installJson = $trimmedInstall
@@ -311,17 +316,25 @@ try {
         }
         $wdfReadbackOk = ($null -ne $rb -and ($wdfReadbackMap["VerifierOn"] -eq 1))
         Write-Host ("WDF Verifier registry readback after UMDF restart ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
+        $umdfRestartedForVerifier = $true
+        End-Step "umdf_reapply_verifier_and_restart"
+    }
+
+    if ($Kind -eq "umdf" -and $installObj -and $installObj.started) {
+        if (-not $wdfReadbackOk) {
+            throw "UMDF WDF Framework Verifier readback did not confirm VerifierOn=1 before running COM port suite ($wdfRegPath)"
+        }
+        Begin-Step "umdf_test_under_verified_wdf"
         $retestRes = Invoke-HarnessStep @("--test-only", "--driver", $DriverName) 120
         $retestOut = $retestRes.Output
         $retestExit = $retestRes.ExitCode
-        Write-Host "hosted_driver_load (--test-only after UMDF verifier restart) exit=$retestExit output=$retestOut"
+        Write-Host "hosted_driver_load (--test-only under UMDF verifier) exit=$retestExit output=$retestOut"
         $retestTrim = $retestOut.Trim()
         if ($retestTrim.StartsWith("{")) {
             $retestJson = $retestTrim
             $retestObj = $retestJson | ConvertFrom-Json
         }
-        $umdfRestartedForVerifier = $true
-        End-Step "umdf_reapply_verifier_and_restart"
+        End-Step "umdf_test_under_verified_wdf"
     }
 
     # 6. While loaded: inspect service state, PnP devices, retest, and query Driver Verifier
@@ -432,15 +445,30 @@ try {
         $retestArgs = @("--test-only", "--driver", $DriverName)
         $winUsbJsonPath = Join-Path $ReportDir "winusb-v4-hosted.json"
         if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe -and (Test-Path $WinUsbTestExe)) {
-            $retestArgs += @("--winusb-test", $WinUsbTestExe, "--winusb-json", $winUsbJsonPath)
-            Write-Host "Enabling SDK WinUSB V4 test on --test-only: $WinUsbTestExe -> $winUsbJsonPath"
+            $retestArgs += @(
+                "--winusb-test", $WinUsbTestExe,
+                "--winusb-json", $winUsbJsonPath,
+                "--winusb-run-id", $RunId,
+                "--winusb-lab-commit", $LabCommit,
+                "--winusb-sdk-commit", $SdkCommit,
+                "--winusb-rig", "hosted"
+            )
+            Write-Host "Enabling SDK WinUSB V4 test on --test-only: $WinUsbTestExe -> $winUsbJsonPath (run=$RunId sdk=$SdkCommit)"
         }
         $retestRes = Invoke-HarnessStep $retestArgs 240
         if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe) {
+            $winUsbLogPath = "$winUsbJsonPath.log"
+            if (Test-Path $winUsbLogPath) {
+                Write-Host "=== test_windows_winusb_v4.exe log ==="
+                Get-Content -Raw $winUsbLogPath | Write-Host
+            }
             if (Test-Path $winUsbJsonPath) {
-                $wj = (Get-Content -Raw $winUsbJsonPath) | ConvertFrom-Json
-                $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0)
-                $winUsbV4Detail = (Get-Content -Raw $winUsbJsonPath).Trim()
+                $rawWj = (Get-Content -Raw $winUsbJsonPath).Trim()
+                Write-Host "=== winusb-v4-hosted.json ==="
+                Write-Host $rawWj
+                $wj = $rawWj | ConvertFrom-Json
+                $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0 -and $wj.label_assert_ok -eq $true -and $wj.pl_vusb_fidelity -eq "V4")
+                $winUsbV4Detail = $rawWj
             } else {
                 $winUsbV4Ok = $false
                 $winUsbV4Detail = "missing_winusb_json"
@@ -599,9 +627,15 @@ Set-Content -Path (Join-Path $ReportDir "driver-events.txt") -Value ($evLines -j
 
 $installedToStore = [bool]$installedStoreInf
 $deviceStarted = [bool]($installObj -and $installObj.started)
-$helloOk = [bool](($installObj -and $installObj.hello_ok) -or ($retestObj -and $retestObj.hello_ok))
-$helloErr = if ($installObj) { $installObj.hello_err } else { -1 }
-$extraOk = [bool](($installObj -and $installObj.extra_ok) -or ($retestObj -and $retestObj.extra_ok))
+if ($Kind -eq "umdf") {
+    $helloOk = [bool]($retestObj -and $retestObj.hello_ok)
+    $helloErr = if ($retestObj) { $retestObj.hello_err } else { -1 }
+    $extraOk = [bool]($retestObj -and $retestObj.extra_ok)
+} else {
+    $helloOk = [bool](($installObj -and $installObj.hello_ok) -and (-not $retestObj -or $retestObj.hello_ok))
+    $helloErr = if ($installObj) { $installObj.hello_err } else { -1 }
+    $extraOk = [bool](($installObj -and $installObj.extra_ok) -and (-not $retestObj -or $retestObj.extra_ok))
+}
 $ctlPath = if ($installObj) { $installObj.ctl_path } else { "" }
 $classIfacePath = if ($installObj) { $installObj.class_iface_path } else { "" }
 

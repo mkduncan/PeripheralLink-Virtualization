@@ -1,5 +1,5 @@
 /*
- * PeripheralLink-Virtualization — Full-System Emulation QEMU QMP Orchestrator (V4).
+ * PeripheralLink-Virtualization — Full-System Emulation QEMU QMP/QGA Orchestrator.
  *
  * Portable C++23 QEMU Machine Protocol (QMP) client, launch command-line builder,
  * dynamic controller hot-plug/snapshot manager, and diagnostic bundle collector.

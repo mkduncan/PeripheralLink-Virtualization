@@ -321,6 +321,19 @@ jobs:
           grep -q '041826-1000-01.dmp' "$TMP_DIR/removed-dumps.txt"
           grep -q 'nested.DMP' "$TMP_DIR/removed-dumps.txt"
           echo "DUMP_SANITIZER_SELF_TEST_OK"
+      - name: Self-Test Release Notes & Kernel Pin Gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 PeripheralLink-Virtualization/scripts/check_release_notes.py --self-test
+          KERNEL_VERSION=6.12.122 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
+          if KERNEL_VERSION=6.12.121 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin 2>/dev/null; then
+            echo "::error::Expected mismatched kernel version to fail"; exit 1
+          fi
+          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin 2>/dev/null; then
+            echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
+          fi
+          echo "VIRT_GATE_SELF_TESTS_OK"
 
   linux-clang-san-fuzz:
     name: Linux Clang (ASan + Fatal UBSan + 60s Driver-Core Fuzz)

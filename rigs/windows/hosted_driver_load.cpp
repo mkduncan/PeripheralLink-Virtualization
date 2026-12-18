@@ -135,6 +135,10 @@ static const wchar_t* g_traceFilePath = nullptr;
 static ULONGLONG g_traceStartTick = 0u;
 static const wchar_t* g_winUsbTestExe = nullptr;
 static const wchar_t* g_winUsbJsonOut = nullptr;
+static const wchar_t* g_winUsbRunId = nullptr;
+static const wchar_t* g_winUsbLabCommit = nullptr;
+static const wchar_t* g_winUsbSdkCommit = nullptr;
+static const wchar_t* g_winUsbRig = nullptr;
 
 static void trace_log(const std::string& msg) {
     if (!g_traceFilePath || !*g_traceFilePath) return;
@@ -3130,7 +3134,7 @@ struct PlVUsbBroker {
         while (!stop.load()) {
             DWORD br = 0, err = 0;
             if (!send_ioctl_sync_ov(hPoll, IOCTL_PL_POLL_EVENT, nullptr, 0,
-                                    evBuf.data(), static_cast<DWORD>(evBuf.size()), &br, &err, 1000u)) {
+                                    evBuf.data(), static_cast<DWORD>(evBuf.size()), &br, &err, 100u)) {
                 if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
                     break;
                 }
@@ -3495,6 +3499,10 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                     cmdLine += L" --json-out \"" + std::wstring(g_winUsbJsonOut) + L"\"";
                     logPathW = std::wstring(g_winUsbJsonOut) + L".log";
                 }
+                if (g_winUsbRunId && *g_winUsbRunId) cmdLine += L" --run-id \"" + std::wstring(g_winUsbRunId) + L"\"";
+                if (g_winUsbLabCommit && *g_winUsbLabCommit) cmdLine += L" --lab-commit \"" + std::wstring(g_winUsbLabCommit) + L"\"";
+                if (g_winUsbSdkCommit && *g_winUsbSdkCommit) cmdLine += L" --sdk-commit \"" + std::wstring(g_winUsbSdkCommit) + L"\"";
+                if (g_winUsbRig && *g_winUsbRig) cmdLine += L" --rig \"" + std::wstring(g_winUsbRig) + L"\"";
                 for (int iter = 1; iter <= kWinUsbSdkIters; ++iter) {
                     trace_log("vusb:winusb_sdk_test_start iter=" + std::to_string(iter) +
                               "/" + std::to_string(kWinUsbSdkIters));
@@ -3538,6 +3546,26 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                     CloseHandle(pi.hThread);
                     CloseHandle(pi.hProcess);
                     if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+                    if (!logPathW.empty() && (exitCode != 0u || iter == 1)) {
+                        HANDLE hLf = CreateFileW(logPathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (hLf != INVALID_HANDLE_VALUE) {
+                            char lbuf[4096]{};
+                            DWORD rn = 0;
+                            if (ReadFile(hLf, lbuf, static_cast<DWORD>(sizeof(lbuf) - 1u), &rn, nullptr) && rn > 0) {
+                                std::string ltxt(lbuf, static_cast<size_t>(rn));
+                                for (size_t pos = 0; pos < ltxt.size(); ) {
+                                    size_t nl = ltxt.find('\n', pos);
+                                    std::string ln = (nl == std::string::npos) ? ltxt.substr(pos) : ltxt.substr(pos, nl - pos);
+                                    while (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                                    if (!ln.empty()) trace_log("vusb:winusb_out: " + ln);
+                                    if (nl == std::string::npos) break;
+                                    pos = nl + 1u;
+                                }
+                            }
+                            CloseHandle(hLf);
+                        }
+                    }
                     trace_log("vusb:winusb_sdk_test iter=" + std::to_string(iter) +
                               "/" + std::to_string(kWinUsbSdkIters) +
                               " exit=" + std::to_string(exitCode));
@@ -3832,7 +3860,7 @@ static bool run_driver_tests(const DriverSpec& spec,
     return *outHelloOk && *outExtraOk;
 }
 
-static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath) {
+static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath, bool runTests = true) {
     trace_log(std::string("install_and_test_enter:") + spec.name);
     HDEVINFO hInfo = INVALID_HANDLE_VALUE;
     SP_DEVINFO_DATA did{};
@@ -3920,10 +3948,15 @@ static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath) 
     bool extraOk = false;
     std::string extraDetail;
 
-    run_driver_tests(
-        spec, instIdW, started,
-        &ctlPath, &classIfacePath, &helloOk, &helloErr, &negFidelity, &extraOk, &extraDetail);
-    trace_log("install_and_test_after_tests:" + extraDetail);
+    if (runTests) {
+        run_driver_tests(
+            spec, instIdW, started,
+            &ctlPath, &classIfacePath, &helloOk, &helloErr, &negFidelity, &extraOk, &extraDetail);
+        trace_log("install_and_test_after_tests:" + extraDetail);
+    } else {
+        extraDetail = "install_only_tests_deferred";
+        trace_log("install_only_done");
+    }
 
     std::printf(
         "{\"mode\":\"install-and-test\",\"driver\":\"%s\",\"created\":%s,\"create_err\":%lu,"
@@ -4044,6 +4077,7 @@ int wmain(int argc, wchar_t** argv) {
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--install-and-test") ||
+            iequals_w(argv[i], L"--install-only") ||
             iequals_w(argv[i], L"--test-only") ||
             iequals_w(argv[i], L"--remove") ||
             iequals_w(argv[i], L"--vserial-bridge")) {
@@ -4058,6 +4092,14 @@ int wmain(int argc, wchar_t** argv) {
             g_winUsbTestExe = argv[++i];
         } else if (iequals_w(argv[i], L"--winusb-json") && i + 1 < argc) {
             g_winUsbJsonOut = argv[++i];
+        } else if (iequals_w(argv[i], L"--winusb-run-id") && i + 1 < argc) {
+            g_winUsbRunId = argv[++i];
+        } else if (iequals_w(argv[i], L"--winusb-lab-commit") && i + 1 < argc) {
+            g_winUsbLabCommit = argv[++i];
+        } else if (iequals_w(argv[i], L"--winusb-sdk-commit") && i + 1 < argc) {
+            g_winUsbSdkCommit = argv[++i];
+        } else if (iequals_w(argv[i], L"--winusb-rig") && i + 1 < argc) {
+            g_winUsbRig = argv[++i];
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
             unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
             if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);
@@ -4072,12 +4114,12 @@ int wmain(int argc, wchar_t** argv) {
         std::fwprintf(stderr, L"Unknown driver: %ls\n", driverName);
         return 2;
     }
-    if (iequals_w(mode, L"--install-and-test")) {
+    if (iequals_w(mode, L"--install-and-test") || iequals_w(mode, L"--install-only")) {
         if (!infPath) {
-            std::fwprintf(stderr, L"--inf is required with --install-and-test\n");
+            std::fwprintf(stderr, L"--inf is required with %ls\n", mode);
             return 2;
         }
-        return cmd_install_and_test(*spec, infPath);
+        return cmd_install_and_test(*spec, infPath, iequals_w(mode, L"--install-and-test"));
     }
     if (iequals_w(mode, L"--test-only")) {
         return cmd_test_only(*spec);

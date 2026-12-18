@@ -1,5 +1,5 @@
 /*
- * PeripheralLink-Virtualization — Full-System Emulation QEMU QMP Orchestrator (V4).
+ * PeripheralLink-Virtualization — Full-System Emulation QEMU QMP/QGA Orchestrator.
  */
 
 #include "pl_qemu_orchestrator.hpp"
