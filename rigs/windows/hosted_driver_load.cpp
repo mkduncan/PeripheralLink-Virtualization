@@ -355,10 +355,20 @@ static bool send_ioctl_sync_ov(HANDLE h,
             DWORD cw = WaitForSingleObject(st->ov.hEvent, 2000u);
             if (cw == WAIT_OBJECT_0) {
                 DWORD tmpBytes = 0;
-                GetOverlappedResult(h, &st->ov, &tmpBytes, FALSE);
+                if (GetOverlappedResult(h, &st->ov, &tmpBytes, FALSE)) {
+                    if (tmpBytes > 0u && outBuf && tmpBytes <= outSize) {
+                        std::memcpy(outBuf, st->outCopy.data(), tmpBytes);
+                    }
+                    *outBytes = tmpBytes;
+                    *outErr = 0;
+                    CloseHandle(st->ov.hEvent);
+                    delete st;
+                    return true;
+                }
+                DWORD ge = GetLastError();
                 CloseHandle(st->ov.hEvent);
                 delete st;
-                *outErr = (w == WAIT_TIMEOUT) ? ERROR_TIMEOUT : GetLastError();
+                *outErr = (w == WAIT_TIMEOUT) ? ERROR_TIMEOUT : ge;
             } else {
                 /* Leave heap OVERLAPPED state alive so kernel never touches freed memory */
                 *outErr = ERROR_IO_INCOMPLETE;
@@ -2952,6 +2962,13 @@ struct PlVUsbBroker {
         if (send_contract_frame_dev(hComp, 2u, c.deviceId, PL_FAMILY_USB, PL_USB_OP_COMPLETE_URB,
                                     c.token, pay.data(), pay.size(), &resp, nullptr, &err, 2000u)) {
             urbsCompleted.fetch_add(1u);
+        } else {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg), "vusb:comp_fail dev=%llu tok=%llu err=%lu",
+                          static_cast<unsigned long long>(c.deviceId),
+                          static_cast<unsigned long long>(c.token),
+                          static_cast<unsigned long>(err));
+            trace_log(msg);
         }
     }
 
@@ -2992,6 +3009,15 @@ struct PlVUsbBroker {
                 size_t n = (c.hdr.actual_length <= buf.size()) ? static_cast<size_t>(c.hdr.actual_length) : buf.size();
                 c.data.assign(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(n));
             }
+            if (h.deviceId == 104u) {
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg), "vusb:flush104 tok=%llu ep=%02X st=%d act=%u",
+                              static_cast<unsigned long long>(h.token),
+                              static_cast<unsigned>(h.hdr.endpoint_address),
+                              static_cast<int>(c.hdr.urb_status),
+                              static_cast<unsigned>(c.hdr.actual_length));
+                trace_log(msg);
+            }
             outComps->push_back(std::move(c));
             held.erase(held.begin() + static_cast<std::ptrdiff_t>(i));
         }
@@ -3031,6 +3057,15 @@ struct PlVUsbBroker {
                 if (held.size() >= 64u) held.erase(held.begin());
                 held.push_back({token, deviceId, reqUrb});
                 urbsHeld.fetch_add(1u);
+                if (deviceId == 104u) {
+                    char msg[160]{};
+                    std::snprintf(msg, sizeof(msg), "vusb:hold104 tok=%llu ep=%02X len=%u held=%zu",
+                                  static_cast<unsigned long long>(token),
+                                  static_cast<unsigned>(reqUrb.endpoint_address),
+                                  static_cast<unsigned>(reqUrb.transfer_length),
+                                  held.size());
+                    trace_log(msg);
+                }
             } else if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_INTERRUPT) && isIn &&
                        !port->intr_in_ready) {
                 if (held.size() >= 64u) held.erase(held.begin());
@@ -3042,6 +3077,18 @@ struct PlVUsbBroker {
                 c.deviceId = deviceId;
                 std::vector<uint8_t> buf(PL_VUSB_MAX_URB_DATA, 0u);
                 (void)pl_vusb_port_submit_urb(port, &reqUrb, reqData, reqDataLen, &c.hdr, buf.data(), buf.size());
+                if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_BULK) && deviceId == 104u) {
+                    char msg[160]{};
+                    std::snprintf(msg, sizeof(msg), "vusb:bulk104 tok=%llu ep=%02X in=%d len=%u st=%d act=%u q=%u",
+                                  static_cast<unsigned long long>(token),
+                                  static_cast<unsigned>(reqUrb.endpoint_address),
+                                  isIn ? 1 : 0,
+                                  static_cast<unsigned>(reqUrb.transfer_length),
+                                  static_cast<int>(c.hdr.urb_status),
+                                  static_cast<unsigned>(c.hdr.actual_length),
+                                  static_cast<unsigned>(port->bulk_in_count));
+                    trace_log(msg);
+                }
                 if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_CONTROL) &&
                     (deviceId >= 104u || c.hdr.urb_status != PL_CSTATUS_OK)) {
                     char msg[320]{};
@@ -3083,7 +3130,7 @@ struct PlVUsbBroker {
         while (!stop.load()) {
             DWORD br = 0, err = 0;
             if (!send_ioctl_sync_ov(hPoll, IOCTL_PL_POLL_EVENT, nullptr, 0,
-                                    evBuf.data(), static_cast<DWORD>(evBuf.size()), &br, &err, 100u)) {
+                                    evBuf.data(), static_cast<DWORD>(evBuf.size()), &br, &err, 1000u)) {
                 if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
                     break;
                 }
@@ -3109,13 +3156,22 @@ struct PlVUsbBroker {
                 if (pl_cancel_decode(pay, payLen, &cp) == PL_CSTATUS_OK) {
                     std::lock_guard<std::mutex> lk(mtx);
                     size_t i = 0u;
+                    size_t matched = 0u;
                     while (i < held.size()) {
                         if (held[i].token == cp.target_request_id) {
                             held.erase(held.begin() + static_cast<std::ptrdiff_t>(i));
                             urbsCancelled.fetch_add(1u);
+                            ++matched;
                         } else {
                             ++i;
                         }
+                    }
+                    if (hdr.device_id == 104u) {
+                        char msg[160]{};
+                        std::snprintf(msg, sizeof(msg), "vusb:cancel_ev tok=%llu matched=%zu held=%zu",
+                                      static_cast<unsigned long long>(cp.target_request_id),
+                                      matched, held.size());
+                        trace_log(msg);
                     }
                 }
             }
@@ -3163,12 +3219,21 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         trace_log("vusb:" + step);
     };
     auto fail_with = [&](const std::string& reason) -> bool {
+        size_t heldNow = 0u;
+        {
+            std::lock_guard<std::mutex> lk(broker.mtx);
+            heldNow = broker.held.size();
+        }
         trace_log("vusb:FAIL:" + reason +
                   " urbs=" + std::to_string(broker.urbsHandled.load()) +
-                  "/" + std::to_string(broker.urbsCompleted.load()));
+                  "/" + std::to_string(broker.urbsCompleted.load()) +
+                  " cancels=" + std::to_string(broker.urbsCancelled.load()) +
+                  " held=" + std::to_string(heldNow));
         broker.stop_and_join();
         *outDetail = reason + ";urbs=" + std::to_string(broker.urbsHandled.load()) +
-                     "/" + std::to_string(broker.urbsCompleted.load()) + ";trail=" + trail;
+                     "/" + std::to_string(broker.urbsCompleted.load()) +
+                     ";cancels=" + std::to_string(broker.urbsCancelled.load()) +
+                     ";held=" + std::to_string(heldNow) + ";trail=" + trail;
         return false;
     };
 
@@ -3254,6 +3319,8 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
     std::string firstBindErr;
     bool winusbBulkOk = false;
     bool winusbTimeoutCancelOk = false;
+    int winusbSdkItersPassed = 0;
+    constexpr int kWinUsbSdkIters = 5;
 
     for (const auto& tc : kCases) {
         mark(std::string("4_") + tc.label);
@@ -3428,47 +3495,57 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                     cmdLine += L" --json-out \"" + std::wstring(g_winUsbJsonOut) + L"\"";
                     logPathW = std::wstring(g_winUsbJsonOut) + L".log";
                 }
-                SECURITY_ATTRIBUTES sa{};
-                sa.nLength = sizeof(sa);
-                sa.bInheritHandle = TRUE;
-                HANDLE hLog = INVALID_HANDLE_VALUE;
-                if (!logPathW.empty()) {
-                    hLog = CreateFileW(logPathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                }
-                STARTUPINFOW si{};
-                si.cb = sizeof(si);
-                if (hLog != INVALID_HANDLE_VALUE) {
-                    si.dwFlags = STARTF_USESTDHANDLES;
-                    si.hStdOutput = hLog;
-                    si.hStdError = hLog;
-                    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-                }
-                PROCESS_INFORMATION pi{};
-                std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
-                cmdBuf.push_back(L'\0');
-                BOOL cpOk = CreateProcessW(g_winUsbTestExe, cmdBuf.data(), nullptr, nullptr,
-                                           (hLog != INVALID_HANDLE_VALUE) ? TRUE : FALSE,
-                                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-                if (!cpOk) {
-                    DWORD ce = GetLastError();
+                for (int iter = 1; iter <= kWinUsbSdkIters; ++iter) {
+                    trace_log("vusb:winusb_sdk_test_start iter=" + std::to_string(iter) +
+                              "/" + std::to_string(kWinUsbSdkIters));
+                    SECURITY_ATTRIBUTES sa{};
+                    sa.nLength = sizeof(sa);
+                    sa.bInheritHandle = TRUE;
+                    HANDLE hLog = INVALID_HANDLE_VALUE;
+                    if (!logPathW.empty()) {
+                        hLog = CreateFileW(logPathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                           &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    }
+                    STARTUPINFOW si{};
+                    si.cb = sizeof(si);
+                    if (hLog != INVALID_HANDLE_VALUE) {
+                        si.dwFlags = STARTF_USESTDHANDLES;
+                        si.hStdOutput = hLog;
+                        si.hStdError = hLog;
+                        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+                    }
+                    PROCESS_INFORMATION pi{};
+                    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+                    cmdBuf.push_back(L'\0');
+                    BOOL cpOk = CreateProcessW(g_winUsbTestExe, cmdBuf.data(), nullptr, nullptr,
+                                               (hLog != INVALID_HANDLE_VALUE) ? TRUE : FALSE,
+                                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+                    if (!cpOk) {
+                        DWORD ce = GetLastError();
+                        if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
+                        return fail_with("winusb_sdk_test_spawn_failed=" + std::to_string(ce) +
+                                         "_iter=" + std::to_string(iter));
+                    }
+                    DWORD wr = WaitForSingleObject(pi.hProcess, 40000u);
+                    DWORD exitCode = 999u;
+                    if (wr == WAIT_OBJECT_0) {
+                        (void)GetExitCodeProcess(pi.hProcess, &exitCode);
+                    } else {
+                        TerminateProcess(pi.hProcess, 998u);
+                        (void)WaitForSingleObject(pi.hProcess, 2000u);
+                        exitCode = 998u;
+                    }
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
                     if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
-                    return fail_with("winusb_sdk_test_spawn_failed=" + std::to_string(ce));
-                }
-                DWORD wr = WaitForSingleObject(pi.hProcess, 90000u);
-                DWORD exitCode = 999u;
-                if (wr == WAIT_OBJECT_0) {
-                    (void)GetExitCodeProcess(pi.hProcess, &exitCode);
-                } else {
-                    TerminateProcess(pi.hProcess, 998u);
-                    exitCode = 998u;
-                }
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-                if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
-                trace_log("vusb:winusb_sdk_test exit=" + std::to_string(exitCode));
-                if (exitCode != 0u) {
-                    return fail_with("winusb_sdk_test_failed_exit=" + std::to_string(exitCode));
+                    trace_log("vusb:winusb_sdk_test iter=" + std::to_string(iter) +
+                              "/" + std::to_string(kWinUsbSdkIters) +
+                              " exit=" + std::to_string(exitCode));
+                    if (exitCode != 0u) {
+                        return fail_with("winusb_sdk_test_failed_exit=" + std::to_string(exitCode) +
+                                         "_iter=" + std::to_string(iter));
+                    }
+                    ++winusbSdkItersPassed;
                 }
             }
         }
@@ -3602,6 +3679,8 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
 
     *outDetail = "bound=[" + boundSummary + "];winusb_bulk=" + (winusbBulkOk ? "1" : "0") +
                  ";winusb_to_cancel=" + (winusbTimeoutCancelOk ? "1" : "0") +
+                 ";winusb_iters=" + std::to_string(winusbSdkItersPassed) + "/" +
+                 std::to_string((g_winUsbTestExe && *g_winUsbTestExe) ? kWinUsbSdkIters : 0) +
                  ";urbs=" + std::to_string(broker.urbsHandled.load()) + "/" +
                  std::to_string(broker.urbsCompleted.load()) +
                  ";cancels=" + std::to_string(broker.urbsCancelled.load()) + ";cleanup_surprise_ok";

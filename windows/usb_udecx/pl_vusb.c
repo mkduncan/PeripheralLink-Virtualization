@@ -1918,6 +1918,8 @@ static ULONG PlVUsbCancelPollRequests(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
     return cancelled;
 }
 
+static VOID PlVUsbDrainPollQueue(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx);
+
 static ULONG PlVUsbCancelPendingUrbs(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
                                      uint8_t PortFilter,
                                      uint8_t EpFilter,
@@ -1925,6 +1927,7 @@ static ULONG PlVUsbCancelPendingUrbs(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
                                      NTSTATUS NtStatus) {
     WDFREQUEST toComplete[PL_VUSB_MAX_PENDING_URBS];
     ULONG count = 0u;
+    BOOLEAN notify = FALSE;
     WDFQUEUE queue = NULL;
     WDFREQUEST prev = NULL;
     WDFREQUEST cur = NULL;
@@ -1994,6 +1997,16 @@ static ULONG PlVUsbCancelPendingUrbs(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
                             (PortFilter == 0u || slot->PortIndex == PortFilter) &&
                             (EpFilter == 0xFFu || slot->Header.endpoint_address == EpFilter) &&
                             (FileFilter == NULL || slot->OwnerFile == FileFilter)) {
+                            if (slot->Delivered && ctx->Core != NULL) {
+                                PlCancelPayload cp;
+                                uint8_t cpRaw[PL_CANCEL_PAYLOAD_SIZE];
+                                cp.target_request_id = slot->Token;
+                                if (pl_cancel_encode(&cp, cpRaw, sizeof(cpRaw)) == PL_CSTATUS_OK) {
+                                    usb_push_event(ctx->Core, PL_FAMILY_CONTROL, PL_OP_CANCEL,
+                                                   slot->DeviceId, cpRaw, sizeof(cpRaw));
+                                    notify = TRUE;
+                                }
+                            }
                             slot->InUse = FALSE;
                             cleared = TRUE;
                             break;
@@ -2022,6 +2035,9 @@ static ULONG PlVUsbCancelPendingUrbs(_In_ PPL_VUSB_CONTROLLER_WDF_CTX ctx,
 
     for (i = 0u; i < count; ++i) {
         PlVUsbCompleteUrb(toComplete[i], NtStatus, 0, FALSE, 0u);
+    }
+    if (notify) {
+        PlVUsbDrainPollQueue(ctx);
     }
     return count;
 }
