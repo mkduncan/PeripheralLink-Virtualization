@@ -687,11 +687,49 @@ void test_vhid_core_and_contract() {
     CHECK(pl_vhid_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_DEVICE_REMOVED);
 }
 
+void test_vusb_loopback_sustained_past_ring_size() {
+    auto ctrl = std::make_unique<PlVUsbControllerState>();
+    pl_vusb_controller_init(ctrl.get(), 3u);
+    uint64_t req = 1u;
+    auto a = attach_personality(ctrl.get(), req++, 601u, PL_VUSB_PERSONALITY_VENDOR_BULK,
+                                PL_VUSB_ATTACH_FLAG_LOOPBACK);
+    CHECK(a.transport_status == PL_CSTATUS_OK && a.resp.status == PL_CSTATUS_OK);
+    uint32_t gen = a.resp.device_generation;
+
+    /* Loop back 4x PL_VUSB_RING_BYTES (32 KiB) in 4096-byte transfers, reading each back before sending the next. */
+    constexpr size_t kChunk = 4096u;
+    constexpr size_t kRounds = 8u;
+    for (size_t r = 0u; r < kRounds; ++r) {
+        std::vector<uint8_t> tx(kChunk);
+        for (size_t i = 0u; i < kChunk; ++i) {
+            tx[i] = static_cast<uint8_t>((r * 37u + i * 13u + 0xA5u) & 0xFFu);
+        }
+        auto w = submit_data_urb(ctrl.get(), req++, 601u, gen, 0x01u, PL_USB_XFER_BULK,
+                                 static_cast<uint32_t>(kChunk), tx.data(), tx.size());
+        CHECK(w.transport_status == PL_CSTATUS_OK && w.resp.status == PL_CSTATUS_OK);
+        if (w.resp.status != PL_CSTATUS_OK) {
+            break;
+        }
+        PlUsbUrbHeader wurb{};
+        CHECK(pl_usb_urb_header_decode(w.payload.data(), w.payload.size(), &wurb) == PL_CSTATUS_OK);
+        CHECK(wurb.actual_length == kChunk);
+
+        auto rd = submit_data_urb(ctrl.get(), req++, 601u, gen, 0x81u, PL_USB_XFER_BULK,
+                                  static_cast<uint32_t>(kChunk));
+        CHECK(rd.transport_status == PL_CSTATUS_OK && rd.resp.status == PL_CSTATUS_OK);
+        CHECK(rd.payload.size() == PL_USB_URB_HEADER_SIZE + kChunk);
+        if (rd.payload.size() == PL_USB_URB_HEADER_SIZE + kChunk) {
+            CHECK(std::memcmp(rd.payload.data() + PL_USB_URB_HEADER_SIZE, tx.data(), kChunk) == 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_vusb_hello_and_personalities();
     test_vusb_printer_ops_bulk_stall_faults_and_detach();
+    test_vusb_loopback_sustained_past_ring_size();
     test_vhid_core_and_contract();
     if (g_fail > 0) {
         std::cerr << "Virtualization USB/HID driver-core tests FAILED (" << g_fail << ")\n";

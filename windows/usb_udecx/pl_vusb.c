@@ -1267,11 +1267,13 @@ PlContractStatus pl_vusb_port_submit_urb(PlVUsbPortState* port,
             }
             while (offset < total) {
                 size_t chunk = usb_min_size(total - offset, (size_t)mps);
-                size_t pushed = usb_ring_push(port->bulk_out_ring, &port->bulk_out_head,
-                                              &port->bulk_out_count, req_data + offset, chunk);
-                if (port->bulk_loopback && pushed > 0u) {
-                    (void)usb_ring_push(port->bulk_in_ring, &port->bulk_in_head,
-                                        &port->bulk_in_count, req_data + offset, pushed);
+                size_t pushed;
+                if (port->bulk_loopback) {
+                    pushed = usb_ring_push(port->bulk_in_ring, &port->bulk_in_head,
+                                           &port->bulk_in_count, req_data + offset, chunk);
+                } else {
+                    pushed = usb_ring_push(port->bulk_out_ring, &port->bulk_out_head,
+                                           &port->bulk_out_count, req_data + offset, chunk);
                 }
                 offset += pushed;
                 ep->packets_transferred++;
