@@ -65,16 +65,23 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         (void)pl_vusb_validate_descriptors(data, 18u, data + 18u, size - 18u);
     }
 
-    /* 5. Direct pl_vhid event push/pop, personality & last-input paths */
+    /* 5. Direct pl_vhid & pl_vserial event push/pop, personality & last-input paths */
     if (size > 0u) {
         uint8_t out_tmp[128];
         size_t out_tmp_len = 0u;
         size_t ev_len = (size > 65u) ? 65u : size;
+        size_t sev_len = (size > PL_VSERIAL_MAX_EVENT_PAYLOAD) ? PL_VSERIAL_MAX_EVENT_PAYLOAD : size;
         (void)pl_vhid_core_push_event(&hid, PL_VHID_FAMILY_ID, PL_VHID_OP_WRITE_OUTPUT, data, ev_len);
         (void)pl_vhid_core_pop_event_frame(&hid, 1u, 1u, out_buf, sizeof(out_buf), &written);
         (void)pl_vhid_core_set_personality(&hid, (PlVHidPersonality)(data[0] % 4u));
         (void)pl_vhid_core_get_last_input_report(&hid, data[0], out_tmp, sizeof(out_tmp), &out_tmp_len);
         pl_vhid_core_session_cleanup(&hid, 1u);
+
+        (void)pl_vserial_core_push_event(&ser, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, data, sev_len);
+        (void)pl_vserial_core_pop_event_frame(&ser, 1u, 1u, out_buf, sizeof(out_buf), &written);
+        pl_vserial_core_inject_errors(&ser, data[0]);
+        (void)pl_vserial_core_app_write_immediate(&ser, data[0]);
+        pl_vserial_core_session_cleanup(&ser, 1u);
     }
 
     return 0;

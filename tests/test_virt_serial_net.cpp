@@ -34,7 +34,7 @@ void test_windows_vserial_driver_core() {
         CHECK(hresp.status == PL_CSTATUS_OK && pl_hello_decode(hpay, hpay_len, &neg) == PL_CSTATUS_OK);
         CHECK(neg.fidelity_level == 3u && (neg.capability_mask & PL_CCAP_SERIAL) != 0u);
         CHECK((neg.capability_mask & PL_CCAP_FAULT_INJECT) != 0u);
-        CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == 0u);
+        CHECK((neg.capability_mask & (PL_CCAP_CANCEL | PL_CCAP_EVENTS)) == (PL_CCAP_CANCEL | PL_CCAP_EVENTS));
 
         const uint8_t ping_msg[] = "pl-vserial";
         pl_contract_header_init(&hreq, PL_FAMILY_CONTROL, PL_OP_PING, 902u, 1u, 101u);
@@ -130,6 +130,79 @@ void test_windows_vserial_driver_core() {
     req.device_generation = 1u; /* Stale generation! */
     CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
     CHECK(pl_vserial_core_handle_frame(&st, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_DEVICE_REMOVED);
+
+    /* 7. Events ring, INJECT_ERROR, FAULT_INJECT, IMMEDIATE_CHAR, handflow & session cleanup */
+    {
+        PlVSerialCoreState st2;
+        pl_vserial_core_init(&st2, 102u);
+        st2.wait_mask = PL_SERIAL_EV_RXCHAR | PL_SERIAL_EV_CTS | PL_SERIAL_EV_ERR | PL_SERIAL_EV_BREAK | PL_SERIAL_EV_TXEMPTY;
+        st2.event_history_mask = 0u;
+
+        /* Push & pop event frame */
+        uint8_t ev_pay[4] = {1u, 2u, 3u, 4u};
+        CHECK(pl_vserial_core_push_event(&st2, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, ev_pay, 4u) == PL_CSTATUS_OK);
+        size_t ev_len = 0u;
+        CHECK(pl_vserial_core_pop_event_frame(&st2, 7u, 42u, tiny_out, sizeof(tiny_out), &ev_len) == PL_CSTATUS_BUFFER_TOO_SMALL);
+        CHECK(st2.event_count == 1u);
+        CHECK(pl_vserial_core_pop_event_frame(&st2, 7u, 42u, out_frame, sizeof(out_frame), &ev_len) == PL_CSTATUS_OK);
+        const uint8_t* epay = nullptr;
+        size_t epay_len = 0u;
+        CHECK(pl_contract_validate_frame(out_frame, ev_len, &resp, &epay, &epay_len) == PL_CSTATUS_OK);
+        CHECK((resp.flags & PL_CFLAG_EVENT) != 0u && epay_len == 4u && std::memcmp(epay, ev_pay, 4u) == 0);
+        CHECK(st2.event_count == 0u);
+
+        /* INJECT_ERROR sets error_mask, stats & EV_ERR | EV_BREAK */
+        uint8_t err_raw[4];
+        pl_le32_write(err_raw, PL_SERERR_FRAMING | PL_SERERR_BREAK);
+        pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_INJECT_ERROR, 8u, 7u, 102u);
+        CHECK(pl_contract_encode_frame(&req, err_raw, 4u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vserial_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(st2.frame_errors == 1u && (st2.modem.error_mask & PL_SERERR_FRAMING) != 0u);
+        CHECK((st2.event_history_mask & (PL_SERIAL_EV_ERR | PL_SERIAL_EV_BREAK)) == (PL_SERIAL_EV_ERR | PL_SERIAL_EV_BREAK));
+
+        /* FAULT_INJECT one-shot IO error */
+        PlFaultInjectPayload fi{1u, 1000000u, 0u, 0u, 0u, 1u};
+        uint8_t fi_raw[PL_FAULT_INJECT_SIZE];
+        CHECK(pl_fault_inject_encode(&fi, fi_raw, sizeof(fi_raw)) == PL_CSTATUS_OK);
+        pl_contract_header_init(&req, PL_FAMILY_CONTROL, PL_OP_FAULT_INJECT, 9u, 7u, 102u);
+        CHECK(pl_contract_encode_frame(&req, fi_raw, sizeof(fi_raw), in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vserial_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_GET_MODEM_LINES, 10u, 7u, 102u);
+        CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vserial_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, nullptr, nullptr) == PL_CSTATUS_OK && resp.status == PL_CSTATUS_IO_ERROR);
+        CHECK(!st2.inject_next_io_error);
+
+        /* IMMEDIATE_CHAR jumps ahead of queued TX */
+        const uint8_t bc[] = "BC";
+        CHECK(pl_vserial_core_app_write(&st2, bc, 2u, &wst) == 2u);
+        CHECK(pl_vserial_core_app_write_immediate(&st2, 'A') == PL_CSTATUS_OK);
+        pl_contract_header_init(&req, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, 11u, 7u, 102u);
+        CHECK(pl_contract_encode_frame(&req, nullptr, 0u, in_frame, sizeof(in_frame), &in_len) == PL_CSTATUS_OK);
+        CHECK(pl_vserial_core_handle_frame(&st2, in_frame, in_len, out_frame, sizeof(out_frame), &out_len) == PL_CSTATUS_OK);
+        CHECK(pl_contract_validate_frame(out_frame, out_len, &resp, &epay, &epay_len) == PL_CSTATUS_OK);
+        CHECK(epay_len == 3u && std::memcmp(epay, "ABC", 3u) == 0);
+        CHECK((st2.event_history_mask & PL_SERIAL_EV_TXEMPTY) != 0u);
+
+        /* XOFF pause & DSR handshake block TX */
+        st2.tx_paused_xoff = true;
+        CHECK(pl_vserial_core_is_tx_blocked(&st2));
+        st2.tx_paused_xoff = false;
+        pl_vserial_core_apply_handflow(&st2, PL_SERIAL_DSR_HANDSHAKE | PL_SERIAL_DTR_CONTROL, PL_SERIAL_RTS_CONTROL, 256, 256);
+        st2.modem.lines_mask &= ~PL_MODEM_DSR;
+        CHECK(pl_vserial_core_is_tx_blocked(&st2));
+        st2.modem.lines_mask |= PL_MODEM_DSR;
+        CHECK(!pl_vserial_core_is_tx_blocked(&st2));
+
+        /* Session cleanup clears matching session's event queue & faults, ignores unrelated session */
+        st2.active_session_id = 7u;
+        st2.inject_next_io_error = true;
+        CHECK(pl_vserial_core_push_event(&st2, PL_FAMILY_SERIAL, PL_SERIAL_OP_TX_DATA, ev_pay, 4u) == PL_CSTATUS_OK);
+        pl_vserial_core_session_cleanup(&st2, 99u);
+        CHECK(st2.event_count == 1u && st2.inject_next_io_error);
+        pl_vserial_core_session_cleanup(&st2, 7u);
+        CHECK(st2.event_count == 0u && !st2.inject_next_io_error && st2.active_session_id == 0u);
+    }
 }
 
 void test_windows_vnet_driver_core() {

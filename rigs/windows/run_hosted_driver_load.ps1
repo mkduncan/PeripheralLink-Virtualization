@@ -14,6 +14,7 @@ param(
     [string]$HarnessExe,
     [Parameter(Mandatory = $true)]
     [string]$ReportDir,
+    [string]$PlCliExe = "",
     [switch]$RequireHelloOk = $false,
     [switch]$RequireVerifierCounters = $false
 )
@@ -70,6 +71,8 @@ $wdfReadbackOk = $false
 $certRemovedRoot = $false
 $certRemovedTrustedPublisher = $false
 $umdfRestartedForVerifier = $false
+$plCliSerialOk = $false
+$plCliSerialDetail = "not_run"
 
 function Invoke-HarnessStep([string[]]$ArgList, [int]$TimeoutSec = 120) {
     $tracePath = Join-Path $ReportDir "harness-trace.txt"
@@ -305,8 +308,9 @@ try {
         }
         $wdfReadbackOk = ($null -ne $rb -and ($wdfReadbackMap["VerifierOn"] -eq 1))
         Write-Host ("WDF Verifier registry readback after UMDF restart ({0}): {1} ok={2}" -f $wdfRegPath, ($wdfReadbackMap | ConvertTo-Json -Compress), $wdfReadbackOk)
-        $retestOut = (& $HarnessExe --test-only --driver $DriverName 2>&1 | Out-String)
-        $retestExit = $LASTEXITCODE
+        $retestRes = Invoke-HarnessStep @("--test-only", "--driver", $DriverName) 120
+        $retestOut = $retestRes.Output
+        $retestExit = $retestRes.ExitCode
         Write-Host "hosted_driver_load (--test-only after UMDF verifier restart) exit=$retestExit output=$retestOut"
         $retestTrim = $retestOut.Trim()
         if ($retestTrim.StartsWith("{")) {
@@ -326,6 +330,81 @@ try {
         Where-Object { $_.FriendlyName -like "*PeripheralLink*" -or $_.InstanceId -like "*PeripheralLink*" -or $_.InstanceId -like "*VID_1209*" } |
         Format-List | Out-String)
     End-Step "inspect_pnp_and_service"
+
+    if ($DriverName -eq "pl_vserial" -and $PlCliExe -and (Test-Path $PlCliExe)) {
+        Begin-Step "vserial_pl_cli_pty_parity"
+        $bridgeOutFile = Join-Path $ReportDir "vserial-bridge-stdout.txt"
+        $bridgeErrFile = Join-Path $ReportDir "vserial-bridge-stderr.txt"
+        foreach ($bf in @($bridgeOutFile, $bridgeErrFile)) {
+            if (Test-Path $bf) { Remove-Item -Force $bf -ErrorAction SilentlyContinue }
+        }
+        $bridgeProc = $null
+        try {
+            $bridgeProc = Start-Process -FilePath $HarnessExe -ArgumentList "--vserial-bridge --driver pl_vserial --duration-ms 25000" -NoNewWindow -PassThru -RedirectStandardOutput $bridgeOutFile -RedirectStandardError $bridgeErrFile
+            [void]$bridgeProc.Handle
+            $comPort = ""
+            for ($bi = 0; $bi -lt 50; $bi++) {
+                if (Test-Path $bridgeOutFile) {
+                    $btxt = Get-Content -Raw $bridgeOutFile -ErrorAction SilentlyContinue
+                    if ($btxt -match 'VSERIAL_BRIDGE_READY COM=(COM\d+)') {
+                        $comPort = $Matches[1]
+                        break
+                    }
+                }
+                if ($bridgeProc.HasExited) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (-not $comPort) {
+                $be = if (Test-Path $bridgeErrFile) { Get-Content -Raw $bridgeErrFile -ErrorAction SilentlyContinue } else { "" }
+                throw "vserial-bridge did not become ready (stderr=$be)"
+            }
+            Write-Host "vserial-bridge ready on $comPort"
+
+            # Independent third-party oracle (System.IO.Ports.SerialPort): @SET media.darkness=29 -> OK media.darkness=29
+            $sp = New-Object System.IO.Ports.SerialPort($comPort, 115200, [System.IO.Ports.Parity]::None, 8, [System.IO.Ports.StopBits]::One)
+            $sp.ReadTimeout = 2500
+            $sp.WriteTimeout = 2500
+            $sp.NewLine = "`r`n"
+            $sp.Open()
+            try {
+                $sp.WriteLine("@SET media.darkness=29")
+                $spReply = $sp.ReadLine()
+                Write-Host "VSERIAL_DOTNET_ORACLE_OK: $spReply"
+                if ($spReply -notmatch "OK media\.darkness=29") {
+                    throw "Unexpected SerialPort oracle reply: $spReply"
+                }
+            } finally {
+                $sp.Close()
+                $sp.Dispose()
+            }
+            Start-Sleep -Milliseconds 150
+
+            # SDK pl-cli discovery + send over serial:COMx@115200,8N1,none (matching Linux PTY parity test)
+            $listOut = (& $PlCliExe --json list 2>&1 | Out-String)
+            Write-Host "PL_CLI_LIST_OUT: $($listOut.Trim())"
+            if ($LASTEXITCODE -ne 0 -or $listOut -notmatch [regex]::Escape($comPort)) {
+                throw "pl-cli list failed or missing $comPort (rc=$LASTEXITCODE)"
+            }
+            $sendOut = (& $PlCliExe --json send "serial:${comPort}@115200,8N1,none" "@GET media.darkness" 2>&1 | Out-String)
+            Write-Host "PL_CLI_VSERIAL_OUT: $($sendOut.Trim())"
+            if ($LASTEXITCODE -ne 0 -or $sendOut -notmatch "media\.darkness=29") {
+                throw "pl-cli send failed or missing media.darkness=29 (rc=$LASTEXITCODE)"
+            }
+            $plCliSerialOk = $true
+            $plCliSerialDetail = "ok_${comPort}_dotnet_oracle_and_pl_cli_list_send"
+            Set-Content -Path (Join-Path $ReportDir "vserial-pl-cli.log") -Value ("COM=$comPort`r`nORACLE=$spReply`r`nSEND=$($sendOut.Trim())`r`n") -Encoding UTF8
+        } catch {
+            $plCliSerialOk = $false
+            $plCliSerialDetail = $_.Exception.Message
+            Write-Host "VSERIAL_PL_CLI_ERROR: $plCliSerialDetail"
+        } finally {
+            if ($bridgeProc -and -not $bridgeProc.HasExited) {
+                try { Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                try { $bridgeProc.WaitForExit(3000) | Out-Null } catch {}
+            }
+        }
+        End-Step "vserial_pl_cli_pty_parity"
+    }
 
     if ($Kind -eq "kmdf") {
         Begin-Step "retest_and_query_verifier"
@@ -520,6 +599,8 @@ $report = [PSCustomObject]@{
     hello_ok                        = $helloOk
     hello_err                       = $helloErr
     extra_ok                        = $extraOk
+    pl_cli_serial_ok                = $plCliSerialOk
+    pl_cli_serial_detail            = $plCliSerialDetail
     install_and_test                = $installObj
     retest                          = $retestObj
 }
@@ -565,6 +646,9 @@ if ($RequireHelloOk -and -not $helloOk) {
 }
 if ($RequireHelloOk -and -not $extraOk) {
     throw "Hosted load FAILED: $DriverName extra functional check failed (json=$installJson)"
+}
+if ($DriverName -eq "pl_vserial" -and $PlCliExe -and -not $plCliSerialOk) {
+    throw "Hosted load FAILED: pl_vserial pl-cli PTY-parity check failed ($plCliSerialDetail)"
 }
 if ($RequireHelloOk -and $retestObj) {
     if (-not $retestObj.hello_ok) {
