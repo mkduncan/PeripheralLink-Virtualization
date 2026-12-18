@@ -1,0 +1,31 @@
+{
+  "status": "pass",
+  "launch": {
+    "package": "Debian 1:8.2.2+ds-0ubuntu1.20",
+    "pid": 3937,
+    "qemu_version": "8.2.2"
+  },
+  "qga_pre": {
+    "exit_code": 0,
+    "exited": true,
+    "stderr": "",
+    "stdout": "Linux 6.8.0-155-generic\n"
+  },
+  "hotplug_snapshot_reset": {
+    "load_msg": "",
+    "nic_hotplug": true,
+    "ok": true,
+    "qemu_version": "8.2.2",
+    "reset": true,
+    "save_msg": "",
+    "serial_hotplug": true,
+    "snapshot": true,
+    "usb_hotplug": true
+  },
+  "qga_post_reset": {
+    "exit_code": 0,
+    "exited": true,
+    "stderr": "",
+    "stdout": "pl-qga-post-reset-ok\n"
+  }
+}
