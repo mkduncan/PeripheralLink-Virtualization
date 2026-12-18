@@ -9,9 +9,10 @@
  * root-enumerated virtual USB 2.0 host controller (`ucx01000.sys` / `usbhub3.sys`)
  * for standard in-box class drivers (`usbprint.sys`, `usbser.sys`, `hidusb.sys`,
  * `winusb.sys`, `usbccgp.sys`).
- * Status: NOT YET BUILDABLE under WDK (only the in-process C11 core is
- * unit-tested; WDK compilation, user-mode URB broker forwarding, and live
- * Windows class-driver binding are pending).
+ * Status: KMDF + UdeCx driver with asynchronous manual-queue URB forwarding to
+ * the user-mode broker (`IOCTL_PL_POLL_EVENT` / `PL_USB_OP_COMPLETE_URB`),
+ * Microsoft OS 2.0 descriptors for WinUSB (`0x1209:0x0004`), SAL annotations,
+ * PnP/power callbacks, per-session file cleanup, and ETW tracing.
  *
  * Distinct from `pl_vhid` (VHF, Fidelity V3): UdeCx emulates the full USB host
  * controller, descriptors, endpoints, and URB transfer lifecycle.
@@ -29,6 +30,52 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#if defined(_MSC_VER)
+#include <sal.h>
+#else
+#ifndef _In_
+#define _In_
+#endif
+#ifndef _In_opt_
+#define _In_opt_
+#endif
+#ifndef _Out_
+#define _Out_
+#endif
+#ifndef _Out_opt_
+#define _Out_opt_
+#endif
+#ifndef _Inout_
+#define _Inout_
+#endif
+#ifndef _In_reads_bytes_
+#define _In_reads_bytes_(size)
+#endif
+#ifndef _In_reads_bytes_opt_
+#define _In_reads_bytes_opt_(size)
+#endif
+#ifndef _Out_writes_bytes_
+#define _Out_writes_bytes_(size)
+#endif
+#ifndef _Out_writes_bytes_opt_
+#define _Out_writes_bytes_opt_(size)
+#endif
+#ifndef _Out_writes_bytes_to_
+#define _Out_writes_bytes_to_(size, count)
+#endif
+#ifndef _Out_writes_bytes_to_opt_
+#define _Out_writes_bytes_to_opt_(size, count)
+#endif
+#ifndef _Check_return_
+#define _Check_return_
+#endif
+#ifndef _Success_
+#define _Success_(expr)
+#endif
+#ifndef _Use_decl_annotations_
+#define _Use_decl_annotations_
+#endif
+#endif
 #include "pl_contract/pl_contract_wire.h"
 #include "pl_contract/pl_contract_ioctl.h"
 
@@ -45,9 +92,14 @@ extern "C" {
 #define PL_VUSB_RING_BYTES         4096u
 #define PL_VUSB_MAX_URB_DATA       2048u
 #define PL_VUSB_MAX_REPLY_BYTES    (PL_USB_URB_HEADER_SIZE + PL_VUSB_MAX_URB_DATA)
+#define PL_VUSB_MAX_EVENTS         32u
+#define PL_VUSB_MAX_EVENT_PAYLOAD  32u
 #define PL_VUSB_FS_BULK_MPS        64u
 #define PL_VUSB_EP0_MPS_PRINTER    8u
 #define PL_VUSB_EP0_MPS_DEFAULT    64u
+#define PL_VUSB_MSOS20_VENDOR_CODE UINT8_C(0x20)
+#define PL_VUSB_BOS_DESC_SIZE      33u
+#define PL_VUSB_MSOS20_SET_SIZE    162u
 
 /* Restrictive control-plane SDDL: SYSTEM + Built-in Administrators only */
 #define PL_VUSB_SDDL_CONTROL       "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
@@ -201,65 +253,101 @@ typedef struct PlVUsbPortState {
     uint64_t          urbs_stalled;
 } PlVUsbPortState;
 
+/* Async event entry delivered to the user-mode broker via IOCTL_PL_POLL_EVENT */
+typedef struct PlVUsbEventEntry {
+    uint16_t family_id;
+    uint16_t op_code;
+    uint32_t event_seq;
+    uint64_t device_id;
+    size_t   payload_len;
+    uint8_t  payload[PL_VUSB_MAX_EVENT_PAYLOAD];
+} PlVUsbEventEntry;
+
 /* Virtual USB Host Controller core state shared between KMDF/UdeCx and host unit tests */
 typedef struct PlVUsbControllerState {
-    uint64_t        controller_id;
-    uint32_t        event_seq;
-    uint32_t        next_generation;
-    uint64_t        completed_frames;
-    uint64_t        cancelled_requests;
-    PlVUsbPortState ports[PL_VUSB_MAX_PORTS];
-    uint8_t         scratch_reply[PL_VUSB_MAX_REPLY_BYTES];
+    uint64_t         controller_id;
+    uint32_t         event_seq;
+    uint32_t         next_generation;
+    uint64_t         completed_frames;
+    uint64_t         cancelled_requests;
+    PlVUsbPortState  ports[PL_VUSB_MAX_PORTS];
+    PlVUsbEventEntry events[PL_VUSB_MAX_EVENTS];
+    size_t           event_head;
+    size_t           event_tail;
+    size_t           event_count;
+    uint8_t          scratch_reply[PL_VUSB_MAX_REPLY_BYTES];
 } PlVUsbControllerState;
 
+/* Microsoft OS 2.0 descriptors for PL_VUSB_PERSONALITY_VENDOR_BULK (0x1209:0x0004) */
+void pl_vusb_get_msos20_bos(_Out_writes_bytes_(PL_VUSB_BOS_DESC_SIZE) uint8_t* out);
+void pl_vusb_get_msos20_set(_Out_writes_bytes_(PL_VUSB_MSOS20_SET_SIZE) uint8_t* out);
+
+/* Pop next queued async event (returns false if empty) */
+bool pl_vusb_controller_pop_event(_Inout_ PlVUsbControllerState* ctrl,
+                                  _Out_ PlVUsbEventEntry* out);
+
 /* Attach payload little-endian codec (zero struct casting) */
-PlContractStatus pl_vusb_attach_payload_encode(const PlVUsbAttachPayload* in,
-                                               uint8_t* out,
+_Check_return_
+_Success_(return == PL_CSTATUS_OK)
+PlContractStatus pl_vusb_attach_payload_encode(_In_ const PlVUsbAttachPayload* in,
+                                               _Out_writes_bytes_to_(cap, PL_VUSB_ATTACH_PAYLOAD_SIZE) uint8_t* out,
                                                size_t cap);
-PlContractStatus pl_vusb_attach_payload_decode(const uint8_t* in,
+_Check_return_
+_Success_(return == PL_CSTATUS_OK)
+PlContractStatus pl_vusb_attach_payload_decode(_In_reads_bytes_(len) const uint8_t* in,
                                                size_t len,
-                                               PlVUsbAttachPayload* out);
+                                               _Out_ PlVUsbAttachPayload* out);
 
 /* Descriptor validation (enforces USB 2.0 structural bounds + pid.codes 0x1209:0x0001..0x000F policy) */
-PlContractStatus pl_vusb_validate_descriptors(const uint8_t* dev_desc,
+_Check_return_
+PlContractStatus pl_vusb_validate_descriptors(_In_reads_bytes_(dev_len) const uint8_t* dev_desc,
                                               size_t dev_len,
-                                              const uint8_t* cfg_desc,
+                                              _In_reads_bytes_(cfg_len) const uint8_t* cfg_desc,
                                               size_t cfg_len);
 
 /* Core controller lifecycle */
-void pl_vusb_controller_init(PlVUsbControllerState* ctrl, uint64_t controller_id);
+void pl_vusb_controller_init(_Out_ PlVUsbControllerState* ctrl, uint64_t controller_id);
 
 /* Direct port helpers */
-PlVUsbPortState* pl_vusb_controller_find_port_by_device(PlVUsbControllerState* ctrl,
+PlVUsbPortState* pl_vusb_controller_find_port_by_device(_Inout_ PlVUsbControllerState* ctrl,
                                                         uint64_t device_id);
-PlContractStatus pl_vusb_controller_attach_port(PlVUsbControllerState* ctrl,
+_Check_return_
+_Success_(return == PL_CSTATUS_OK)
+PlContractStatus pl_vusb_controller_attach_port(_Inout_ PlVUsbControllerState* ctrl,
                                                 uint64_t device_id,
-                                                const PlVUsbAttachPayload* cfg,
-                                                const uint8_t* custom_dev_desc,
-                                                const uint8_t* custom_cfg_desc,
-                                                uint8_t* out_port_index,
-                                                uint32_t* out_generation);
-PlContractStatus pl_vusb_controller_detach_device(PlVUsbControllerState* ctrl,
+                                                _In_ const PlVUsbAttachPayload* cfg,
+                                                _In_reads_bytes_opt_(cfg->dev_desc_len) const uint8_t* custom_dev_desc,
+                                                _In_reads_bytes_opt_(cfg->cfg_desc_len) const uint8_t* custom_cfg_desc,
+                                                _Out_opt_ uint8_t* out_port_index,
+                                                _Out_opt_ uint32_t* out_generation);
+_Check_return_
+_Success_(return == PL_CSTATUS_OK)
+PlContractStatus pl_vusb_controller_detach_device(_Inout_ PlVUsbControllerState* ctrl,
                                                   uint64_t device_id,
                                                   bool surprise_detach,
-                                                  uint32_t* out_new_generation);
-PlContractStatus pl_vusb_port_set_stall(PlVUsbPortState* port, uint8_t ep_addr, bool stalled);
-PlContractStatus pl_vusb_port_bus_reset(PlVUsbControllerState* ctrl, PlVUsbPortState* port);
-PlContractStatus pl_vusb_port_submit_urb(PlVUsbPortState* port,
-                                         const PlUsbUrbHeader* req_urb,
-                                         const uint8_t* req_data,
+                                                  _Out_opt_ uint32_t* out_new_generation);
+_Check_return_
+PlContractStatus pl_vusb_port_set_stall(_Inout_ PlVUsbPortState* port, uint8_t ep_addr, bool stalled);
+_Check_return_
+PlContractStatus pl_vusb_port_bus_reset(_Inout_ PlVUsbControllerState* ctrl, _Inout_ PlVUsbPortState* port);
+_Check_return_
+_Success_(return == PL_CSTATUS_OK)
+PlContractStatus pl_vusb_port_submit_urb(_Inout_ PlVUsbPortState* port,
+                                         _In_ const PlUsbUrbHeader* req_urb,
+                                         _In_reads_bytes_opt_(req_data_len) const uint8_t* req_data,
                                          size_t req_data_len,
-                                         PlUsbUrbHeader* out_urb,
-                                         uint8_t* out_data,
+                                         _Out_ PlUsbUrbHeader* out_urb,
+                                         _Out_writes_bytes_to_opt_(out_data_cap, 0) uint8_t* out_data,
                                          size_t out_data_cap);
 
 /* Canonical PLK1 wire frame dispatcher */
-PlContractStatus pl_vusb_controller_handle_frame(PlVUsbControllerState* ctrl,
-                                                 const uint8_t* in_frame,
+_Check_return_
+PlContractStatus pl_vusb_controller_handle_frame(_Inout_ PlVUsbControllerState* ctrl,
+                                                 _In_reads_bytes_(in_len) const uint8_t* in_frame,
                                                  size_t in_len,
-                                                 uint8_t* out_frame,
+                                                 _Out_writes_bytes_to_opt_(out_cap, *out_written) uint8_t* out_frame,
                                                  size_t out_cap,
-                                                 size_t* out_written);
+                                                 _Out_ size_t* out_written);
 
 #ifdef __cplusplus
 }
