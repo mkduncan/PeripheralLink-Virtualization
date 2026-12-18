@@ -19,8 +19,8 @@
  *   wMSOSDescriptorSetTotalLength = 162 (0x00A2), bMS_VendorCode = 0x20). */
 static const uint8_t kMsOs20BosDesc[PL_VUSB_BOS_DESC_SIZE] = {
     0x05u, 0x0Fu, 0x28u, 0x00u, 0x02u,
-    /* USB 2.0 Extension Device Capability (7 bytes, bDevCapabilityType = 0x02, bmAttributes = 0) */
-    0x07u, 0x10u, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u,
+    /* USB 2.0 Extension Device Capability (7 bytes, bDevCapabilityType = 0x02, bmAttributes = LPM 0x02) */
+    0x07u, 0x10u, 0x02u, 0x02u, 0x00u, 0x00u, 0x00u,
     /* Platform Capability: MS OS 2.0 Descriptor Set Information (28 bytes) */
     0x1Cu, 0x10u, 0x05u, 0x00u,
     0xDFu, 0x60u, 0xDDu, 0xD8u, 0x89u, 0x45u, 0xC7u, 0x4Cu,
@@ -343,19 +343,21 @@ static PlContractStatus usb_synthesize_descriptors(PlVUsbPortState* port,
             break;
         }
         case PL_VUSB_PERSONALITY_VENDOR_BULK: {
-            /* USB 2.10 required for host OS to query BOS (0x0F) and MS OS 2.0 descriptors */
+            /* USB 2.10 required for host OS to query BOS (0x0F) and MS OS 2.0 descriptors.
+             * UdeCx reports High-Speed (PORT_HIGH_SPEED) on USB 2.0 root-hub ports, and usbhub3
+             * strictly enforces USB 2.0/2.10 bulk wMaxPacketSize == 512 for bcdUSB >= 0x0201. */
             dev[2] = 0x10u;
             dev[3] = 0x02u;
-            /* 32-byte Config: Vendor-Specific IF 0 (0xFF/0x00/0x00) + Bulk 0x01/0x81 */
+            /* 32-byte Config: Vendor-Specific IF 0 (0xFF/0x00/0x00) + High-Speed Bulk 0x01/0x81 (512B) */
             static const uint8_t kVendorCfg[32] = {
                 /* Configuration Descriptor (9) */
                 9u, 0x02u, 32u, 0u, 1u, 1u, 0u, 0xC0u, 50u,
                 /* Interface 0: Vendor Specific (9) */
                 9u, 0x04u, 0u, 0u, 2u, 0xFFu, 0x00u, 0x00u, 0u,
-                /* Endpoint 0x01 Bulk OUT, 64B (7) */
-                7u, 0x05u, 0x01u, 0x02u, 64u, 0u, 0u,
-                /* Endpoint 0x81 Bulk IN, 64B (7) */
-                7u, 0x05u, 0x81u, 0x02u, 64u, 0u, 0u
+                /* Endpoint 0x01 Bulk OUT, 512B high-speed (7) */
+                7u, 0x05u, 0x01u, 0x02u, 0x00u, 0x02u, 0u,
+                /* Endpoint 0x81 Bulk IN, 512B high-speed (7) */
+                7u, 0x05u, 0x81u, 0x02u, 0x00u, 0x02u, 0u
             };
             memcpy(cfg, kVendorCfg, sizeof(kVendorCfg));
             n = sizeof(kVendorCfg);
@@ -575,9 +577,12 @@ PlContractStatus pl_vusb_validate_descriptors(const uint8_t* dev_desc,
             if ((ep_addr & 0x0Fu) == 0u || mps == 0u || mps > 1024u) {
                 return PL_CSTATUS_INVALID_ARG;
             }
-            if (xfer == (uint8_t)PL_USB_XFER_BULK && mps > PL_VUSB_FS_BULK_MPS) {
-                /* Full-speed bulk endpoints are capped at 64 bytes */
-                return PL_CSTATUS_INVALID_ARG;
+            if (xfer == (uint8_t)PL_USB_XFER_BULK) {
+                uint16_t bcd_usb = pl_le16_read(dev_desc + 2u);
+                uint16_t max_bulk = (bcd_usb >= 0x0210u) ? PL_VUSB_HS_BULK_MPS : PL_VUSB_FS_BULK_MPS;
+                if (mps > max_bulk) {
+                    return PL_CSTATUS_INVALID_ARG;
+                }
             }
         }
         off = next_off;
@@ -2537,6 +2542,7 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     uint8_t cfgDescCopy[PL_VUSB_MAX_CONFIG_DESC];
     uint8_t strBuf[128];
     PlVUsbPersonality personality = PL_VUSB_PERSONALITY_NONE;
+    uint8_t speed = (uint8_t)PL_VUSB_SPEED_FULL;
     size_t cfgDescLen = 0u;
     PUDECXUSBDEVICE_INIT devInit = NULL;
     UDECXUSBDEVICE udeDevice = NULL;
@@ -2559,6 +2565,7 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
     }
     memcpy(cfgDescCopy, ctrlCtx->Core->ports[PortIndex - 1u].config_desc, cfgDescLen);
     personality = ctrlCtx->Core->ports[PortIndex - 1u].personality;
+    speed = ctrlCtx->Core->ports[PortIndex - 1u].speed;
     WdfSpinLockRelease(ctrlCtx->Lock);
 
     devInit = UdecxUsbDeviceInitAllocate(ControllerDevice);
@@ -2566,7 +2573,11 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    UdecxUsbDeviceInitSetSpeed(devInit, UdecxUsbFullSpeed);
+    UdecxUsbDeviceInitSetSpeed(devInit,
+                               (speed == (uint8_t)PL_VUSB_SPEED_HIGH ||
+                                personality == PL_VUSB_PERSONALITY_VENDOR_BULK)
+                                   ? UdecxUsbHighSpeed
+                                   : UdecxUsbFullSpeed);
     UdecxUsbDeviceInitSetEndpointsType(devInit, UdecxEndpointTypeDynamic);
 
     UDECX_USB_DEVICE_CALLBACKS_INIT(&stateCbs);
@@ -2577,9 +2588,8 @@ static NTSTATUS PlVUsbWdfPlugInPort(WDFDEVICE ControllerDevice, uint8_t PortInde
 
     status = STATUS_SUCCESS;
     /* Serve VENDOR_BULK (bcdUSB=0x0210 + MS OS 2.0 BOS) descriptors dynamically on EP0
-     * (like usbip-win2) instead of caching them in UdeCx, because udecx.sys + Full-Speed
-     * descriptor caching caused usbhub3 to report a placeholder 0x0006 node (Invalid
-     * Configuration Descriptor) with zero EP0 URBs reaching the broker in runs 50241671116 / 50243839702. */
+     * so udecx.sys forwards GET_DESCRIPTOR (including BOS 0x0F) and MS OS 2.0 vendor
+     * requests directly to the broker. */
     if (personality != PL_VUSB_PERSONALITY_VENDOR_BULK) {
         status = UdecxUsbDeviceInitAddDescriptor(devInit, devDescCopy, (USHORT)sizeof(devDescCopy));
         if (NT_SUCCESS(status)) {

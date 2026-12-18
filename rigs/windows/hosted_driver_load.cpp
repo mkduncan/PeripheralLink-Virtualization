@@ -3258,7 +3258,9 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         PlVUsbAttachPayload ap{};
         ap.port_index = tc.portIndex;
         ap.personality = static_cast<uint8_t>(tc.personality);
-        ap.speed = static_cast<uint8_t>(PL_VUSB_SPEED_FULL);
+        ap.speed = static_cast<uint8_t>((tc.personality == PL_VUSB_PERSONALITY_VENDOR_BULK)
+                                            ? PL_VUSB_SPEED_HIGH
+                                            : PL_VUSB_SPEED_FULL);
         ap.flags = PL_VUSB_ATTACH_FLAG_LOOPBACK;
         ap.vid = PL_VUSB_VID_SYNTHETIC;
         ap.pid = tc.pid;
@@ -3376,7 +3378,7 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
             /* PIPE_TRANSFER_TIMEOUT = 0x03: verify empty Bulk IN is held then cleanly cancelled */
             ULONG shortTo = 200u;
             (void)pSetPol(wHandle, 0x81u, 0x03u, sizeof(shortTo), &shortTo);
-            uint8_t tmpRx[64]{};
+            uint8_t tmpRx[512]{};
             ULONG tmpGot = 0;
             BOOL emptyOk = pRead(wHandle, 0x81u, tmpRx, sizeof(tmpRx), &tmpGot, nullptr);
             DWORD emptyErr = emptyOk ? 0u : GetLastError();
@@ -3403,7 +3405,7 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
             ULONG txLen = 25u, txDone = 0;
             BOOL wOk = pWrite(wHandle, 0x01u, reinterpret_cast<PUCHAR>(const_cast<char*>(txStr)), txLen, &txDone, nullptr);
             DWORD wErr = wOk ? 0u : GetLastError();
-            uint8_t rxBuf[64]{};
+            uint8_t rxBuf[512]{};
             ULONG rxDone = 0;
             BOOL rOk = wOk ? pRead(wHandle, 0x81u, rxBuf, sizeof(rxBuf), &rxDone, nullptr) : FALSE;
             DWORD rErr = rOk ? 0u : GetLastError();
@@ -3451,7 +3453,7 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         PlVUsbAttachPayload ap{};
         ap.port_index = 6u;
         ap.personality = static_cast<uint8_t>(PL_VUSB_PERSONALITY_VENDOR_BULK);
-        ap.speed = static_cast<uint8_t>(PL_VUSB_SPEED_FULL);
+        ap.speed = static_cast<uint8_t>(PL_VUSB_SPEED_HIGH);
         ap.flags = PL_VUSB_ATTACH_FLAG_LOOPBACK;
         ap.vid = PL_VUSB_VID_SYNTHETIC;
         ap.pid = PL_VUSB_PID_VENDOR_BULK;

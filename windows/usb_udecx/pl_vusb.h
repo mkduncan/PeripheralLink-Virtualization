@@ -95,6 +95,7 @@ extern "C" {
 #define PL_VUSB_MAX_EVENTS         32u
 #define PL_VUSB_MAX_EVENT_PAYLOAD  32u
 #define PL_VUSB_FS_BULK_MPS        64u
+#define PL_VUSB_HS_BULK_MPS        512u
 #define PL_VUSB_EP0_MPS_PRINTER    8u
 #define PL_VUSB_EP0_MPS_DEFAULT    64u
 #define PL_VUSB_MSOS20_VENDOR_CODE UINT8_C(0x20)
