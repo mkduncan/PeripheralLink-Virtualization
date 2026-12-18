@@ -23,10 +23,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Probe Bare Runner Kernel Modules (Factual Record)
         run: |
           mkdir -p /tmp/pl-virtme-out
@@ -83,10 +101,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Enable KVM Device Node Access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -121,14 +157,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
           path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
           path: PeripheralLink
+      - name: Verify Pinned SDK SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
       - name: Enable KVM Device Node Access
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

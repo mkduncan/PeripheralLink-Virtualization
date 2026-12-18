@@ -1,0 +1,8 @@
+{
+  "status": "pass",
+  "kernel": "6.8.0-155-generic",
+  "runtime_test": "pass",
+  "kunit": "not_built",
+  "sdk_modem_test": "not_run",
+  "reload_unload": "pass"
+}
