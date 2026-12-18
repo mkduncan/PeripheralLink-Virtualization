@@ -21,6 +21,7 @@ done
 rm -rf "$IO_DIR/project/linux"
 cp -R "$VIRT_ROOT/linux" "$IO_DIR/project/linux"
 cp "$VIRT_ROOT/rigs/linux/verify_linux_v4_devices.sh" "$IO_DIR/project/verify_linux_v4_devices.sh"
+cp "$VIRT_ROOT/rigs/linux/verify_pl_vtty.sh" "$IO_DIR/project/verify_pl_vtty.sh"
 
 if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
     echo "ERROR: /dev/kvm is missing or inaccessible" >&2
@@ -141,6 +142,42 @@ else
     rm -rf "$WORK_DIR/src" "$GNUPGHOME"
 fi
 
+CONTRACT_DIR="${CONTRACT_DIR:-$(cd "$VIRT_ROOT/../PeripheralLink-Contract" && pwd)}"
+if [ -d "$VIRT_ROOT/linux/kmod/pl_vtty" ] && [ -d "$CACHE_DIR/kbuild" ]; then
+    echo "=== Static checks & build for pl_vtty.ko + pl_vtty_kunit.ko (6.12 LTS) ==="
+    VTTY_BUILD="$WORK_DIR/pl_vtty"
+    rm -rf "$VTTY_BUILD"
+    cp -R "$VIRT_ROOT/linux/kmod/pl_vtty" "$VTTY_BUILD"
+
+    echo "--- Running test_pl_vtty_uapi (35 static asserts vs PeripheralLink-Contract) ---"
+    gcc -std=c11 -Wall -Wextra -Werror "-I$CONTRACT_DIR/include" "$VTTY_BUILD/test_pl_vtty_uapi.c" -o "$VTTY_BUILD/test_pl_vtty_uapi"
+    "$VTTY_BUILD/test_pl_vtty_uapi"
+
+    echo "--- Running checkpatch.pl --strict ---"
+    if [ -x "$CACHE_DIR/kbuild/scripts/checkpatch.pl" ] || [ -f "$CACHE_DIR/kbuild/scripts/checkpatch.pl" ]; then
+        perl "$CACHE_DIR/kbuild/scripts/checkpatch.pl" --strict --no-tree -f \
+            "$VTTY_BUILD/pl_vtty.c" "$VTTY_BUILD/pl_vtty_kunit.c" \
+            "$VTTY_BUILD/pl_vtty_uapi.h" "$VTTY_BUILD/pl_vtty_wire.h" \
+            | tee "$OUT_DIR/pl-vtty-checkpatch.log"
+    fi
+
+    echo "--- Building pl_vtty.ko & pl_vtty_kunit.ko with sparse (C=2) ---"
+    make -C "$CACHE_DIR/kbuild" M="$VTTY_BUILD" ARCH=x86 PL_VTTY_BUILD_KUNIT=1 C=2 CHECK=sparse CF="-D__CHECK_ENDIAN__" modules \
+        2>&1 | tee "$OUT_DIR/pl-vtty-kbuild-sparse.log"
+    if grep -E 'pl_vtty.*:(warning|error):' "$OUT_DIR/pl-vtty-kbuild-sparse.log"; then
+        echo "ERROR: sparse/compiler diagnostic in pl_vtty" >&2
+        exit 1
+    fi
+
+    gcc -std=c11 -Wall -Wextra -Werror -pthread -O2 "$VTTY_BUILD/test_pl_vtty_runtime.c" -o "$IO_DIR/project/bin/test_pl_vtty_runtime"
+    mkdir -p "$IO_DIR/project/kmod"
+    cp "$VTTY_BUILD/pl_vtty.ko" "$IO_DIR/project/kmod/pl_vtty.ko"
+    cp "$VTTY_BUILD/pl_vtty_kunit.ko" "$IO_DIR/project/kmod/pl_vtty_kunit.ko"
+    if [ -n "${PL_VTTY_SDK_BIN:-}" ] && [ -x "${PL_VTTY_SDK_BIN:-}" ]; then
+        cp "$PL_VTTY_SDK_BIN" "$IO_DIR/project/bin/test_pl_vtty_sdk"
+    fi
+fi
+
 cat > "$IO_DIR/guest_debug_check.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -222,6 +259,15 @@ done
 
 echo "=== Executing all Linux V3/V4 device scripts inside 6.12 KASAN+UBSAN+lockdep KVM guest ==="
 bash "$IO_ROOT/project/verify_linux_v4_devices.sh" "$IO_ROOT/project" "$GUEST_OUT/v4-devices-summary.json" --require-dummy-hcd | tee -a "$GUEST_OUT/project-tests.log"
+
+if [ -f "$IO_ROOT/project/kmod/pl_vtty.ko" ]; then
+    echo "=== Executing pl_vtty runtime, SDK modem-line & KUnit tests inside 6.12 debug KVM guest ==="
+    SDK_ARG=""
+    if [ -x "$IO_ROOT/project/bin/test_pl_vtty_sdk" ]; then
+        SDK_ARG="$IO_ROOT/project/bin/test_pl_vtty_sdk"
+    fi
+    bash "$IO_ROOT/project/verify_pl_vtty.sh" "$IO_ROOT/project/kmod" "$IO_ROOT/project/bin/test_pl_vtty_runtime" "$SDK_ARG" "$GUEST_OUT/pl-vtty-debug-summary.json" | tee -a "$GUEST_OUT/project-tests.log"
+fi
 
 dmesg > "$GUEST_OUT/debug-kernel-dmesg.txt"
 grep -E -q '(KASAN|KernelAddressSanitizer)' "$GUEST_OUT/debug-kernel-dmesg.txt" || { echo "ERROR: KASAN init not found in dmesg" >&2; exit 1; }
