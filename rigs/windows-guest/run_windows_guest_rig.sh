@@ -370,7 +370,7 @@ IO_PART="${IO_IMG}@@1M"
 mmd -i "${IO_PART}" ::/drivers "::/drivers/${DRIVER_NAME}" ::/tools ::/tools/dbg ::/scripts ::/results
 mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/${DRIVER_NAME}"/* "::/drivers/${DRIVER_NAME}/"
 mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/hosted_driver_load.exe" ::/tools/
-for opt_tool in pl-cli.exe test_windows_winusb_v4.exe; do
+for opt_tool in pl-cli.exe test_windows_winusb_v4.exe test_pl_vserial_modem_sdk.exe; do
   if [[ -f "${STAGE_DIR}/tools/${opt_tool}" ]]; then
     mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/${opt_tool}" ::/tools/
     echo "Copied optional tool ${opt_tool} into PLIO"
