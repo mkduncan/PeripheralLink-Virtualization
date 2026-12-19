@@ -2,7 +2,10 @@
 
 All notable changes to `PeripheralLink-Virtualization` are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-19
+
+### Changed
+- **Version bump & SDK `v0.2.1` pin:** Bumped version from `0.2.1` to `0.3.0` (`CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, and all four Windows `.inf` `DriverVer` lines). Updated `siblings.lock` SDK pin to `v0.2.1` (`5957a4af50ac08099aff3228b06f38fd5e188621`).
 
 ### Added
 - **Windows `pl_vserial` null-modem pair & SDK modem-line proof:** Added `--install-extra` and `--vserial-nullmodem` (with `--ri-trigger-file`) to `rigs/windows/hosted_driver_load.cpp` to instantiate and cross-wire two `pl_vserial` COM ports (`RTS->CTS`, `DTR->DSR+DCD`, ring `RI`, break `EV_BREAK`+`CE_BREAK` via `PL_SERERR_BREAK` without echoing `PL_MODEM_BREAK` back, and bidirectional data). Extended `tests/test_pl_vtty_sdk.cpp` to Windows with `--ri-trigger` and `--single` (confirming failure over a single unpaired COM port), built statically (`/MT`) as `test_pl_vserial_modem_sdk.exe` in `.github/workflows/windows-guest-rig.yml`, and executed under UMDF framework verifier (`VerifierOn=1` read back) in `rigs/windows-guest/guest_bootstrap.ps1`.
