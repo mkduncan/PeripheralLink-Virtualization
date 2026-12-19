@@ -245,7 +245,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vhid:
-    name: "Hosted Windows 2025: pl_vhid KMDF/VHF Load, Multi-Personality HID Round-Trip & IOCTL/Cancel/Removal (Framework Verifier Enabled)"
+    name: "Hosted Windows 2025: pl_vhid KMDF/VHF Load & HID Round-Trip (WDF Verifier; No Kernel DV)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -340,7 +340,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vnet:
-    name: "Hosted Windows 2025: pl_vnet NetAdapterCx UDP TX/RX, Isolation & Cancel/Removal (Framework Verifier)"
+    name: "Hosted Windows 2025: pl_vnet NetAdapterCx UDP TX/RX & Isolation (WDF Verifier; No Kernel DV)"
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -435,7 +435,7 @@ jobs:
           retention-days: 14
 
   hosted-load-pl_vusb:
-    name: "Hosted Windows 2025: pl_vusb UdeCx 5-Personality Bind, SDK WinUSB V4 & Cancel/Removal (Framework Verifier)"
+    name: "Hosted Windows 2025: pl_vusb UdeCx 5-Personality Bind & SDK WinUSB V4 (WDF Verifier; No Kernel DV)"
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
@@ -533,6 +533,14 @@ jobs:
             -DPL_BUILD_CLI=OFF -DPL_BUILD_TESTS=ON
           cmake --build "$env:RUNNER_TEMP\sdk-winusb-build" --target test_windows_winusb_v4 --parallel 4
           if (-not (Test-Path "$env:RUNNER_TEMP\sdk-winusb-build\test_windows_winusb_v4.exe")) { throw "Missing test_windows_winusb_v4.exe" }
+      - name: Self-Test hosted_driver_load comp_fail Gate
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\hosted_driver_load_usb.exe" --self-test-comp-fail
+          if ($LASTEXITCODE -eq 0) {
+            throw "Expected hosted_driver_load_usb.exe --self-test-comp-fail to exit non-zero"
+          }
+          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$LASTEXITCODE)"
       - name: Load pl_vusb on Hosted windows-2025
         shell: pwsh
         run: |

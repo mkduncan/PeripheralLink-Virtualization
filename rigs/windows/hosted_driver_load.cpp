@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "pl_contract/pl_contract_wire.h"
@@ -3062,6 +3063,41 @@ static bool vusb_find_pnp_child(uint16_t pid,
     return (requireService == nullptr) && everFound;
 }
 
+static bool vusb_wait_pnp_composite_child(uint16_t pid, const wchar_t* miSuffix, const wchar_t* requireService, int timeoutMs) {
+    wchar_t needleBuf[64]{};
+    std::swprintf(needleBuf, 64, L"VID_1209&PID_%04X&%ls", static_cast<unsigned>(pid), miSuffix);
+    const std::wstring needle = needleBuf;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    do {
+        HDEVINFO hSet = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (hSet != INVALID_HANDLE_VALUE) {
+            SP_DEVINFO_DATA did{};
+            did.cbSize = sizeof(did);
+            for (DWORD idx = 0; SetupDiEnumDeviceInfo(hSet, idx, &did); ++idx) {
+                wchar_t idBuf[MAX_DEVICE_ID_LEN]{};
+                if (CM_Get_Device_IDW(did.DevInst, idBuf, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) continue;
+                std::wstring idUp = to_upper_w(idBuf);
+                if (idUp.find(needle) == std::wstring::npos) continue;
+                wchar_t svcBuf[128]{};
+                DWORD regType = 0, reqSz = 0;
+                if (!SetupDiGetDeviceRegistryPropertyW(hSet, &did, SPDRP_SERVICE, &regType,
+                                                       reinterpret_cast<BYTE*>(svcBuf), sizeof(svcBuf), &reqSz)) {
+                    continue;
+                }
+                ULONG dnStatus = 0, dnProblem = 0;
+                if (CM_Get_DevNode_Status(&dnStatus, &dnProblem, did.DevInst, 0) != CR_SUCCESS) continue;
+                if (iequals_w(svcBuf, requireService) && dnProblem == 0u && ((dnStatus & 0x0Au) == 0x0Au)) {
+                    SetupDiDestroyDeviceInfoList(hSet);
+                    return true;
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hSet);
+        }
+        Sleep(150);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+
 static bool vusb_wait_pnp_gone(uint16_t pid, int timeoutMs) {
     wchar_t needleBuf[64]{};
     std::swprintf(needleBuf, 64, L"VID_1209&PID_%04X", static_cast<unsigned>(pid));
@@ -3114,7 +3150,44 @@ struct PlVUsbBroker {
     std::atomic<uint64_t>                  urbsCompleted{0};
     std::atomic<uint64_t>                  urbsHeld{0};
     std::atomic<uint64_t>                  urbsCancelled{0};
+    std::atomic<uint64_t>                  urbsCompFailed{0};
+    std::string                            firstCompFail;
+    std::unordered_map<uint64_t, uint64_t> lastUrbTickMs;
+    std::mutex                             urbExecMtx;
     std::thread                            thr;
+
+    void wait_device_quiescent(uint64_t deviceId, uint64_t quietMs, uint64_t maxWaitMs) {
+        const ULONGLONG start = GetTickCount64();
+        const ULONGLONG deadline = start + static_cast<ULONGLONG>(maxWaitMs);
+        while (GetTickCount64() < deadline) {
+            ULONGLONG now = GetTickCount64();
+            ULONGLONG last = 0u;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                auto it = lastUrbTickMs.find(deviceId);
+                if (it != lastUrbTickMs.end()) {
+                    last = static_cast<ULONGLONG>(it->second);
+                }
+            }
+            ULONGLONG ref = (last > 0u) ? last : start;
+            if (now >= ref && (now - ref) >= static_cast<ULONGLONG>(quietMs)) {
+                return;
+            }
+            Sleep(50);
+        }
+    }
+
+    void drop_held_for_device(uint64_t deviceId) {
+        std::lock_guard<std::mutex> lk(mtx);
+        size_t i = 0u;
+        while (i < held.size()) {
+            if (held[i].deviceId == deviceId) {
+                held.erase(held.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
 
     PlVUsbBroker() : sim(std::make_unique<PlVUsbControllerState>()) {
         pl_vusb_controller_init(sim.get(), 1u);
@@ -3133,11 +3206,19 @@ struct PlVUsbBroker {
                                     c.token, pay.data(), pay.size(), &resp, nullptr, &err, 2000u)) {
             urbsCompleted.fetch_add(1u);
         } else {
-            char msg[160]{};
-            std::snprintf(msg, sizeof(msg), "vusb:comp_fail dev=%llu tok=%llu err=%lu",
+            char msg[192]{};
+            std::snprintf(msg, sizeof(msg), "vusb:comp_fail dev=%llu tok=%llu err=%lu signed=%ld",
                           static_cast<unsigned long long>(c.deviceId),
                           static_cast<unsigned long long>(c.token),
-                          static_cast<unsigned long>(err));
+                          static_cast<unsigned long>(err),
+                          static_cast<long>(static_cast<int32_t>(err)));
+            urbsCompFailed.fetch_add(1u);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (firstCompFail.empty()) {
+                    firstCompFail = msg;
+                }
+            }
             trace_log(msg);
         }
     }
@@ -3210,18 +3291,18 @@ struct PlVUsbBroker {
         std::vector<PlVUsbPendingComp> comps;
         {
             std::lock_guard<std::mutex> lk(mtx);
+            lastUrbTickMs[deviceId] = static_cast<uint64_t>(GetTickCount64());
             PlVUsbPortState* port = pl_vusb_controller_find_port_by_device(sim.get(), deviceId);
             bool isIn = (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_CONTROL))
                       ? ((reqUrb.setup_packet[0] & 0x80u) != 0u)
                       : ((reqUrb.endpoint_address & 0x80u) != 0u);
             if (!port || !port->attached) {
-                PlVUsbPendingComp c{};
-                c.token = token;
-                c.deviceId = deviceId;
-                c.hdr = reqUrb;
-                c.hdr.actual_length = 0u;
-                c.hdr.urb_status = PL_CSTATUS_DEVICE_REMOVED;
-                comps.push_back(std::move(c));
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg), "vusb:urb_after_detach dev=%llu tok=%llu",
+                              static_cast<unsigned long long>(deviceId),
+                              static_cast<unsigned long long>(token));
+                trace_log(msg);
+                return;
             } else if (reqUrb.transfer_type == static_cast<uint8_t>(PL_USB_XFER_BULK) && isIn &&
                        port->bulk_in_count == 0u) {
                 if (held.size() >= 64u) held.erase(held.begin());
@@ -3318,6 +3399,7 @@ struct PlVUsbBroker {
                 PlUsbUrbHeader urb{};
                 if (pl_usb_urb_header_decode(pay, payLen, &urb) == PL_CSTATUS_OK) {
                     const uint8_t* data = (payLen > PL_USB_URB_HEADER_SIZE) ? (pay + PL_USB_URB_HEADER_SIZE) : nullptr;
+                    std::lock_guard<std::mutex> execLk(urbExecMtx);
                     handle_urb(hdr.device_id, hdr.request_id, urb, data, payLen - PL_USB_URB_HEADER_SIZE);
                 }
             } else if (hdr.family_id == PL_FAMILY_CONTROL && hdr.op_code == PL_OP_CANCEL &&
@@ -3373,6 +3455,16 @@ using PFN_WinUsb_SetPipePolicy = BOOL(WINAPI*)(PVOID, UCHAR, ULONG, ULONG, PVOID
 using PFN_WinUsb_WritePipe = BOOL(WINAPI*)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
 using PFN_WinUsb_ReadPipe = BOOL(WINAPI*)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
 
+static bool check_comp_fail_gate(uint64_t compFailCount, const std::string& firstErr, std::string* outReason) {
+    if (compFailCount > 0u) {
+        if (outReason) {
+            *outReason = "vusb_comp_fail=" + std::to_string(compFailCount) + ":" + firstErr;
+        }
+        return false;
+    }
+    return true;
+}
+
 static bool run_vusb_complete_suite(const DriverSpec& spec,
                                     const std::wstring& instIdW,
                                     HANDLE* ioHandle,
@@ -3397,11 +3489,13 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         trace_log("vusb:FAIL:" + reason +
                   " urbs=" + std::to_string(broker.urbsHandled.load()) +
                   "/" + std::to_string(broker.urbsCompleted.load()) +
+                  " comp_fail=" + std::to_string(broker.urbsCompFailed.load()) +
                   " cancels=" + std::to_string(broker.urbsCancelled.load()) +
                   " held=" + std::to_string(heldNow));
         broker.stop_and_join();
         *outDetail = reason + ";urbs=" + std::to_string(broker.urbsHandled.load()) +
                      "/" + std::to_string(broker.urbsCompleted.load()) +
+                     ";comp_fail=" + std::to_string(broker.urbsCompFailed.load()) +
                      ";cancels=" + std::to_string(broker.urbsCancelled.load()) +
                      ";held=" + std::to_string(heldNow) + ";trail=" + trail;
         return false;
@@ -3557,16 +3651,20 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
                                "_prob=" + std::to_string(childProb) +
                                "_inst=" + utf8_from_wide(childInst.c_str());
             }
-            uint8_t detFlags[4]{};
-            PlContractHeader dResp{};
-            DWORD dErr = 0;
-            (void)send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_DETACH_DEVICE, nextReq++,
-                                          detFlags, sizeof(detFlags), &dResp, nullptr, &dErr, 5000u);
+            broker.wait_device_quiescent(tc.deviceId, 800u, 6000u);
             {
-                std::lock_guard<std::mutex> lk(broker.mtx);
-                (void)pl_vusb_controller_detach_device(broker.sim.get(), tc.deviceId, false, nullptr);
+                std::lock_guard<std::mutex> execLk(broker.urbExecMtx);
+                uint8_t detFlags[4]{};
+                PlContractHeader dResp{};
+                DWORD dErr = 0;
+                (void)send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_DETACH_DEVICE, nextReq++,
+                                              detFlags, sizeof(detFlags), &dResp, nullptr, &dErr, 5000u);
+                {
+                    std::lock_guard<std::mutex> lk(broker.mtx);
+                    (void)pl_vusb_controller_detach_device(broker.sim.get(), tc.deviceId, false, nullptr);
+                }
+                broker.drop_held_for_device(tc.deviceId);
             }
-            broker.flush_held();
             continue;
         }
         if (!boundSummary.empty()) boundSummary += ",";
@@ -3744,19 +3842,29 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
             }
         }
 
-        uint8_t detFlags[4]{};
-        pl_le32_write(detFlags, 0u);
-        PlContractHeader dResp{};
-        DWORD dErr = 0;
-        if (!send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_DETACH_DEVICE, nextReq++,
-                                     detFlags, sizeof(detFlags), &dResp, nullptr, &dErr, 15000u)) {
-            return fail_with(std::string("detach_failed_") + tc.label + "_err=" + std::to_string(dErr));
+        if (tc.personality == PL_VUSB_PERSONALITY_COMPOSITE) {
+            bool mi0Ok = vusb_wait_pnp_composite_child(tc.pid, L"MI_00", L"usbprint", 8000);
+            trace_log(std::string("vusb:composite_mi00 bound=") + (mi0Ok ? "1" : "0"));
+            bool mi1Ok = vusb_wait_pnp_composite_child(tc.pid, L"MI_01", L"usbser", 8000);
+            trace_log(std::string("vusb:composite_mi01 bound=") + (mi1Ok ? "1" : "0"));
         }
+        broker.wait_device_quiescent(tc.deviceId, 800u, 6000u);
         {
-            std::lock_guard<std::mutex> lk(broker.mtx);
-            (void)pl_vusb_controller_detach_device(broker.sim.get(), tc.deviceId, false, nullptr);
+            std::lock_guard<std::mutex> execLk(broker.urbExecMtx);
+            uint8_t detFlags[4]{};
+            pl_le32_write(detFlags, 0u);
+            PlContractHeader dResp{};
+            DWORD dErr = 0;
+            if (!send_contract_frame_dev(hCtl, 1u, tc.deviceId, PL_FAMILY_USB, PL_USB_OP_DETACH_DEVICE, nextReq++,
+                                         detFlags, sizeof(detFlags), &dResp, nullptr, &dErr, 15000u)) {
+                return fail_with(std::string("detach_failed_") + tc.label + "_err=" + std::to_string(dErr));
+            }
+            {
+                std::lock_guard<std::mutex> lk(broker.mtx);
+                (void)pl_vusb_controller_detach_device(broker.sim.get(), tc.deviceId, false, nullptr);
+            }
+            broker.drop_held_for_device(tc.deviceId);
         }
-        broker.flush_held();
         if (!vusb_wait_pnp_gone(tc.pid, 15000)) {
             return fail_with(std::string("detach_still_present_") + tc.label);
         }
@@ -3796,18 +3904,22 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         }
         std::wstring ci, cs; ULONG cp = 0;
         bool appeared = vusb_find_pnp_child(PL_VUSB_PID_VENDOR_BULK, nullptr, &ci, &cs, &cp, 10000);
-        CloseHandle(hTemp);
+        broker.wait_device_quiescent(106u, 800u, 5000u);
+        {
+            std::lock_guard<std::mutex> execLk(broker.urbExecMtx);
+            CloseHandle(hTemp);
+            {
+                std::lock_guard<std::mutex> lk(broker.mtx);
+                (void)pl_vusb_controller_detach_device(broker.sim.get(), 106u, true, nullptr);
+            }
+            broker.drop_held_for_device(106u);
+        }
         if (!appeared) {
             return fail_with("cleanup_child_never_appeared");
         }
         if (!vusb_wait_pnp_gone(PL_VUSB_PID_VENDOR_BULK, 15000)) {
             return fail_with("cleanup_child_remained_after_close");
         }
-        {
-            std::lock_guard<std::mutex> lk(broker.mtx);
-            (void)pl_vusb_controller_detach_device(broker.sim.get(), 106u, true, nullptr);
-        }
-        broker.flush_held();
     }
 
     /* 6. Stop broker thread cleanly */
@@ -3871,14 +3983,26 @@ static bool run_vusb_complete_suite(const DriverSpec& spec,
         }
     }
 
+    const uint64_t compFailCount = broker.urbsCompFailed.load();
+    std::string firstErr;
+    if (compFailCount > 0u) {
+        std::lock_guard<std::mutex> lk(broker.mtx);
+        firstErr = broker.firstCompFail;
+    }
+    std::string gateReason;
+    if (!check_comp_fail_gate(compFailCount, firstErr, &gateReason)) {
+        return fail_with(gateReason);
+    }
+
     *outDetail = "bound=[" + boundSummary + "];winusb_bulk=" + (winusbBulkOk ? "1" : "0") +
                  ";winusb_to_cancel=" + (winusbTimeoutCancelOk ? "1" : "0") +
                  ";winusb_iters=" + std::to_string(winusbSdkItersPassed) + "/" +
                  std::to_string((g_winUsbTestExe && *g_winUsbTestExe) ? kWinUsbSdkIters : 0) +
                  ";urbs=" + std::to_string(broker.urbsHandled.load()) + "/" +
                  std::to_string(broker.urbsCompleted.load()) +
+                 ";comp_fail=" + std::to_string(compFailCount) +
                  ";cancels=" + std::to_string(broker.urbsCancelled.load()) + ";cleanup_surprise_ok";
-    return winusbBulkOk && winusbTimeoutCancelOk;
+    return winusbBulkOk && winusbTimeoutCancelOk && compFailCount == 0u;
 }
 
 static bool run_driver_tests(const DriverSpec& spec,
@@ -4204,6 +4328,17 @@ static int cmd_test_only(const DriverSpec& spec) {
     return ok ? 0 : 1;
 }
 
+static int cmd_self_test_comp_fail() {
+    std::string reason;
+    bool ok = check_comp_fail_gate(1u, "vusb:comp_fail dev=105 tok=152 err=4294967290 signed=-6", &reason);
+    if (!ok) {
+        std::fprintf(stderr, "VUSB_COMP_FAIL_GATE_TRIPPED: %s\n", reason.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "ERROR: comp_fail gate failed to reject simulated failure\n");
+    return 0;
+}
+
 static int cmd_remove(const DriverSpec& spec) {
     trace_log(std::string("remove_enter:") + spec.name);
     int removedCount = 0;
@@ -4243,6 +4378,9 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* riTriggerFile = nullptr;
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
+        if (iequals_w(argv[i], L"--self-test-comp-fail")) {
+            return cmd_self_test_comp_fail();
+        }
         if (iequals_w(argv[i], L"--install-and-test") ||
             iequals_w(argv[i], L"--install-only") ||
             iequals_w(argv[i], L"--install-extra") ||

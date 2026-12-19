@@ -57,19 +57,7 @@ $cleanupOut = ""
 $scQueryOut = ""
 $pnpDevicesText = ""
 
-$verifierVolatilePreFlagsExit = -1
-$verifierVolatilePreAddExit = -1
-$verifierQueryLoadedOut = ""
-$verifierQuerySettingsOut = ""
-$verifierListedLoaded = $false
-$verifierMode = "none"
-$verifierActiveCommand = ""
-$verifierFlagsHex = "0x00000000"
-$verifierHasActiveChecks = $false
-$verifierNonzeroStats = $false
-$verifierCounters = [ordered]@{}
-$verifierHelpOut = ""
-$verifierVolatileText = New-Object System.Collections.Generic.List[string]
+$kernelDriverVerifierStatus = "disabled_on_hosted_runner"
 $wdfReadbackMap = [ordered]@{}
 $wdfReadbackOk = $false
 $certRemovedRoot = $false
@@ -193,42 +181,9 @@ try {
     Write-Host "Configured WDF Framework Verifier at $wdfRegPath"
     End-Step "configure_wdf_verifier_registry"
 
-    # 2. Pre-load Driver Verifier attempt BEFORE driver first loads (do not mask zero counters with post-load /dif /now)
+    # 2. Hosted windows-2025 runs without kernel Driver Verifier (persistent kernel Driver Verifier 0x001209bb runs in windows-guest-rig.yml).
     if ($Kind -eq "kmdf") {
-        Begin-Step "preload_driver_verifier_volatile"
-        $verifierHelpOut = (& verifier.exe /? 2>&1 | Out-String)
-        Set-Content -Path (Join-Path $ReportDir "verifier-help.txt") -Value $verifierHelpOut -Encoding UTF8
-
-        $vaPre = (& verifier.exe /volatile /adddriver $sysFileName 2>&1 | Out-String)
-        $verifierVolatilePreAddExit = $LASTEXITCODE
-        $verifierVolatileText.Add("=== pre-load verifier /volatile /adddriver $sysFileName (exit=$verifierVolatilePreAddExit) ===")
-        $verifierVolatileText.Add($vaPre.Trim())
-
-        $volSucceededFlag = ""
-        foreach ($vf in @("0x00000400", "0x00000200", "0x00000004")) {
-            $vfOut = (& verifier.exe /volatile /flags $vf 2>&1 | Out-String)
-            $verifierVolatilePreFlagsExit = $LASTEXITCODE
-            $verifierVolatileText.Add("=== pre-load verifier /volatile /flags $vf (exit=$verifierVolatilePreFlagsExit) ===")
-            $verifierVolatileText.Add($vfOut.Trim())
-            if ($verifierVolatilePreFlagsExit -eq 0) {
-                $volSucceededFlag = $vf
-                break
-            }
-        }
-        $vqsPre = (& verifier.exe /querysettings 2>&1 | Out-String)
-        $verifierVolatileText.Add("=== pre-load verifier /querysettings (exit=$LASTEXITCODE) ===")
-        $verifierVolatileText.Add($vqsPre.Trim())
-
-        if ($verifierVolatilePreAddExit -eq 0) {
-            $verifierMode = "volatile_preload"
-            $verifierActiveCommand = if ($volSucceededFlag) {
-                "verifier /volatile /adddriver $sysFileName && verifier /volatile /flags $volSucceededFlag"
-            } else {
-                "verifier /volatile /adddriver $sysFileName"
-            }
-        }
-        Write-Host ($verifierVolatileText -join "`n")
-        End-Step "preload_driver_verifier_volatile"
+        Write-Host "Hosted windows-2025 rig runs without kernel Driver Verifier (persistent kernel Driver Verifier 0x001209bb runs in windows-guest-rig.yml KVM guest)."
     }
 
     # 3. Trust ephemeral job-local throwaway cert
@@ -484,26 +439,6 @@ try {
             $retestObj = $retestJson | ConvertFrom-Json
         }
 
-        $verifierQueryLoadedOut = (& verifier.exe /query 2>&1 | Out-String)
-        $verifierQuerySettingsOut = (& verifier.exe /querysettings 2>&1 | Out-String)
-        $verifierListedLoaded = ($verifierQueryLoadedOut -match [regex]::Escape($sysFileName))
-
-        if ($verifierQueryLoadedOut -match 'Verifier Flags:\s*(0x[0-9a-fA-F]+)') {
-            $verifierFlagsHex = $Matches[1]
-        }
-        $verifierHasActiveChecks = ($verifierFlagsHex -ne "0x00000000") -or
-            ($verifierQuerySettingsOut -match 'Active Rule Classes:\s+(?!None\b)\S') -or
-            ($verifierQueryLoadedOut -match 'Active Rule Classes:\s+(?!None\b)\S')
-
-        $parsedCounters = Parse-VerifierCounters $verifierQueryLoadedOut
-        $verifierCounters = $parsedCounters.counters
-        $verifierNonzeroStats = $parsedCounters.summary_nonzero
-
-        Write-Host "=== verifier /query (while $DriverName loaded) ==="
-        Write-Host $verifierQueryLoadedOut
-        Write-Host "=== verifier /querysettings (while $DriverName loaded) ==="
-        Write-Host $verifierQuerySettingsOut
-        Write-Host ("Parsed Driver Verifier summary: listed={0} flags={1} active_checks={2} nonzero_stats={3} counters={4}" -f $verifierListedLoaded, $verifierFlagsHex, $verifierHasActiveChecks, $verifierNonzeroStats, ($verifierCounters | ConvertTo-Json -Compress))
         End-Step "retest_and_query_verifier"
     }
 }
@@ -517,36 +452,12 @@ finally {
     }
     End-Step "remove_devnode"
 
-    if ($Kind -eq "kmdf") {
-        Begin-Step "post_unload_verifier_query"
-        try {
-            $vqUnload = (& verifier.exe /query 2>&1 | Out-String)
-            $verifierVolatileText.Add("=== post-unload verifier /query (exit=$LASTEXITCODE) ===")
-            $verifierVolatileText.Add($vqUnload.Trim())
-        } catch {}
-        End-Step "post_unload_verifier_query"
-    }
-
     if ($installedStoreInf) {
         Begin-Step "pnputil_delete_driver"
         $cleanupOut = (& pnputil.exe /delete-driver $installedStoreInf /uninstall /force 2>&1 | Out-String)
         Write-Host "pnputil /delete-driver $installedStoreInf exit=$LASTEXITCODE"
         Write-Host $cleanupOut
         End-Step "pnputil_delete_driver"
-    }
-
-    if ($Kind -eq "kmdf") {
-        Begin-Step "cleanup_driver_verifier"
-        Start-Sleep -Seconds 1
-        try {
-            $vrOut = (& verifier.exe /volatile /removedriver $sysFileName 2>&1 | Out-String)
-            $verifierVolatileText.Add("=== cleanup verifier /volatile /removedriver $sysFileName (exit=$LASTEXITCODE) ===")
-            $verifierVolatileText.Add($vrOut.Trim())
-            $vReset = (& verifier.exe /reset 2>&1 | Out-String)
-            $verifierVolatileText.Add("=== cleanup verifier /reset (exit=$LASTEXITCODE) ===")
-            $verifierVolatileText.Add($vReset.Trim())
-        } catch {}
-        End-Step "cleanup_driver_verifier"
     }
 
     Begin-Step "remove_ephemeral_certs"
@@ -569,10 +480,7 @@ finally {
     End-Step "cleanup_temp_files"
 }
 
-if ($Kind -eq "kmdf") {
-    Set-Content -Path (Join-Path $ReportDir "verifier-volatile-setup.txt") -Value ($verifierVolatileText -join "`r`n") -Encoding UTF8
-    Set-Content -Path (Join-Path $ReportDir "verifier-query-loaded.txt") -Value ("=== verifier /query ===`r`n$verifierQueryLoadedOut`r`n=== verifier /querysettings ===`r`n$verifierQuerySettingsOut") -Encoding UTF8
-}
+# Kernel Driver Verifier does not run on hosted windows-2025; only WDF Framework Verifier registry readback is recorded.
 
 $setupApiLog = Join-Path $env:SystemRoot "INF\setupapi.dev.log"
 if (Test-Path $setupApiLog) {
@@ -653,15 +561,7 @@ $report = [PSCustomObject]@{
     wdf_verifier_readback           = $wdfReadbackMap
     cert_removed_root               = $certRemovedRoot
     cert_removed_trusted_publisher  = $certRemovedTrustedPublisher
-    verifier_mode                   = $verifierMode
-    verifier_active_command         = $verifierActiveCommand
-    verifier_flags_hex              = $verifierFlagsHex
-    verifier_has_active_checks      = $verifierHasActiveChecks
-    verifier_query_nonzero_stats    = $verifierNonzeroStats
-    verifier_counters               = $verifierCounters
-    verifier_volatile_pre_flags     = $verifierVolatilePreFlagsExit
-    verifier_volatile_pre_add       = $verifierVolatilePreAddExit
-    verifier_listed_while_loaded    = $verifierListedLoaded
+    kernel_driver_verifier          = $kernelDriverVerifierStatus
     pnputil_exit                    = $pnputilExit
     installed_to_store              = $installedToStore
     oem_inf_name                    = $installedStoreInf
@@ -693,7 +593,7 @@ Throwaway cert removed: Root=$certRemovedRoot, TrustedPublisher=$certRemovedTrus
 pnputil /add-driver exit: $pnputilExit (store INF: $installedStoreInf)
 Device started: $deviceStarted (class_iface: $classIfacePath)
 Control HELLO ok: $helloOk (err=$helloErr), Extra check ok: $extraOk
-Driver Verifier mode=$verifierMode cmd="$verifierActiveCommand" flags=$verifierFlagsHex active_checks=$verifierHasActiveChecks nonzero_stats=$verifierNonzeroStats listed_in_query=$verifierListedLoaded pre_add=$verifierVolatilePreAddExit pre_flags=$verifierVolatilePreFlagsExit
+Kernel Driver Verifier: $kernelDriverVerifierStatus (runs only in windows-guest-rig.yml KVM guest)
 
 --- hosted_driver_load JSON ---
 $installJson
@@ -727,6 +627,18 @@ if ($DriverName -eq "pl_vserial" -and $PlCliExe -and -not $plCliSerialOk) {
 if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe -and -not $winUsbV4Ok) {
     throw "Hosted load FAILED: pl_vusb SDK WinUSB V4 test failed ($winUsbV4Detail)"
 }
+if ($DriverName -eq "pl_vusb") {
+    $traceLogPath = Join-Path $ReportDir "harness-trace.txt"
+    if ((Test-Path $traceLogPath) -and ((Get-Content -Raw $traceLogPath) -match 'vusb:comp_fail')) {
+        throw "Hosted load FAILED: pl_vusb trace contains vusb:comp_fail"
+    }
+    if (-not ($installObj -and $installObj.extra_detail -match 'comp_fail=0')) {
+        throw "Hosted load FAILED: pl_vusb install_and_test missing comp_fail=0 ($installJson)"
+    }
+    if ($retestObj -and -not ($retestObj.extra_detail -match 'comp_fail=0')) {
+        throw "Hosted load FAILED: pl_vusb retest missing comp_fail=0 ($retestJson)"
+    }
+}
 if ($RequireHelloOk -and $retestObj) {
     if (-not $retestObj.hello_ok) {
         throw "Hosted load FAILED: $DriverName --test-only HELLO failed under active verifier (json=$retestJson)"
@@ -735,12 +647,6 @@ if ($RequireHelloOk -and $retestObj) {
         throw "Hosted load FAILED: $DriverName --test-only extra check failed under active verifier (json=$retestJson)"
     }
 }
-if ($RequireVerifierCounters -and -not $verifierListedLoaded) {
-    throw "Hosted load FAILED: Driver Verifier /query did not list $sysFileName while loaded"
-}
-if ($RequireVerifierCounters -and -not $verifierHasActiveChecks) {
-    throw "Hosted load FAILED: Driver Verifier reported Verifier Flags $verifierFlagsHex and no active rule classes for $sysFileName"
-}
-if ($RequireVerifierCounters -and -not $verifierNonzeroStats) {
-    throw "Hosted load FAILED: Driver Verifier reported all verification counters as zero for $sysFileName (nonzero_stats=$verifierNonzeroStats)"
+if ($RequireVerifierCounters) {
+    throw "Hosted windows-2025 rig does not run kernel Driver Verifier; use windows-guest-rig.yml for -RequireVerifierCounters"
 }

@@ -67,7 +67,10 @@ def ensure_hidraw_node(name):
     dev_mm = open(f"/sys/class/hidraw/{name}/dev", "r", encoding="utf-8").read().strip()
     major, minor = (int(x) for x in dev_mm.split(":"))
     import stat
-    os.mknod(dev_path, stat.S_IFCHR | 0o600, os.makedev(major, minor))
+    try:
+        os.mknod(dev_path, stat.S_IFCHR | 0o600, os.makedev(major, minor))
+    except FileExistsError:
+        pass
     return dev_path
 
 ufd = os.open("/dev/uhid", os.O_RDWR | os.O_NONBLOCK)

@@ -10,13 +10,13 @@
 
 Platform capabilities are documented independently without claiming parity where underlying operating systems do not expose equivalent APIs.
 
-Mainline Linux ships two audited, in-tree software virtual radio subsystems (`hci_vhci` at `/dev/vhci` for Bluetooth Classic + Low Energy, and `mac80211_hwsim` for 802.11 Wi-Fi) that allow user-mode tools (`btvirt`, `hostapd`, `wpa_supplicant`) to exercise the entire native OS Bluetooth and WLAN stacks at **Fidelity V4** with zero custom kernel code.
+Mainline Linux ships two audited, in-tree software virtual radio subsystems (`hci_vhci` at `/dev/vhci` for Bluetooth Classic + Low Energy, currently **V3** until traffic crosses in this repo's rig, and `mac80211_hwsim` for 802.11 Wi-Fi, **V4**) that allow user-mode tools (`btvirt`, `hostapd`, `wpa_supplicant`) to exercise the native OS Bluetooth and WLAN stacks with zero custom kernel code.
 
 Stock Windows 10 and Windows 11 ship **no equivalent public in-box software radio simulator** for either Bluetooth HCI or IEEE 802.11 PHY/MAC emulation. Implementing native Windows V4 virtual controllers requires custom KMDF kernel-mode transport or miniport drivers, WDK + HLK/WHQL-class signing barriers, and substantial in-kernel state machines. Native Windows Bluetooth and Wi-Fi controller virtualization is therefore scoped as **time-boxed experimental research** with clear, supported V4 (Linux/QEMU) and V2 (user-mode) alternatives.
 
 | Capability | Windows Native Host | Linux / QEMU Guest (V4) | User-Mode Sim (V2) |
 |---|---|---|---|
-| Bluetooth Classic (RFCOMM/SPP) + LE (GATT) | **Experimental / Blocked** (no in-box virtual HCI; requires custom BTHX KMDF or UdeCx USB-HCI bridge) | **V4** via `hci_vhci` + BlueZ (`linux/bluetooth/pl_bt_virt.sh`) | **Verified V2** (`PeripheralLink` BT/GATT + Wi-Fi Provisioning Service model) |
+| Bluetooth Classic (RFCOMM/SPP) + LE (GATT) | **Experimental / Blocked** (no in-box virtual HCI; requires custom BTHX KMDF or UdeCx USB-HCI bridge) | **V3** via `hci_vhci` + BlueZ (`linux/bluetooth/pl_bt_virt.sh`) | **Verified V2** (`PeripheralLink` BT/GATT + Wi-Fi Provisioning Service model) |
 | Wi-Fi (802.11 scan, WPA2/WPA3 auth, roaming) | **Experimental / Blocked** (no in-box virtual PHY; requires custom WiFiCx/WDI KMDF miniport) | **V4** via `mac80211_hwsim` + `hostapd` + `wpa_supplicant` (`linux/wifi/pl_wifi_virt.sh`) | **Verified V2** (`PeripheralLink` Wi-Fi state & provisioning model) |
 
 ---

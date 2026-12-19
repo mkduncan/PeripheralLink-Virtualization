@@ -134,6 +134,11 @@ jobs:
             "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
             /Fe:"$stageRoot\tools\test_pl_vserial_modem_sdk.exe" `
             /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          & "$stageRoot\tools\hosted_driver_load.exe" --self-test-comp-fail
+          if ($LASTEXITCODE -eq 0) {
+            throw "Expected hosted_driver_load.exe --self-test-comp-fail to exit non-zero"
+          }
+          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$LASTEXITCODE)"
           foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe')) {
             $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
             Write-Host "=== DLL dependents of $exe ==="
@@ -266,7 +271,6 @@ jobs:
           retention-days: 14
 
   forced-bugcheck-cdb-self-test:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.force_bugcheck == true }}
     name: "Forced Bugcheck In-Guest cdb.exe Self-Test (pl_vhid, Zero .dmp Upload)"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers
@@ -279,11 +283,21 @@ jobs:
         with:
           name: windows-guest-unsigned-stage
           path: ${{ runner.temp }}/win-guest-stage
+      - name: Read Pinned SDK SHA (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
       - name: Run Forced Bugcheck & Verify In-Guest cdb.exe Text Analysis
         env:
           PL_RUN_ID: ${{ github.run_id }}
           PL_LAB_COMMIT: ${{ github.sha }}
-          PL_SDK_COMMIT: forced-bugcheck-self-test
+          PL_SDK_COMMIT: ${{ steps.lock.outputs.sdk_sha }}
         run: |
           chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
           bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \

@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: write
   id-token: write
   attestations: write
@@ -72,6 +73,19 @@ jobs:
           check_workflow_green "linux-guest-rig.yml" "linux_rig_url"
           check_workflow_green "windows-driver-rig.yml" "win_hosted_rig_url"
           check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url"
+          WIN_GUEST_RUN_ID="$(gh run list -R "${{ github.repository }}" --workflow "windows-guest-rig.yml" --commit "${{ github.sha }}" --status completed --json databaseId,conclusion,event --jq '[.[] | select(.event != "pull_request" and .conclusion == "success")] | .[0].databaseId')"
+          test -n "$WIN_GUEST_RUN_ID" && test "$WIN_GUEST_RUN_ID" != "null"
+          gh run view -R "${{ github.repository }}" "$WIN_GUEST_RUN_ID" --json jobs | python3 -c '
+          import json, sys
+          jobs = json.load(sys.stdin)["jobs"]
+          by_name = {j["name"]: j["conclusion"] for j in jobs}
+          fb_name = "Forced Bugcheck In-Guest cdb.exe Self-Test (pl_vhid, Zero .dmp Upload)"
+          assert by_name.get(fb_name) == "success", f"Forced-bugcheck job not success: {by_name.get(fb_name)!r}"
+          for drv in ("pl_vhid", "pl_vnet", "pl_vusb", "pl_vserial"):
+              jn = f"Windows Server 2025 Eval KVM ({drv})"
+              assert by_name.get(jn) == "success", f"KVM job {jn} not success: {by_name.get(jn)!r}"
+          print("FORCED_BUGCHECK_GATE_VERIFIED_OK:", len(jobs), "jobs checked")
+          '
 
   build:
     name: Build & Package ${{ matrix.platform }}
@@ -213,6 +227,24 @@ jobs:
           $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
           Compress-Archive -Path stage\* -DestinationPath "out/peripherallink-virtualization-$($env:TAG)-$($env:PLAT).zip"
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $fbStage = "$env:RUNNER_TEMP\release-dryrun-bugcheck-stage"
+            if (Test-Path $fbStage) { Remove-Item -Recurse -Force $fbStage }
+            New-Item -ItemType Directory -Force -Path "$fbStage\drivers\pl_vhid", "$fbStage\tools" | Out-Null
+            Copy-Item "stage\drivers\x64\pl_vhid\*" "$fbStage\drivers\pl_vhid\" -Force
+            cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+              PeripheralLink-Contract\src\pl_contract_wire.c `
+              /Fo"$env:RUNNER_TEMP\pl_contract_wire_relfb.obj"
+            cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+              PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+              /Fo"$env:RUNNER_TEMP\pl_vusb_relfb.obj"
+            cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
+              PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+              "$env:RUNNER_TEMP\pl_contract_wire_relfb.obj" `
+              "$env:RUNNER_TEMP\pl_vusb_relfb.obj" `
+              /Fe:"$fbStage\tools\hosted_driver_load.exe" `
+              /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: virt-pkg-${{ matrix.platform }}
@@ -220,6 +252,54 @@ jobs:
             out/
             meta/
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        with:
+          name: release-dryrun-bugcheck-stage
+          path: ${{ runner.temp }}\release-dryrun-bugcheck-stage
+          retention-days: 1
+
+  dry-run-forced-bugcheck:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    name: Dry-Run Forced Bugcheck Self-Test (pl_vhid, Zero .dmp Upload)
+    runs-on: ubuntu-24.04
+    needs: [resolve-siblings, build]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dryrun-bugcheck-stage
+          path: ${{ runner.temp }}/release-dryrun-bugcheck-stage
+      - name: Run Forced Bugcheck Self-Test & Verify cdb.exe Text Analysis
+        env:
+          PL_RUN_ID: ${{ github.run_id }}
+          PL_LAB_COMMIT: ${{ github.sha }}
+          PL_SDK_COMMIT: ${{ needs.resolve-siblings.outputs.sdk_sha }}
+        run: |
+          set -euo pipefail
+          chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
+          bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \
+            "${{ runner.temp }}/release-dryrun-bugcheck-stage" \
+            "${{ runner.temp }}/win-guest-results" \
+            "pl_vhid" \
+            "true"
+      - name: Sanitize Results (Ensure Zero *.dmp or MS Binaries Uploaded)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d "${{ runner.temp }}/win-guest-results" ]; then
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh "${{ runner.temp }}/win-guest-results"
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "${{ runner.temp }}/win-guest-results"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-dryrun-forced-bugcheck-reports
+          path: ${{ runner.temp }}/win-guest-results
+          retention-days: 7
 
   publish-release:
     name: Generate SBOM, Attest & Publish Pre-Release

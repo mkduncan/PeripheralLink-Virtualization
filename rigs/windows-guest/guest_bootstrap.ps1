@@ -1313,7 +1313,15 @@ try {
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
         $verifierDriverLoaded = if ($script:isUmdf) { $false } else { $postParsed.driver_listed -and ($postParsed.load_count -ge 1) }
         $verifierCleanUnload = if ($script:isUmdf) { $serviceStoppedAfterRem } else { $serviceStoppedAfterRem -and ((-not $postParsed.summary_nonzero) -or ($unloadedParsed.unload_count -ge 1)) }
-        $winUsbGate = if ($script:driverName -eq "pl_vusb" -and $winUsbV4Detail -ne "not_applicable") { $winUsbV4Ok } else { $true }
+        $vusbCompFailClean = $true
+        if ($script:driverName -eq "pl_vusb") {
+            $traceHits = @(Get-ChildItem -Path $resDir -Filter "*trace*.txt" -ErrorAction SilentlyContinue | Where-Object { (Get-Content -Raw $_.FullName -ErrorAction SilentlyContinue) -match 'vusb:comp_fail' })
+            $instCompOk = ($installObj -and $installObj.extra_detail -match 'comp_fail=0')
+            $testCompOk = ($testObj -and $testObj.extra_detail -match 'comp_fail=0')
+            $vusbCompFailClean = ($traceHits.Count -eq 0) -and $instCompOk -and $testCompOk
+            Write-RigLog "VUSB_COMP_FAIL_GATE clean=$vusbCompFailClean trace_hits=$($traceHits.Count) inst_ok=$instCompOk test_ok=$testCompOk"
+        }
+        $winUsbGate = if ($script:driverName -eq "pl_vusb" -and $winUsbV4Detail -ne "not_applicable") { $winUsbV4Ok -and $vusbCompFailClean } else { $vusbCompFailClean }
         $vserialGate = if ($script:isUmdf) { $plCliSerialOk } else { $true }
 
         if ($script:isUmdf) {

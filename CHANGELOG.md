@@ -2,6 +2,17 @@
 
 All notable changes to `PeripheralLink-Virtualization` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Gated crash-dump self-test (`.github/workflows/windows-guest-rig.yml`, `.github/workflows/release.yml`):** Removed the dispatch-only guard so `forced-bugcheck-cdb-self-test` runs on every push, PR, and scheduled run, gated `release.yml` on `Forced Bugcheck In-Guest cdb.exe Self-Test` succeeding on the tagged commit, and added `dry-run-forced-bugcheck` to `release.yml` `workflow_dispatch` runs.
+- **USB `comp_fail` gate and composite `dev=105` detach race (`rigs/windows/hosted_driver_load.cpp`, `run_hosted_driver_load.ps1`, `guest_bootstrap.ps1`):** Counted and failed on any `vusb:comp_fail`, removed post-detach `broker.flush_held()` calls (which raced kernel `PlVUsbCancelPendingUrbs` and produced `PL_CSTATUS_NOT_FOUND` `-6`), waited for composite `MI_00` (`usbprint`) binding plus a 500 ms per-device URB quiesce window under `urbExecMtx` before detach, and added `--self-test-comp-fail` wired into both Windows rigs.
+- **Hosted Driver Verifier & `hci_vhci` consistency:** Removed the non-functional `verifier /volatile /flags` calls from `run_hosted_driver_load.ps1` (Server 2025 exits `1` on those flags and leaves `active_checks=False`); hosted rig now records `kernel_driver_verifier=disabled_on_hosted_runner` and runs WDF Framework Verifier only while persistent kernel Driver Verifier (`0x001209bb`) runs in `windows-guest-rig.yml`. Updated `windows/bt_wifi_experimental/README.md` to label `hci_vhci` **V3** consistently with the rest of the repository.
+
+### Changed
+- **Re-pinned SDK to `v0.3.0`:** Updated `siblings.lock` SDK pin to `v0.3.0` (`4a435960cfb8a40ef6759d85dba7b46c1c020143`).
+- **UTC changelog date:** Corrected `[0.2.1]` section date from `2026-12-18` to its UTC publication date (`2026-12-19T00:11:21Z`).
+
 ## [0.3.0] - 2026-12-19
 
 ### Changed
@@ -11,7 +22,7 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 - **Windows `pl_vserial` null-modem pair & SDK modem-line proof:** Added `--install-extra` and `--vserial-nullmodem` (with `--ri-trigger-file`) to `rigs/windows/hosted_driver_load.cpp` to instantiate and cross-wire two `pl_vserial` COM ports (`RTS->CTS`, `DTR->DSR+DCD`, ring `RI`, break `EV_BREAK`+`CE_BREAK` via `PL_SERERR_BREAK` without echoing `PL_MODEM_BREAK` back, and bidirectional data). Extended `tests/test_pl_vtty_sdk.cpp` to Windows with `--ri-trigger` and `--single` (confirming failure over a single unpaired COM port), built statically (`/MT`) as `test_pl_vserial_modem_sdk.exe` in `.github/workflows/windows-guest-rig.yml`, and executed under UMDF framework verifier (`VerifierOn=1` read back) in `rigs/windows-guest/guest_bootstrap.ps1`.
 - **Linux `6.6.165` upstream LTS matrix & module unload check:** Pinned Linux `6.6.165` (SHA-256 `d843e7bf83dda952fd3630f3eca90130898c96727af8801eaf12b5b27d6b4d08`) alongside `6.12.122` in `rigs/linux/build_and_boot_debug_kernel.sh`, `.github/workflows/linux-guest-rig.yml`, and `--check-pin` in `.github/workflows/ci.yml`. Updated `rigs/linux/verify_pl_vtty.sh` to verify `/proc/modules` and `/dev/plvtty*` are gone after `rmmod pl_vtty` and emit `PL_VTTY_UNLOAD_OK`.
 
-## [0.2.1] - 2026-12-18
+## [0.2.1] - 2026-12-19
 
 ### Fixed
 - **Version bump & archived `1cd6f8b` evidence:** Bumped project version in `CMakeLists.txt` (`0.2.0` -> `0.2.1`), `linux/kmod/pl_vtty/dkms.conf` (`0.2.0` -> `0.2.1`), and all four Windows `.inf` `DriverVer` lines (`12/18/2026,0.2.0.0` -> `12/18/2026,0.2.1.0`). Archived stamped `main` `1cd6f8b` evidence (`docs/evidence/winusb-v4-hosted-50398248336.json`, `docs/evidence/winusb-v4-guest-50398248288.json`, `docs/evidence/qemu-real-qmp-qga-summary-50398248342.json`) and forced-bugcheck text analysis (`docs/verification_logs/crash-dump-analysis-50391180858.txt`).

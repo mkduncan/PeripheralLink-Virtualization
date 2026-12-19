@@ -42,7 +42,7 @@ flowchart TB
         subgraph LinInt["Linux Integrations & Adapters"]
             LPty["PTY /dev/ptmx (V3)"]
             LUsb["dummy_hcd + ConfigFS / FunctionFS / Raw Gadget / USB-IP / UHID (V4/V3)"]
-            LBt["hci_vhci /dev/vhci + BlueZ (V3/V4)"]
+            LBt["hci_vhci /dev/vhci + BlueZ (V3)"]
             LNet["netns + veth + Bridge + TUN/TAP + tc netem (V3)"]
             LWifi["mac80211_hwsim + hostapd / wpa_supplicant (V4)"]
             LKmod["pl_vtty Out-of-Tree kmod (GPL-2.0-only, V3)"]
@@ -105,7 +105,7 @@ Project B defines an open `PlVirtBackendAdapter` interface per operating system 
 | `pl_vhid_vhf` | KMDF + VHF | **V3** | Microsoft ships `vhf.sys` as a kernel class-extension library, not a standalone configurable virtual HID device. WDK requires a minimal KMDF source driver to call `VhfCreate` / `VhfStart` / `VhfReadReportSubmit` and bridge `PLK1` HID descriptors and reports. |
 | `pl_vnet_netadaptercx` | KMDF + NetAdapterCx 2.x | **V3** | Windows' in-box KM-TEST Loopback Adapter cannot toggle link state programmatically, cannot tap/inject isolated L2 Ethernet frames to a user-mode virtual topology without host routing leaks, and provides no native packet-loss/delay/jitter/reordering impairment hooks. |
 | Parallel (Windows Host) | *None (QEMU V4)* | **V2 host / V4 QEMU** | Windows 10/11 has no supported modern WDF virtual LPT class extension. Rather than shipping a fragile legacy port-driver hack or raw port I/O, Windows host parallel uses V2 simulation while OS-visible parallel controller emulation uses V4 QEMU `isa-parallel`/`pci-parallel`. |
-| Bluetooth / Wi-Fi (Windows Native) | *Design notes only* | **Design notes only** | Windows provides no public in-box virtual radio like `hci_vhci` or `mac80211_hwsim`, and a virtual WiFiCx or Bluetooth transport driver is out of proportion to this project; Windows Bluetooth and Wi-Fi stay design notes with Linux V4 KVM and SDK V1/V2 simulation as the supported paths. |
+| Bluetooth / Wi-Fi (Windows Native) | *Design notes only* | **Design notes only** | Windows provides no public in-box virtual radio like `hci_vhci` or `mac80211_hwsim`, and a virtual WiFiCx or Bluetooth transport driver is out of proportion to this project; Windows Bluetooth and Wi-Fi stay design notes with Linux `hci_vhci` (V3) / `mac80211_hwsim` (V4) KVM and SDK V1/V2 simulation as the supported paths. |
 
 ### 3.2 Module Specifications
 
