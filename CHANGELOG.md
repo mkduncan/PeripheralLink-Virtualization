@@ -2,15 +2,16 @@
 
 All notable changes to `PeripheralLink-Virtualization` are documented in this file.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-19
 
 ### Fixed
-- **Gated crash-dump self-test (`.github/workflows/windows-guest-rig.yml`, `.github/workflows/release.yml`):** Removed the dispatch-only guard so `forced-bugcheck-cdb-self-test` runs on every push, PR, and scheduled run, gated `release.yml` on `Forced Bugcheck In-Guest cdb.exe Self-Test` succeeding on the tagged commit, and added `dry-run-forced-bugcheck` to `release.yml` `workflow_dispatch` runs.
-- **USB `comp_fail` gate and composite `dev=105` detach race (`rigs/windows/hosted_driver_load.cpp`, `run_hosted_driver_load.ps1`, `guest_bootstrap.ps1`):** Counted and failed on any `vusb:comp_fail`, removed post-detach `broker.flush_held()` calls (which raced kernel `PlVUsbCancelPendingUrbs` and produced `PL_CSTATUS_NOT_FOUND` `-6`), waited for composite `MI_00` (`usbprint`) binding plus a 500 ms per-device URB quiesce window under `urbExecMtx` before detach, and added `--self-test-comp-fail` wired into both Windows rigs.
-- **Hosted Driver Verifier & `hci_vhci` consistency:** Removed the non-functional `verifier /volatile /flags` calls from `run_hosted_driver_load.ps1` (Server 2025 exits `1` on those flags and leaves `active_checks=False`); hosted rig now records `kernel_driver_verifier=disabled_on_hosted_runner` and runs WDF Framework Verifier only while persistent kernel Driver Verifier (`0x001209bb`) runs in `windows-guest-rig.yml`. Updated `windows/bt_wifi_experimental/README.md` to label `hci_vhci` **V3** consistently with the rest of the repository.
+- **Gated crash-dump self-test (`.github/workflows/windows-guest-rig.yml`, `.github/workflows/release.yml`):** Removed the dispatch-only guard so `forced-bugcheck-cdb-self-test` runs on every push, PR, and scheduled run, added `permissions.actions: read`, gated `release.yml` on `Forced Bugcheck In-Guest cdb.exe Self-Test` succeeding on the tagged commit, and added `dry-run-forced-bugcheck` to `release.yml` `workflow_dispatch` runs (`FORCED_BUGCHECK_CDB_ANALYSIS_OK`, `0` `.dmp` uploaded).
+- **USB `comp_fail` gate and composite `dev=105` detach race (`rigs/windows/hosted_driver_load.cpp`, `run_hosted_driver_load.ps1`, `guest_bootstrap.ps1`):** Counted and failed on any `vusb:comp_fail` via shared `check_comp_fail_gate()`, removed post-detach `broker.flush_held()` calls and post-detach `handle_urb` completions (which raced kernel `PlVUsbCancelPendingUrbs` and returned `PL_CSTATUS_NOT_FOUND` `-6`), waited for both composite `MI_00` (`usbprint`) and `MI_01` (`usbser`) binding plus an `800` ms per-device URB quiesce window under `urbExecMtx` before detach, and added `--self-test-comp-fail` wired into both Windows rigs (clearing `$PSNativeCommandUseErrorActionPreference` and resetting `$global:LASTEXITCODE = 0` after the expected exit `1`).
+- **Linux `ensure_hidraw_node()` TOCTOU race (`rigs/linux/verify_linux_v4_devices.sh:70`):** Caught `FileExistsError` on `os.mknod` when `udev` creates `/dev/hidraw*` between `os.path.exists` and `os.mknod` (hit on `main` `010c2c1` run `50461000373`).
+- **Hosted Driver Verifier & `hci_vhci` consistency:** Removed the non-functional `verifier /volatile /flags` calls from `run_hosted_driver_load.ps1` (Server 2025 exits `1` on those flags and leaves `active_checks=False`); hosted rig now records `kernel_driver_verifier=disabled_on_hosted_runner` and runs WDF Framework Verifier only while persistent kernel Driver Verifier (`0x001209bb`) runs in `windows-guest-rig.yml`. Updated `windows/bt_wifi_experimental/README.md`, `docs/specs/virtualization-architecture.md`, and `README.md` to label `hci_vhci` **V3** consistently with the rest of the repository.
 
 ### Changed
-- **Re-pinned SDK to `v0.3.0`:** Updated `siblings.lock` SDK pin to `v0.3.0` (`4a435960cfb8a40ef6759d85dba7b46c1c020143`).
+- **Version bump & re-pinned SDK to `v0.3.0`:** Bumped version from `0.3.0` to `0.3.1` (`CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, and all four Windows `.inf` `DriverVer` lines). Updated `siblings.lock` SDK pin to `v0.3.0` (`4a435960cfb8a40ef6759d85dba7b46c1c020143`).
 - **UTC changelog date:** Corrected `[0.2.1]` section date from `2026-12-18` to its UTC publication date (`2026-12-19T00:11:21Z`).
 
 ## [0.3.0] - 2026-12-19
