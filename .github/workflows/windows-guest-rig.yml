@@ -134,11 +134,15 @@ jobs:
             "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
             /Fe:"$stageRoot\tools\test_pl_vserial_modem_sdk.exe" `
             /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          $PSNativeCommandUseErrorActionPreference = $false
           & "$stageRoot\tools\hosted_driver_load.exe" --self-test-comp-fail
-          if ($LASTEXITCODE -eq 0) {
+          $selfTestRc = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($selfTestRc -eq 0) {
             throw "Expected hosted_driver_load.exe --self-test-comp-fail to exit non-zero"
           }
-          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$LASTEXITCODE)"
+          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$selfTestRc)"
+          $global:LASTEXITCODE = 0
           foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe')) {
             $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
             Write-Host "=== DLL dependents of $exe ==="

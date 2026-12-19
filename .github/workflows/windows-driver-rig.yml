@@ -536,11 +536,16 @@ jobs:
       - name: Self-Test hosted_driver_load comp_fail Gate
         shell: pwsh
         run: |
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
           & "$env:RUNNER_TEMP\hosted_driver_load_usb.exe" --self-test-comp-fail
-          if ($LASTEXITCODE -eq 0) {
+          $rc = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+          if ($rc -eq 0) {
             throw "Expected hosted_driver_load_usb.exe --self-test-comp-fail to exit non-zero"
           }
-          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$LASTEXITCODE)"
+          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$rc)"
+          $global:LASTEXITCODE = 0
       - name: Load pl_vusb on Hosted windows-2025
         shell: pwsh
         run: |
