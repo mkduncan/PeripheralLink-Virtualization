@@ -149,6 +149,59 @@ jobs:
           path: /tmp/pl-cloud-guest-out
           retention-days: 14
 
+  ubuntu-cloud-guest-tcg:
+    name: Ubuntu 24.04 Cloud Guest via pl_qemu_cli (TCG --accel tcg, QMP/QGA/Hot-Plug/Snapshot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - name: Install Build, QEMU & Cloud-Image Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build qemu-system-x86 qemu-utils cloud-image-utils openssh-client curl
+      - name: Build Virtualization Test & Bridge Binaries
+        run: |
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
+      - name: Boot Ubuntu Cloud Guest Under TCG (--accel tcg) & Run QMP/QGA Hot-Plug Checks
+        run: |
+          PL_QEMU_ACCEL=tcg \
+          OUT_DIR=/tmp/pl-cloud-guest-tcg-out \
+          WORK_DIR=/tmp/pl-cloud-guest-tcg-work \
+          VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
+          BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
+          bash PeripheralLink-Virtualization/rigs/linux/run_cloud_guest.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-rig-ubuntu-cloud-guest-tcg
+          path: /tmp/pl-cloud-guest-tcg-out
+          retention-days: 14
+
   kasan-ubsan-lockdep-kernel:
     name: Linux ${{ matrix.series }} LTS Debug Kernel (KASAN + UBSAN + lockdep, pl_vtty + KUnit/SDK, V4 USB/Wi-Fi)
     runs-on: ubuntu-24.04

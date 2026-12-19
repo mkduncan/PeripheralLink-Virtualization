@@ -377,8 +377,8 @@ bool wait_device_deleted(PlQemuOrchestrator& orch, std::string_view dev_id, std:
 }
 
 #if !defined(_WIN32)
-void run_unix_echo_responder(const std::string& sock_path, std::atomic<bool>& connected_flag, std::atomic<bool>& stop_flag, std::atomic<bool>& echoed_flag) {
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{8};
+void run_unix_echo_responder(const std::string& sock_path, std::atomic<bool>& connected_flag, std::atomic<bool>& stop_flag, std::atomic<bool>& echoed_flag, uint32_t timeout_sec = 8) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{timeout_sec};
     int fd = -1;
     while (!stop_flag.load() && std::chrono::steady_clock::now() < deadline) {
         fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -448,6 +448,7 @@ int cmd_hotplug_test(int argc, char** argv) {
     std::string planted_fault = "none";
     bool do_snapshot = true;
     bool do_reset = true;
+    uint32_t timeout_scale = 1;
     for (int i = 2; i < argc; ++i) {
         std::string_view a = argv[i];
         if ((a == "--qmp-unix" || a == "--qmp-tcp") && i + 1 < argc) {
@@ -461,6 +462,11 @@ int cmd_hotplug_test(int argc, char** argv) {
             serial_sock_path = argv[++i];
         } else if (a == "--diag-dir" && i + 1 < argc) {
             diag_dir = argv[++i];
+        } else if (a == "--timeout-scale" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], timeout_scale) || timeout_scale < 1 || timeout_scale > 10) {
+                std::cerr << "Invalid --timeout-scale (expected 1..10)\n";
+                return 2;
+            }
         } else if (a == "--planted-fault" && i + 1 < argc) {
             planted_fault = argv[++i];
             if (planted_fault != "none" && planted_fault != "serial" &&
@@ -474,6 +480,16 @@ int cmd_hotplug_test(int argc, char** argv) {
             do_reset = false;
         } else return 2;
     }
+
+    const auto bash_timeout = std::chrono::milliseconds{30000u * timeout_scale};
+    const auto del_timeout = std::chrono::milliseconds{10000u * timeout_scale};
+    const auto nic_del_timeout = std::chrono::milliseconds{15000u * timeout_scale};
+    const auto snap_timeout = std::chrono::milliseconds{std::min<uint32_t>(60000u * timeout_scale, 300000u)};
+    const auto echo_timeout_sec = 8u * timeout_scale;
+    const auto poll_30 = std::to_string(30u * timeout_scale);
+    const auto poll_40 = std::to_string(40u * timeout_scale);
+    const auto poll_60 = std::to_string(60u * timeout_scale);
+    const auto py_deadline_sec = std::to_string(5u * timeout_scale);
 
     if (!has_qga) {
         std::cerr << "hotplug-test requires --qga-unix or --qga-tcp for guest-side verification\n";
@@ -561,8 +577,8 @@ int cmd_hotplug_test(int argc, char** argv) {
         std::atomic<bool> host_echoed{false};
         std::thread echo_thr;
         if (serial_qmp_added) {
-            echo_thr = std::thread(run_unix_echo_responder, serial_sock_path, std::ref(echo_connected), std::ref(stop_echo), std::ref(host_echoed));
-            auto c_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+            echo_thr = std::thread(run_unix_echo_responder, serial_sock_path, std::ref(echo_connected), std::ref(stop_echo), std::ref(host_echoed), echo_timeout_sec);
+            auto c_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3u * timeout_scale};
             while (!echo_connected.load() && std::chrono::steady_clock::now() < c_deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds{25});
             }
@@ -570,7 +586,7 @@ int cmd_hotplug_test(int argc, char** argv) {
         auto gr = qga_bash(qga,
             "set -e\n"
             "DEV=\"\"\n"
-            "for i in $(seq 1 40); do\n"
+            "for i in $(seq 1 " + poll_40 + "); do\n"
             "  if [ -e /dev/virtio-ports/org.peripherallink.test.0 ]; then\n"
             "    DEV=/dev/virtio-ports/org.peripherallink.test.0\n"
             "    break\n"
@@ -591,7 +607,7 @@ int cmd_hotplug_test(int argc, char** argv) {
             "dev = sys.argv[1]\n"
             "fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)\n"
             "try:\n"
-            "    deadline = time.monotonic() + 5.0\n"
+            "    deadline = time.monotonic() + " + py_deadline_sec + ".0\n"
             "    while time.monotonic() < deadline:\n"
             "        try:\n"
             "            os.write(fd, b\"PL-QEMU-SER-PING\\n\")\n"
@@ -612,7 +628,7 @@ int cmd_hotplug_test(int argc, char** argv) {
             "    print(\"SERIAL_ECHO_OK\")\n"
             "finally:\n"
             "    os.close(fd)\n"
-            "PY\n");
+            "PY\n", bash_timeout);
         stop_echo.store(true);
         if (echo_thr.joinable()) echo_thr.join();
         if (gr && gr->exited) {
@@ -630,20 +646,19 @@ int cmd_hotplug_test(int argc, char** argv) {
 #endif
         if (attached) {
             if (auto r = orch.device_del("hpser0"); !r) note_err("detach_serial: " + r.error().message);
-            serial_deleted_event = wait_device_deleted(orch, "hpser0", std::chrono::milliseconds{10000});
+            serial_deleted_event = wait_device_deleted(orch, "hpser0", del_timeout);
             if (auto r = orch.chardev_remove("hpser0_chr"); !r) note_err("remove_serial_chardev: " + r.error().message);
             serial_qmp_removed = !qmp_chardev_present(orch, "hpser0_chr") && !qmp_peripheral_present(orch, "hpser0");
-            auto gg = qga_bash(qga, R"SH(
-for i in $(seq 1 30); do
-  if [ ! -e /dev/virtio-ports/org.peripherallink.test.0 ] && ! grep -qx 'org.peripherallink.test.0' /sys/class/virtio-ports/*/name 2>/dev/null; then
-    echo "SERIAL_GONE"
-    exit 0
-  fi
-  sleep 0.1
-done
-echo "SERIAL_STILL_PRESENT"
-exit 1
-)SH");
+            auto gg = qga_bash(qga,
+                "for i in $(seq 1 " + poll_30 + "); do\n"
+                "  if [ ! -e /dev/virtio-ports/org.peripherallink.test.0 ] && ! grep -qx 'org.peripherallink.test.0' /sys/class/virtio-ports/*/name 2>/dev/null; then\n"
+                "    echo \"SERIAL_GONE\"\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  sleep 0.1\n"
+                "done\n"
+                "echo \"SERIAL_STILL_PRESENT\"\n"
+                "exit 1\n", bash_timeout);
             serial_guest_gone = gg && gg->exited && gg->exit_code == 0 &&
                                 gg->stdout_data.find("SERIAL_GONE") != std::string::npos;
         }
@@ -652,7 +667,7 @@ exit 1
 
     /* 2. USB device hot-plug/unplug on xhci0.0 + binary device descriptor read in guest */
     {
-        auto before = qga_bash(qga, "ls -1 /sys/bus/usb/devices 2>/dev/null | grep -Ev '(:|^usb)' | sort > /tmp/pl_usb_before.txt && echo OK");
+        auto before = qga_bash(qga, "ls -1 /sys/bus/usb/devices 2>/dev/null | grep -Ev '(:|^usb)' | sort > /tmp/pl_usb_before.txt && echo OK", bash_timeout);
         (void)before;
         bool attached = false;
         if (planted_fault != "usb") {
@@ -668,31 +683,30 @@ exit 1
         }
         usb_qmp_added = qmp_peripheral_present(orch, "hpusb0");
 
-        auto gu = qga_bash(qga, R"SH(
-set -e
-NEW=""
-for i in $(seq 1 60); do
-  ls -1 /sys/bus/usb/devices 2>/dev/null | grep -Ev '(:|^usb)' | sort > /tmp/pl_usb_after.txt
-  NEW="$(comm -13 /tmp/pl_usb_before.txt /tmp/pl_usb_after.txt | head -n1 || true)"
-  if [ -n "$NEW" ] && [ -r "/sys/bus/usb/devices/$NEW/descriptors" ]; then
-    break
-  fi
-  sleep 0.1
-done
-[ -n "$NEW" ] || { echo "USB_MISSING"; exit 3; }
-echo "$NEW" > /tmp/pl_usb_new.txt
-echo "USB_PRESENT:$NEW"
-python3 - "/sys/bus/usb/devices/$NEW/descriptors" <<'PY'
-import sys
-data = open(sys.argv[1], "rb").read()
-assert len(data) >= 18, f"short descriptor {len(data)}"
-bLength, bDescType = data[0], data[1]
-bcdUSB = data[2] | (data[3] << 8)
-bDevClass = data[4]
-assert bLength == 18 and bDescType == 1, f"bad dev desc hdr {bLength}/{bDescType}"
-print(f"USB_DESC_OK bytes={len(data)} bcdUSB=0x{bcdUSB:04x} bDeviceClass=0x{bDevClass:02x}")
-PY
-)SH");
+        auto gu = qga_bash(qga,
+            "set -e\n"
+            "NEW=\"\"\n"
+            "for i in $(seq 1 " + poll_60 + "); do\n"
+            "  ls -1 /sys/bus/usb/devices 2>/dev/null | grep -Ev '(:|^usb)' | sort > /tmp/pl_usb_after.txt\n"
+            "  NEW=\"$(comm -13 /tmp/pl_usb_before.txt /tmp/pl_usb_after.txt | head -n1 || true)\"\n"
+            "  if [ -n \"$NEW\" ] && [ -r \"/sys/bus/usb/devices/$NEW/descriptors\" ]; then\n"
+            "    break\n"
+            "  fi\n"
+            "  sleep 0.1\n"
+            "done\n"
+            "[ -n \"$NEW\" ] || { echo \"USB_MISSING\"; exit 3; }\n"
+            "echo \"$NEW\" > /tmp/pl_usb_new.txt\n"
+            "echo \"USB_PRESENT:$NEW\"\n"
+            "python3 - \"/sys/bus/usb/devices/$NEW/descriptors\" <<'PY'\n"
+            "import sys\n"
+            "data = open(sys.argv[1], \"rb\").read()\n"
+            "assert len(data) >= 18, f\"short descriptor {len(data)}\"\n"
+            "bLength, bDescType = data[0], data[1]\n"
+            "bcdUSB = data[2] | (data[3] << 8)\n"
+            "bDevClass = data[4]\n"
+            "assert bLength == 18 and bDescType == 1, f\"bad dev desc hdr {bLength}/{bDescType}\"\n"
+            "print(f\"USB_DESC_OK bytes={len(data)} bcdUSB=0x{bcdUSB:04x} bDeviceClass=0x{bDevClass:02x}\")\n"
+            "PY\n", bash_timeout);
         if (gu && gu->exited) {
             if (gu->stdout_data.find("USB_PRESENT:") != std::string::npos) usb_guest_present = true;
             if (gu->exit_code == 0 && gu->stdout_data.find("USB_DESC_OK") != std::string::npos) {
@@ -706,22 +720,21 @@ PY
         }
         if (attached) {
             if (auto r = orch.device_del("hpusb0"); !r) note_err("detach_usb: " + r.error().message);
-            usb_deleted_event = wait_device_deleted(orch, "hpusb0", std::chrono::milliseconds{10000});
+            usb_deleted_event = wait_device_deleted(orch, "hpusb0", del_timeout);
             usb_qmp_removed = !qmp_peripheral_present(orch, "hpusb0");
-            auto gg = qga_bash(qga, R"SH(
-NEW="$(cat /tmp/pl_usb_new.txt 2>/dev/null || true)"
-[ -n "$NEW" ] || exit 1
-for i in $(seq 1 40); do
-  if [ ! -e "/sys/bus/usb/devices/$NEW" ]; then
-    echo "USB_GONE"
-    rm -f /tmp/pl_usb_before.txt /tmp/pl_usb_after.txt /tmp/pl_usb_new.txt
-    exit 0
-  fi
-  sleep 0.1
-done
-echo "USB_STILL_PRESENT"
-exit 1
-)SH");
+            auto gg = qga_bash(qga,
+                "NEW=\"$(cat /tmp/pl_usb_new.txt 2>/dev/null || true)\"\n"
+                "[ -n \"$NEW\" ] || exit 1\n"
+                "for i in $(seq 1 " + poll_40 + "); do\n"
+                "  if [ ! -e \"/sys/bus/usb/devices/$NEW\" ]; then\n"
+                "    echo \"USB_GONE\"\n"
+                "    rm -f /tmp/pl_usb_before.txt /tmp/pl_usb_after.txt /tmp/pl_usb_new.txt\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  sleep 0.1\n"
+                "done\n"
+                "echo \"USB_STILL_PRESENT\"\n"
+                "exit 1\n", bash_timeout);
             usb_guest_gone = gg && gg->exited && gg->exit_code == 0 &&
                              gg->stdout_data.find("USB_GONE") != std::string::npos;
         }
@@ -749,33 +762,32 @@ exit 1
         }
         nic_qmp_added = qmp_pci_present(orch, "hpnic0");
 
-        auto gn = qga_bash(qga, R"SH(
-set -e
-IF=""
-for i in $(seq 1 60); do
-  for af in /sys/class/net/*/address; do
-    if [ -r "$af" ] && [ "$(cat "$af" | tr 'A-F' 'a-f')" = "02:50:4c:51:00:99" ]; then
-      IF="$(basename "$(dirname "$af")")"
-      break
-    fi
-  done
-  [ -n "$IF" ] && break
-  sleep 0.1
-done
-[ -n "$IF" ] || { echo "NIC_MISSING"; exit 3; }
-echo "NIC_PRESENT:$IF"
-ip addr flush dev "$IF"
-ip addr add 198.51.100.15/24 dev "$IF"
-ip link set "$IF" up
-sleep 0.5
-if ping -c 2 -W 2 -I "$IF" 198.51.100.2; then
-  echo "NIC_PING_OK"
-else
-  echo "NIC_PING_FAIL"
-  exit 4
-fi
-ip link set "$IF" down || true
-)SH");
+        auto gn = qga_bash(qga,
+            "set -e\n"
+            "IF=\"\"\n"
+            "for i in $(seq 1 " + poll_60 + "); do\n"
+            "  for af in /sys/class/net/*/address; do\n"
+            "    if [ -r \"$af\" ] && [ \"$(cat \"$af\" | tr 'A-F' 'a-f')\" = \"02:50:4c:51:00:99\" ]; then\n"
+            "      IF=\"$(basename \"$(dirname \"$af\")\")\"\n"
+            "      break\n"
+            "    fi\n"
+            "  done\n"
+            "  [ -n \"$IF\" ] && break\n"
+            "  sleep 0.1\n"
+            "done\n"
+            "[ -n \"$IF\" ] || { echo \"NIC_MISSING\"; exit 3; }\n"
+            "echo \"NIC_PRESENT:$IF\"\n"
+            "ip addr flush dev \"$IF\"\n"
+            "ip addr add 198.51.100.15/24 dev \"$IF\"\n"
+            "ip link set \"$IF\" up\n"
+            "sleep 0.5\n"
+            "if ping -c 2 -W 2 -I \"$IF\" 198.51.100.2; then\n"
+            "  echo \"NIC_PING_OK\"\n"
+            "else\n"
+            "  echo \"NIC_PING_FAIL\"\n"
+            "  exit 4\n"
+            "fi\n"
+            "ip link set \"$IF\" down || true\n", bash_timeout);
         if (gn && gn->exited) {
             if (gn->stdout_data.find("NIC_PRESENT:") != std::string::npos) nic_guest_present = true;
             if (gn->exit_code == 0 && gn->stdout_data.find("NIC_PING_OK") != std::string::npos) {
@@ -789,20 +801,19 @@ ip link set "$IF" down || true
         }
         if (attached) {
             if (auto r = orch.device_del("hpnic0"); !r) note_err("detach_nic: " + r.error().message);
-            nic_deleted_event = wait_device_deleted(orch, "hpnic0", std::chrono::milliseconds{15000});
+            nic_deleted_event = wait_device_deleted(orch, "hpnic0", nic_del_timeout);
             if (auto r = orch.netdev_del("hpnet0"); !r) note_err("remove_nic_netdev: " + r.error().message);
             nic_qmp_removed = !qmp_pci_present(orch, "hpnic0");
-            auto gg = qga_bash(qga, R"SH(
-for i in $(seq 1 40); do
-  if ! grep -iq '^02:50:4c:51:00:99$' /sys/class/net/*/address 2>/dev/null; then
-    echo "NIC_GONE"
-    exit 0
-  fi
-  sleep 0.1
-done
-echo "NIC_STILL_PRESENT"
-exit 1
-)SH");
+            auto gg = qga_bash(qga,
+                "for i in $(seq 1 " + poll_40 + "); do\n"
+                "  if ! grep -iq '^02:50:4c:51:00:99$' /sys/class/net/*/address 2>/dev/null; then\n"
+                "    echo \"NIC_GONE\"\n"
+                "    exit 0\n"
+                "  fi\n"
+                "  sleep 0.1\n"
+                "done\n"
+                "echo \"NIC_STILL_PRESENT\"\n"
+                "exit 1\n", bash_timeout);
             nic_guest_gone = gg && gg->exited && gg->exit_code == 0 &&
                              gg->stdout_data.find("NIC_GONE") != std::string::npos;
         }
@@ -817,7 +828,7 @@ exit 1
 
     /* 4. Internal VM snapshot save & restore (savevm / loadvm) */
     if (do_snapshot && serial_hotplug && usb_hotplug && nic_hotplug) {
-        auto sr = orch.save_snapshot("pl-ci-snap", std::chrono::milliseconds{60000});
+        auto sr = orch.save_snapshot("pl-ci-snap", snap_timeout);
         bool save_ok = sr.has_value() &&
                        sr->find("Error") == std::string::npos &&
                        sr->find("error") == std::string::npos;
@@ -826,7 +837,7 @@ exit 1
 
         bool load_ok = false;
         if (save_ok) {
-            auto lr = orch.load_snapshot("pl-ci-snap", std::chrono::milliseconds{60000});
+            auto lr = orch.load_snapshot("pl-ci-snap", snap_timeout);
             load_ok = lr.has_value() &&
                       lr->find("Error") == std::string::npos &&
                       lr->find("error") == std::string::npos;
@@ -855,6 +866,7 @@ exit 1
     QmpJson::Object out;
     out.emplace("ok", QmpJson(ok));
     out.emplace("planted_fault", QmpJson(planted_fault));
+    out.emplace("timeout_scale", QmpJson(timeout_scale));
     out.emplace("qemu_version", QmpJson(
         std::to_string(g->major) + "." + std::to_string(g->minor) + "." + std::to_string(g->micro)));
     out.emplace("serial_hotplug", QmpJson(serial_hotplug));

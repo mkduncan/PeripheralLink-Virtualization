@@ -7,14 +7,43 @@ BUILD_DIR="${BUILD_DIR:-$VIRT_ROOT/build/linux}"
 OUT_DIR="${OUT_DIR:-/tmp/pl-cloud-guest-out}"
 WORK_DIR="${WORK_DIR:-/tmp/pl-cloud-guest-work}"
 SSH_PORT="${SSH_PORT:-2222}"
+PL_QEMU_ACCEL="${PL_QEMU_ACCEL:-kvm}"
 
 mkdir -p "$OUT_DIR" "$WORK_DIR"
 
-if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
-    echo "ERROR: /dev/kvm is missing or inaccessible" >&2
-    ls -l /dev/kvm 2>/dev/null || true
-    exit 1
-fi
+case "$PL_QEMU_ACCEL" in
+    kvm)
+        if [ ! -e /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "ERROR: /dev/kvm is missing or inaccessible" >&2
+            ls -l /dev/kvm 2>/dev/null || true
+            exit 1
+        fi
+        QEMU_CPU="host"
+        QEMU_MEM="2048"
+        LAUNCH_TIMEOUT_MS="20000"
+        SSH_MAX_ITERS=80
+        QGA_WAIT_PRE_MS="60000"
+        QGA_WAIT_POST_MS="120000"
+        HOTPLUG_SCALE="1"
+        EXPECT_VIRT="kvm"
+        KVM_VERIFIED="true"
+        ;;
+    tcg)
+        QEMU_CPU="qemu64"
+        QEMU_MEM="1024"
+        LAUNCH_TIMEOUT_MS="60000"
+        SSH_MAX_ITERS=240
+        QGA_WAIT_PRE_MS="120000"
+        QGA_WAIT_POST_MS="600000"
+        HOTPLUG_SCALE="4"
+        EXPECT_VIRT="qemu"
+        KVM_VERIFIED="false"
+        ;;
+    *)
+        echo "ERROR: Invalid PL_QEMU_ACCEL='$PL_QEMU_ACCEL' (expected kvm or tcg)" >&2
+        exit 2
+        ;;
+esac
 
 for tool in qemu-system-x86_64 qemu-img cloud-localds ssh scp ssh-keygen curl python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: Missing required tool: $tool" >&2; exit 1; }
@@ -79,13 +108,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== Booting Ubuntu 24.04 cloud guest under KVM via pl_qemu_cli ==="
+echo "=== Booting Ubuntu 24.04 cloud guest under ${PL_QEMU_ACCEL} via pl_qemu_cli ==="
 LAUNCH_JSON="$("$BUILD_DIR/pl_qemu_cli" launch \
     --machine pc \
-    --accel kvm \
-    --cpu host \
+    --accel "$PL_QEMU_ACCEL" \
+    --cpu "$QEMU_CPU" \
     --smp 2 \
-    --memory 2048 \
+    --memory "$QEMU_MEM" \
+    --timeout-ms "$LAUNCH_TIMEOUT_MS" \
     --no-snapshot \
     --disk "$WORK_DIR/guest-disk.qcow2" \
     --cdrom "$WORK_DIR/cidata.iso" \
@@ -113,7 +143,7 @@ SSH_OPTS=(
 
 echo "Waiting for guest SSH on 127.0.0.1:${SSH_PORT}..."
 READY=0
-for i in $(seq 1 80); do
+for i in $(seq 1 "$SSH_MAX_ITERS"); do
     if ! kill -0 "$QEMU_PID" 2>/dev/null; then
         echo "ERROR: QEMU exited prematurely during boot" >&2
         tail -n 60 "$OUT_DIR/cloud-guest-serial.log" >&2 || true
@@ -135,6 +165,7 @@ fi
 
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 "uname -a"
 
+if [ "$PL_QEMU_ACCEL" = "kvm" ]; then
 echo "=== Ensuring Ubuntu generic kernel extra modules & V4 daemons (btvirt, hostapd, wpa_supplicant, iw) in guest ==="
 ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
 set -euo pipefail
@@ -270,6 +301,8 @@ mods = sys.argv[4:]
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump({
         "status": "pass",
+        "accelerator_tested": "kvm",
+        "guest_virt": "kvm",
         "kernel": krel,
         "kvm_verified": True,
         "dummy_hcd_present": dummy_present,
@@ -288,6 +321,47 @@ with open(out_path, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 EOF
+else
+echo "=== Ensuring qemu-guest-agent in TCG guest & verifying systemd-detect-virt == qemu ==="
+ssh "${SSH_OPTS[@]}" pltest@127.0.0.1 bash -s <<'EOF'
+set -euo pipefail
+mkdir -p /tmp/pl-guest-results
+if ! command -v qemu-ga >/dev/null 2>&1; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qemu-guest-agent
+fi
+sudo systemctl enable --now qemu-guest-agent
+sudo dmesg > /tmp/pl-guest-results/cloud-guest-dmesg.txt
+if grep -q 'Hypervisor detected: KVM' /tmp/pl-guest-results/cloud-guest-dmesg.txt; then
+    echo "ERROR: TCG guest unexpectedly shows Hypervisor detected: KVM" >&2
+    exit 1
+fi
+VIRT_KIND="$(systemd-detect-virt)"
+echo "GUEST_VIRT=$VIRT_KIND"
+test "$VIRT_KIND" = "qemu" || { echo "ERROR: expected systemd-detect-virt=qemu, got $VIRT_KIND" >&2; exit 1; }
+FAULT_RE='(^|[] ])(BUG:|Oops:|KASAN:|UBSAN:|Call Trace:|WARNING: CPU:|general protection fault|possible circular locking dependency|---\[ end trace)'
+if grep -E -q "$FAULT_RE" /tmp/pl-guest-results/cloud-guest-dmesg.txt; then
+    echo "ERROR: Kernel bug/warning in TCG guest dmesg" >&2
+    grep -E -n "$FAULT_RE" /tmp/pl-guest-results/cloud-guest-dmesg.txt >&2
+    exit 1
+fi
+KREL="$(uname -r)"
+python3 - /tmp/pl-guest-results/cloud-guest-summary.json "$KREL" "$VIRT_KIND" <<'PY'
+import json, sys
+out_path, krel, virt_kind = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump({
+        "status": "pass",
+        "accelerator_tested": "tcg",
+        "guest_virt": virt_kind,
+        "kernel": krel,
+        "kvm_verified": False,
+        "dmesg_clean": True
+    }, f, indent=2)
+    f.write("\n")
+PY
+EOF
+fi
 
 echo "=== Copying guest results back out ==="
 scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
@@ -296,7 +370,7 @@ scp -r -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=E
 
 echo "=== Exercising real QEMU QGA + QMP hot-plug (serial/USB/NIC), snapshot & reset via pl_qemu_cli ==="
 "$BUILD_DIR/pl_qemu_cli" qmp-status --qmp-unix "$QMP_SOCK" | tee "$OUT_DIR/qmp-status.json"
-"$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms 60000
+"$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms "$QGA_WAIT_PRE_MS"
 QGA_PRE="$("$BUILD_DIR/pl_qemu_cli" qga-exec --qga-unix "$QGA_SOCK" -- /bin/uname -sr)"
 echo "QGA_PRE=$QGA_PRE"
 echo "=== Planted-fault negative check (skip USB attach; must exit non-zero with ok=false, usb_hotplug=false) ==="
@@ -306,6 +380,7 @@ FAULT_JSON="$("$BUILD_DIR/pl_qemu_cli" hotplug-test \
     --qga-unix "$QGA_SOCK" \
     --serial-sock "$WORK_DIR/hpser-fault.sock" \
     --no-snapshot --no-reset \
+    --timeout-scale "$HOTPLUG_SCALE" \
     --planted-fault usb)" || FAULT_RC=$?
 echo "FAULT_RC=$FAULT_RC FAULT_JSON=$FAULT_JSON"
 test "$FAULT_RC" -ne 0 || { echo "ERROR: planted-fault=usb unexpectedly returned 0" >&2; exit 1; }
@@ -323,17 +398,19 @@ HOTPLUG_JSON="$("$BUILD_DIR/pl_qemu_cli" hotplug-test \
     --qmp-unix "$QMP_SOCK" \
     --qga-unix "$QGA_SOCK" \
     --serial-sock "$WORK_DIR/hpser0.sock" \
+    --timeout-scale "$HOTPLUG_SCALE" \
     --diag-dir "$OUT_DIR/qemu-orchestrator-diag")"
 echo "HOTPLUG_JSON=$HOTPLUG_JSON"
-"$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms 120000
+"$BUILD_DIR/pl_qemu_cli" qga-wait --qga-unix "$QGA_SOCK" --timeout-ms "$QGA_WAIT_POST_MS"
 QGA_POST="$("$BUILD_DIR/pl_qemu_cli" qga-exec --qga-unix "$QGA_SOCK" -- /bin/echo pl-qga-post-reset-ok)"
 echo "QGA_POST=$QGA_POST"
-python3 - "$OUT_DIR/qemu-real-qmp-qga-summary.json" "$LAUNCH_JSON" "$QGA_PRE" "$HOTPLUG_JSON" "$QGA_POST" "$FAULT_JSON" "$FAULT_RC" <<'PY'
+python3 - "$OUT_DIR/qemu-real-qmp-qga-summary.json" "$PL_QEMU_ACCEL" "$EXPECT_VIRT" "$LAUNCH_JSON" "$QGA_PRE" "$HOTPLUG_JSON" "$QGA_POST" "$FAULT_JSON" "$FAULT_RC" <<'PY'
 import json, sys
-out_path, launch_s, pre_s, hp_s, post_s, fault_s, fault_rc = sys.argv[1:8]
+out_path, accel, guest_virt, launch_s, pre_s, hp_s, post_s, fault_s, fault_rc = sys.argv[1:10]
 summary = {
     "status": "pass",
-    "accelerator_tested": "kvm",
+    "accelerator_tested": accel,
+    "guest_virt": guest_virt,
     "launch": json.loads(launch_s),
     "qga_pre": json.loads(pre_s),
     "planted_fault_usb": {"exit_code": int(fault_rc), "result": json.loads(fault_s)},
@@ -369,7 +446,15 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 
-grep -q 'Hypervisor detected: KVM' "$OUT_DIR/cloud-guest-serial.log" || { echo "ERROR: cloud-guest-serial.log does not show KVM" >&2; exit 1; }
+if [ "$PL_QEMU_ACCEL" = "kvm" ]; then
+    grep -q 'Hypervisor detected: KVM' "$OUT_DIR/cloud-guest-serial.log" || { echo "ERROR: cloud-guest-serial.log does not show KVM" >&2; exit 1; }
+else
+    if grep -q 'Hypervisor detected: KVM' "$OUT_DIR/cloud-guest-serial.log"; then
+        echo "ERROR: TCG cloud-guest-serial.log unexpectedly shows KVM" >&2
+        exit 1
+    fi
+    echo "QEMU_TCG_HOTPLUG_OK"
+fi
 test -f "$OUT_DIR/cloud-guest-summary.json"
 grep -q '"status": "pass"' "$OUT_DIR/cloud-guest-summary.json"
 cat "$OUT_DIR/cloud-guest-summary.json"
