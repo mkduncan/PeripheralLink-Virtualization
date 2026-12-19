@@ -1319,6 +1319,59 @@ static bool run_vhid_complete_suite(const DriverSpec& spec,
     return true;
 }
 
+static std::vector<std::wstring> find_all_devnodes(const wchar_t* hwId) {
+    std::vector<std::wstring> out;
+    HDEVINFO hInfo = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (hInfo == INVALID_HANDLE_VALUE) return out;
+    SP_DEVINFO_DATA did{};
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInfo(hInfo, idx, &did); ++idx) {
+        wchar_t buf[512]{};
+        DWORD regType = 0;
+        if (!SetupDiGetDeviceRegistryPropertyW(
+                hInfo, &did, SPDRP_HARDWAREID, &regType,
+                reinterpret_cast<BYTE*>(buf), static_cast<DWORD>(sizeof(buf) - sizeof(wchar_t)), nullptr)) {
+            continue;
+        }
+        const wchar_t* p = buf;
+        while (*p) {
+            if (iequals_w(p, hwId)) {
+                wchar_t instIdW[MAX_DEVICE_ID_LEN]{};
+                if (CM_Get_Device_IDW(did.DevInst, instIdW, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+                    out.emplace_back(instIdW);
+                }
+                break;
+            }
+            p += std::wcslen(p) + 1;
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+    return out;
+}
+
+static std::wstring get_port_name_for_instance(const wchar_t* instId) {
+    HDEVINFO hInfo = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+    if (hInfo == INVALID_HANDLE_VALUE) return {};
+    SP_DEVINFO_DATA did{};
+    did.cbSize = sizeof(did);
+    std::wstring result;
+    if (SetupDiOpenDeviceInfoW(hInfo, instId, nullptr, 0, &did)) {
+        HKEY hk = SetupDiOpenDevRegKey(hInfo, &did, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (hk != INVALID_HANDLE_VALUE && hk != nullptr) {
+            wchar_t buf[64]{};
+            DWORD type = 0;
+            DWORD cb = sizeof(buf) - sizeof(wchar_t);
+            if (RegQueryValueExW(hk, L"PortName", nullptr, &type, reinterpret_cast<BYTE*>(buf), &cb) == ERROR_SUCCESS &&
+                type == REG_SZ && buf[0] != L'\0') {
+                result = buf;
+            }
+            RegCloseKey(hk);
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+    return result;
+}
+
 static std::wstring get_devnode_port_name(const wchar_t* hwId) {
     HDEVINFO hInfo = INVALID_HANDLE_VALUE;
     SP_DEVINFO_DATA did{};
@@ -2033,6 +2086,119 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
 
     *outDetail = "com_port_all_serial_ioctls_timeouts_waitmask_flow_poll_cancel_cleanup_surprise_remove_ok";
     return true;
+}
+
+static int cmd_vserial_nullmodem(const DriverSpec& spec, DWORD durationMs, const wchar_t* riTriggerFile) {
+    auto insts = find_all_devnodes(spec.hwId);
+    if (insts.size() < 2u) {
+        std::fwprintf(stderr, L"vserial-nullmodem: expected >=2 devnodes, found %zu\n", insts.size());
+        return 1;
+    }
+    HANDLE hCtl[2] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+    std::wstring coms[2];
+    for (int i = 0; i < 2; ++i) {
+        std::wstring cp = find_interface_for_instance(*spec.ctlIfaceGuid, insts[i].c_str());
+        if (cp.empty()) {
+            std::fwprintf(stderr, L"vserial-nullmodem: ctl iface %d missing\n", i);
+            if (hCtl[0] != INVALID_HANDLE_VALUE) CloseHandle(hCtl[0]);
+            return 1;
+        }
+        if (spec.ctlRefSuffix && !ends_with_ci(cp, spec.ctlRefSuffix)) cp += spec.ctlRefSuffix;
+        coms[i] = get_port_name_for_instance(insts[i].c_str());
+        hCtl[i] = CreateFileW(cp.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (hCtl[i] == INVALID_HANDLE_VALUE) {
+            std::fwprintf(stderr, L"vserial-nullmodem: open %d failed err=%lu\n", i, GetLastError());
+            if (hCtl[0] != INVALID_HANDLE_VALUE) CloseHandle(hCtl[0]);
+            return 1;
+        }
+        PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                          PL_CONTRACT_MAX_PAYLOAD, 3u,
+                          PL_CCAP_SERIAL | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+        uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+        pl_hello_encode(&hp, hBody, sizeof(hBody));
+        PlContractHeader resp{};
+        DWORD err = 0;
+        if (!send_contract_frame_ex(hCtl[i], true, 88u + static_cast<uint64_t>(i), PL_FAMILY_CONTROL, PL_OP_HELLO, 1u,
+                                    hBody, sizeof(hBody), &resp, nullptr, &err)) {
+            std::fwprintf(stderr, L"vserial-nullmodem: HELLO %d failed err=%lu\n", i, err);
+            for (int k = 0; k <= i; ++k) CloseHandle(hCtl[k]);
+            return 1;
+        }
+    }
+    if (coms[0].empty() || coms[1].empty() || iequals_w(coms[0].c_str(), coms[1].c_str())) {
+        std::fwprintf(stderr, L"vserial-nullmodem: invalid/duplicate COM names (%ls, %ls)\n", coms[0].c_str(), coms[1].c_str());
+        CloseHandle(hCtl[0]); CloseHandle(hCtl[1]);
+        return 1;
+    }
+    std::printf("VSERIAL_NULLMODEM_READY COM0=%s COM1=%s\n",
+                utf8_from_wide(coms[0].c_str()).c_str(), utf8_from_wide(coms[1].c_str()).c_str());
+    std::fflush(stdout);
+
+    uint64_t reqId = 2u;
+    uint32_t lastOut[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    bool lastBrk[2] = {false, false};
+    bool lastRi = false;
+    ULONGLONG endTick = GetTickCount64() + durationMs;
+    while (GetTickCount64() < endTick) {
+        bool riNow = (riTriggerFile != nullptr && *riTriggerFile != L'\0' &&
+                      GetFileAttributesW(riTriggerFile) != INVALID_FILE_ATTRIBUTES);
+        uint32_t curMask[2] = {0u, 0u};
+        bool gotMask[2] = {false, false};
+        for (int i = 0; i < 2; ++i) {
+            PlContractHeader resp{};
+            std::vector<uint8_t> mlPay;
+            DWORD err = 0;
+            if (send_contract_frame_4k(hCtl[i], 88u + static_cast<uint64_t>(i), PL_FAMILY_SERIAL,
+                                       PL_SERIAL_OP_GET_MODEM_LINES, reqId++, nullptr, 0u, &resp, &mlPay, &err) &&
+                mlPay.size() >= PL_SERIAL_MODEM_SIZE) {
+                PlSerialModemLines ml{};
+                if (pl_serial_modem_decode(mlPay.data(), mlPay.size(), &ml) == PL_CSTATUS_OK) {
+                    curMask[i] = ml.lines_mask;
+                    gotMask[i] = true;
+                }
+            }
+            std::vector<uint8_t> tx;
+            if (send_contract_frame_4k(hCtl[i], 88u + static_cast<uint64_t>(i), PL_FAMILY_SERIAL,
+                                       PL_SERIAL_OP_TX_DATA, reqId++, nullptr, 0u, &resp, &tx, &err) && !tx.empty()) {
+                int peer = 1 - i;
+                (void)send_contract_frame_4k(hCtl[peer], 88u + static_cast<uint64_t>(peer), PL_FAMILY_SERIAL,
+                                             PL_SERIAL_OP_RX_DATA, reqId++, tx.data(), tx.size(), &resp, nullptr, &err);
+            }
+        }
+        if (gotMask[0] && gotMask[1]) {
+            for (int src = 0; src < 2; ++src) {
+                int dst = 1 - src;
+                uint32_t outBits = curMask[src] & (PL_MODEM_DTR | PL_MODEM_RTS | PL_MODEM_BREAK);
+                bool brkNow = (outBits & PL_MODEM_BREAK) != 0u;
+                bool wantRi = (dst == 1) && riNow;
+                bool riChanged = (dst == 1) && (riNow != lastRi);
+                if (outBits != lastOut[src] || riChanged) {
+                    uint32_t dstMask = curMask[dst] & (PL_MODEM_DTR | PL_MODEM_RTS | PL_MODEM_BREAK);
+                    if (outBits & PL_MODEM_RTS) dstMask |= PL_MODEM_CTS;
+                    if (outBits & PL_MODEM_DTR) dstMask |= (PL_MODEM_DSR | PL_MODEM_DCD);
+                    if (wantRi) dstMask |= PL_MODEM_RI;
+                    uint32_t errMask = (brkNow && !lastBrk[src]) ? PL_SERERR_BREAK : 0u;
+                    PlSerialModemLines setMl{dstMask, errMask};
+                    uint8_t buf[PL_SERIAL_MODEM_SIZE]{};
+                    pl_serial_modem_encode(&setMl, buf, sizeof(buf));
+                    PlContractHeader resp{};
+                    DWORD err = 0;
+                    if (send_contract_frame_4k(hCtl[dst], 88u + static_cast<uint64_t>(dst), PL_FAMILY_SERIAL,
+                                               PL_SERIAL_OP_SET_MODEM_LINES, reqId++, buf, sizeof(buf), &resp, nullptr, &err)) {
+                        curMask[dst] = dstMask;
+                        lastOut[src] = outBits;
+                        lastBrk[src] = brkNow;
+                        if (dst == 1) lastRi = riNow;
+                    }
+                }
+            }
+        }
+        Sleep(5u);
+    }
+    CloseHandle(hCtl[0]);
+    CloseHandle(hCtl[1]);
+    return 0;
 }
 
 static int cmd_vserial_bridge(const DriverSpec& spec, DWORD durationMs) {
@@ -3860,12 +4026,12 @@ static bool run_driver_tests(const DriverSpec& spec,
     return *outHelloOk && *outExtraOk;
 }
 
-static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath, bool runTests = true) {
+static int cmd_install_and_test(const DriverSpec& spec, const wchar_t* infPath, bool runTests = true, bool createExtra = false) {
     trace_log(std::string("install_and_test_enter:") + spec.name);
     HDEVINFO hInfo = INVALID_HANDLE_VALUE;
     SP_DEVINFO_DATA did{};
     std::wstring instIdW;
-    bool foundExisting = find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW);
+    bool foundExisting = (!createExtra) && find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW);
     bool created = !foundExisting;
     DWORD createErr = 0;
 
@@ -4074,13 +4240,16 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* mode = nullptr;
     const wchar_t* driverName = nullptr;
     const wchar_t* infPath = nullptr;
+    const wchar_t* riTriggerFile = nullptr;
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--install-and-test") ||
             iequals_w(argv[i], L"--install-only") ||
+            iequals_w(argv[i], L"--install-extra") ||
             iequals_w(argv[i], L"--test-only") ||
             iequals_w(argv[i], L"--remove") ||
-            iequals_w(argv[i], L"--vserial-bridge")) {
+            iequals_w(argv[i], L"--vserial-bridge") ||
+            iequals_w(argv[i], L"--vserial-nullmodem")) {
             mode = argv[i];
         } else if (iequals_w(argv[i], L"--driver") && i + 1 < argc) {
             driverName = argv[++i];
@@ -4100,6 +4269,8 @@ int wmain(int argc, wchar_t** argv) {
             g_winUsbSdkCommit = argv[++i];
         } else if (iequals_w(argv[i], L"--winusb-rig") && i + 1 < argc) {
             g_winUsbRig = argv[++i];
+        } else if (iequals_w(argv[i], L"--ri-trigger-file") && i + 1 < argc) {
+            riTriggerFile = argv[++i];
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
             unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
             if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);
@@ -4114,12 +4285,12 @@ int wmain(int argc, wchar_t** argv) {
         std::fwprintf(stderr, L"Unknown driver: %ls\n", driverName);
         return 2;
     }
-    if (iequals_w(mode, L"--install-and-test") || iequals_w(mode, L"--install-only")) {
+    if (iequals_w(mode, L"--install-and-test") || iequals_w(mode, L"--install-only") || iequals_w(mode, L"--install-extra")) {
         if (!infPath) {
             std::fwprintf(stderr, L"--inf is required with %ls\n", mode);
             return 2;
         }
-        return cmd_install_and_test(*spec, infPath, iequals_w(mode, L"--install-and-test"));
+        return cmd_install_and_test(*spec, infPath, iequals_w(mode, L"--install-and-test"), iequals_w(mode, L"--install-extra"));
     }
     if (iequals_w(mode, L"--test-only")) {
         return cmd_test_only(*spec);
@@ -4129,6 +4300,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (iequals_w(mode, L"--vserial-bridge")) {
         return cmd_vserial_bridge(*spec, durationMs);
+    }
+    if (iequals_w(mode, L"--vserial-nullmodem")) {
+        return cmd_vserial_nullmodem(*spec, durationMs, riTriggerFile);
     }
     return 2;
 }

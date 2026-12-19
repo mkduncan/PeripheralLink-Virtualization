@@ -7,6 +7,10 @@ case "$KERNEL_SERIES" in
         PINNED_KERNEL_VERSION="6.12.122"
         PINNED_KERNEL_SHA256="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
         ;;
+    6.6)
+        PINNED_KERNEL_VERSION="6.6.165"
+        PINNED_KERNEL_SHA256="d843e7bf83dda952fd3630f3eca90130898c96727af8801eaf12b5b27d6b4d08"
+        ;;
     *)
         echo "ERROR: Unsupported KERNEL_SERIES '$KERNEL_SERIES' (add an explicit version + SHA-256 pin)" >&2
         exit 1
@@ -155,7 +159,7 @@ fi
 
 CONTRACT_DIR="${CONTRACT_DIR:-$(cd "$VIRT_ROOT/../PeripheralLink-Contract" && pwd)}"
 if [ -d "$VIRT_ROOT/linux/kmod/pl_vtty" ] && [ -d "$CACHE_DIR/kbuild" ]; then
-    echo "=== Static checks & build for pl_vtty.ko + pl_vtty_kunit.ko (6.12 LTS) ==="
+    echo "=== Static checks & build for pl_vtty.ko + pl_vtty_kunit.ko (${KERNEL_SERIES} LTS) ==="
     VTTY_BUILD="$WORK_DIR/pl_vtty"
     rm -rf "$VTTY_BUILD"
     cp -R "$VIRT_ROOT/linux/kmod/pl_vtty" "$VTTY_BUILD"
@@ -270,16 +274,17 @@ for idx in $(seq $((${#MODULES[@]} - 1)) -1 0); do
     echo "Unloaded debug-kernel module: $mod"
 done
 
-echo "=== Executing all Linux V3/V4 device scripts inside 6.12 KASAN+UBSAN+lockdep KVM guest ==="
+echo "=== Executing all Linux V3/V4 device scripts inside $(uname -r) KASAN+UBSAN+lockdep KVM guest ==="
 bash "$IO_ROOT/project/verify_linux_v4_devices.sh" "$IO_ROOT/project" "$GUEST_OUT/v4-devices-summary.json" --require-dummy-hcd | tee -a "$GUEST_OUT/project-tests.log"
 
 if [ -f "$IO_ROOT/project/kmod/pl_vtty.ko" ]; then
-    echo "=== Executing pl_vtty runtime, SDK modem-line & KUnit tests inside 6.12 debug KVM guest ==="
+    echo "=== Executing pl_vtty runtime, SDK modem-line & KUnit tests inside $(uname -r) debug KVM guest ==="
     SDK_ARG=""
     if [ -x "$IO_ROOT/project/bin/test_pl_vtty_sdk" ]; then
         SDK_ARG="$IO_ROOT/project/bin/test_pl_vtty_sdk"
     fi
     bash "$IO_ROOT/project/verify_pl_vtty.sh" "$IO_ROOT/project/kmod" "$IO_ROOT/project/bin/test_pl_vtty_runtime" "$SDK_ARG" "$GUEST_OUT/pl-vtty-debug-summary.json" | tee -a "$GUEST_OUT/project-tests.log"
+    grep -q "PL_VTTY_UNLOAD_OK" "$GUEST_OUT/project-tests.log" || { echo "ERROR: Missing PL_VTTY_UNLOAD_OK" >&2; exit 1; }
 fi
 
 dmesg > "$GUEST_OUT/debug-kernel-dmesg.txt"

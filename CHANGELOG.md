@@ -2,6 +2,12 @@
 
 All notable changes to `PeripheralLink-Virtualization` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Windows `pl_vserial` null-modem pair & SDK modem-line proof:** Added `--install-extra` and `--vserial-nullmodem` (with `--ri-trigger-file`) to `rigs/windows/hosted_driver_load.cpp` to instantiate and cross-wire two `pl_vserial` COM ports (`RTS->CTS`, `DTR->DSR+DCD`, ring `RI`, break `EV_BREAK`+`CE_BREAK` via `PL_SERERR_BREAK` without echoing `PL_MODEM_BREAK` back, and bidirectional data). Extended `tests/test_pl_vtty_sdk.cpp` to Windows with `--ri-trigger` and `--single` (confirming failure over a single unpaired COM port), built statically (`/MT`) as `test_pl_vserial_modem_sdk.exe` in `.github/workflows/windows-guest-rig.yml`, and executed under UMDF framework verifier (`VerifierOn=1` read back) in `rigs/windows-guest/guest_bootstrap.ps1`.
+- **Linux `6.6.165` upstream LTS matrix & module unload check:** Pinned Linux `6.6.165` (SHA-256 `d843e7bf83dda952fd3630f3eca90130898c96727af8801eaf12b5b27d6b4d08`) alongside `6.12.122` in `rigs/linux/build_and_boot_debug_kernel.sh`, `.github/workflows/linux-guest-rig.yml`, and `--check-pin` in `.github/workflows/ci.yml`. Updated `rigs/linux/verify_pl_vtty.sh` to verify `/proc/modules` and `/dev/plvtty*` are gone after `rmmod pl_vtty` and emit `PL_VTTY_UNLOAD_OK`.
+
 ## [0.2.1] - 2026-12-18
 
 ### Fixed

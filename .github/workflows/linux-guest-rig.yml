@@ -150,9 +150,21 @@ jobs:
           retention-days: 14
 
   kasan-ubsan-lockdep-kernel:
-    name: Linux 6.12 LTS Debug Kernel (KASAN + UBSAN + lockdep, pl_vtty + KUnit/SDK, V4 USB/Wi-Fi)
+    name: Linux ${{ matrix.series }} LTS Debug Kernel (KASAN + UBSAN + lockdep, pl_vtty + KUnit/SDK, V4 USB/Wi-Fi)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - series: "6.12"
+            version: "6.12.122"
+            sha256: "9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+            artifact: "linux-rig-kasan-ubsan-lockdep"
+          - series: "6.6"
+            version: "6.6.165"
+            sha256: "d843e7bf83dda952fd3630f3eca90130898c96727af8801eaf12b5b27d6b4d08"
+            artifact: "linux-rig-kasan-ubsan-lockdep-6.6"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -220,31 +232,34 @@ jobs:
             "$RUNNER_TEMP/sdk-build/libperipherallink.a" \
             "$RUNNER_TEMP/sdk-build/contract_pkg/libperipherallink_contract.a" \
             -lpthread -ldl -o PeripheralLink-Virtualization/build/linux/test_pl_vtty_sdk
-      - name: Verify Pinned Linux 6.12.122 LTS Version & SHA-256
+      - name: Verify Pinned Linux ${{ matrix.version }} LTS Version & SHA-256
         id: kver
         run: |
           set -euo pipefail
-          KVER="6.12.122"
-          KSHA="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
-          KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
+          KSER="${{ matrix.series }}"
+          KVER="${{ matrix.version }}"
+          KSHA="${{ matrix.sha256 }}"
+          KERNEL_SERIES="$KSER" KERNEL_VERSION="$KVER" KERNEL_SHA256="$KSHA" bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
+          echo "series=$KSER" >> "$GITHUB_OUTPUT"
           echo "version=$KVER" >> "$GITHUB_OUTPUT"
           echo "sha256=$KSHA" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: /tmp/pl-debug-kernel-cache
-          key: linux-debug-kernel-6.12-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
+          key: linux-debug-kernel-${{ matrix.series }}-pgp-v3-${{ steps.kver.outputs.version }}-${{ steps.kver.outputs.sha256 }}-${{ hashFiles('PeripheralLink-Virtualization/rigs/linux/kasan-lockdep.config') }}
       - name: Build (or Restore Cached) & Boot KASAN+UBSAN+lockdep Kernel Under KVM
         run: |
           VIRT_ROOT="$PWD/PeripheralLink-Virtualization" \
           CONTRACT_DIR="$PWD/PeripheralLink-Contract" \
           BUILD_DIR="$PWD/PeripheralLink-Virtualization/build/linux" \
           PL_VTTY_SDK_BIN="$PWD/PeripheralLink-Virtualization/build/linux/test_pl_vtty_sdk" \
+          KERNEL_SERIES="${{ steps.kver.outputs.series }}" \
           KERNEL_VERSION="${{ steps.kver.outputs.version }}" \
           KERNEL_SHA256="${{ steps.kver.outputs.sha256 }}" \
           bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: linux-rig-kasan-ubsan-lockdep
+          name: ${{ matrix.artifact }}
           path: /tmp/pl-debug-kernel-out
           retention-days: 14

@@ -27,7 +27,18 @@ if [ -n "$SDK_BIN" ] && [ -x "$SDK_BIN" ]; then
     SDK_STATUS="pass"
 fi
 
+echo "Unloading pl_vtty module..."
 rmmod pl_vtty
+if grep -q '^pl_vtty ' /proc/modules; then
+    echo "ERROR: pl_vtty still listed in /proc/modules after rmmod" >&2
+    exit 1
+fi
+if ls /dev/plvtty* >/dev/null 2>&1; then
+    echo "ERROR: /dev/plvtty* device nodes remain after rmmod" >&2
+    ls -la /dev/plvtty* >&2
+    exit 1
+fi
+echo "PL_VTTY_UNLOAD_OK"
 
 if [ -f "$KMOD_DIR/pl_vtty_kunit.ko" ]; then
     insmod "$KMOD_DIR/pl_vtty_kunit.ko"

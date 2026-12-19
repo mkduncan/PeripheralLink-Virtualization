@@ -128,7 +128,13 @@ jobs:
           cmake --build "$env:RUNNER_TEMP\sdk-guest-tools" --target pl-cli test_windows_winusb_v4 --parallel 4
           Copy-Item "$env:RUNNER_TEMP\sdk-guest-tools\pl-cli.exe" "$stageRoot\tools\pl-cli.exe" -Force
           Copy-Item "$env:RUNNER_TEMP\sdk-guest-tools\test_windows_winusb_v4.exe" "$stageRoot\tools\test_windows_winusb_v4.exe" -Force
-          foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe')) {
+          cl /nologo /MT /EHsc /std:c++latest /W4 /WX /IPeripheralLink\include /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\tests\test_pl_vtty_sdk.cpp `
+            "$env:RUNNER_TEMP\sdk-guest-tools\peripherallink.lib" `
+            "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
+            /Fe:"$stageRoot\tools\test_pl_vserial_modem_sdk.exe" `
+            /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe')) {
             $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
             Write-Host "=== DLL dependents of $exe ==="
             Write-Host $deps
@@ -152,6 +158,7 @@ jobs:
             'tools\hosted_driver_load.exe',
             'tools\pl-cli.exe',
             'tools\test_windows_winusb_v4.exe',
+            'tools\test_pl_vserial_modem_sdk.exe',
             'reports\packaging-summary.json',
             'reports\pl_vhid-packaging.log',
             'reports\pl_vnet-packaging.log',

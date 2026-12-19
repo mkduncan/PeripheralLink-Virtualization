@@ -612,7 +612,7 @@ try {
         if (-not (Test-Path $srcTool)) { throw "Missing $srcTool" }
         $testExe = Join-Path $toolDstRoot "hosted_driver_load.exe"
         Copy-Item -Path $srcTool -Destination $testExe -Force
-        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe")) {
+        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe", "test_pl_vserial_modem_sdk.exe")) {
             $optSrc = Join-Path $ioRoot "tools\$optName"
             if (Test-Path $optSrc) {
                 Copy-Item -Path $optSrc -Destination (Join-Path $toolDstRoot $optName) -Force
@@ -1120,8 +1120,59 @@ try {
                     if ($sendRes.ExitCode -ne 0 -or $sendRes.Output -notmatch "media\.darkness=29") {
                         throw "pl-cli send failed or missing media.darkness=29 (rc=$($sendRes.ExitCode))"
                     }
+                    # Null-modem pair modem-line test (under UMDF VerifierOn=1 already read back)
+                    $modemExe = "C:\pl_tools\test_pl_vserial_modem_sdk.exe"
+                    if (-not (Test-Path $modemExe)) { throw "missing $modemExe" }
+                    # Stop single-port bridge before testing unpaired single COM port
+                    if ($bridgeProc -and -not $bridgeProc.HasExited) {
+                        try { Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                        try { $bridgeProc.WaitForExit(3000) | Out-Null } catch {}
+                    }
+                    $bridgeProc = $null
+                    Start-Sleep -Milliseconds 150
+                    $singleRes = Invoke-Native $modemExe @("--single", $comPort)
+                    Write-RigLog "VSERIAL_SINGLE_PORT_RC=$($singleRes.ExitCode) out=$($singleRes.Output.Trim())"
+                    if ($singleRes.ExitCode -eq 0) {
+                        throw "Expected modem-line test to FAIL on single unpaired COM port $comPort"
+                    }
+                    Write-RigLog "VSERIAL_SINGLE_PORT_FAIL_OK"
+
+                    # Install second ROOT\PERIPHERALLINK_VSERIAL devnode (already in Driver Store from Stage 1)
+                    $infFile = "C:\pl_drivers\pl_vserial\pl_vserial.inf"
+                    $extRes = Invoke-Native $testExe @("--install-extra", "--driver", "pl_vserial", "--inf", $infFile)
+                    Write-RigLog "VSERIAL_INSTALL_EXTRA_RC=$($extRes.ExitCode) out=$($extRes.Output.Trim())"
+                    if ($extRes.ExitCode -ne 0) { throw "Failed to install second pl_vserial devnode" }
+                    Start-Sleep -Milliseconds 400
+
+                    $nmOut = Join-Path $resDir "vserial-nullmodem-stdout.txt"
+                    $nmErr = Join-Path $resDir "vserial-nullmodem-stderr.txt"
+                    $riFlag = Join-Path $env:TEMP "pl_ri_trigger.flag"
+                    foreach ($f in @($nmOut, $nmErr, $riFlag)) { if (Test-Path $f) { Remove-Item -Force $f -ErrorAction SilentlyContinue } }
+                    $bridgeProc = Start-Process -FilePath $testExe -ArgumentList "--vserial-nullmodem --driver pl_vserial --duration-ms 30000 --ri-trigger-file `"$riFlag`"" -NoNewWindow -PassThru -RedirectStandardOutput $nmOut -RedirectStandardError $nmErr
+                    [void]$bridgeProc.Handle
+                    $com0 = ""; $com1 = ""
+                    for ($ni = 0; $ni -lt 80; $ni++) {
+                        if (Test-Path $nmOut) {
+                            $ntxt = Get-Content -Raw $nmOut -ErrorAction SilentlyContinue
+                            if ($ntxt -match 'VSERIAL_NULLMODEM_READY COM0=(COM\d+) COM1=(COM\d+)') {
+                                $com0 = $Matches[1]; $com1 = $Matches[2]; break
+                            }
+                        }
+                        if ($bridgeProc.HasExited) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    if (-not $com0 -or -not $com1) {
+                        $ne = if (Test-Path $nmErr) { Get-Content -Raw $nmErr -ErrorAction SilentlyContinue } else { "" }
+                        throw "vserial-nullmodem did not become ready (stderr=$ne)"
+                    }
+                    Write-RigLog "vserial-nullmodem ready: $com0 <-> $com1"
+                    $pairRes = Invoke-Native $modemExe @($com0, $com1, "--ri-trigger", $riFlag)
+                    Write-RigLog "VSERIAL_PAIR_MODEM_RC=$($pairRes.ExitCode) out=$($pairRes.Output.Trim())"
+                    if ($pairRes.ExitCode -ne 0 -or $pairRes.Output -notmatch 'SDK_PL_VSERIAL_NULLMODEM_V3_OK') {
+                        throw "Null-modem SDK test failed (rc=$($pairRes.ExitCode)): $($pairRes.Output.Trim())"
+                    }
                     $plCliSerialOk = $true
-                    $plCliSerialDetail = "ok_${comPort}_dotnet_oracle_and_pl_cli_discover_send"
+                    $plCliSerialDetail = "ok_${comPort}_dotnet_oracle_and_pl_cli_discover_send_and_nullmodem_${com0}_${com1}_single_fail" 
                     Set-Content -Path (Join-Path $resDir "vserial-pl-cli.log") -Value ("COM=$comPort`r`nORACLE=$spReply`r`nSEND=$($sendRes.Output.Trim())`r`n") -Encoding UTF8
                 } catch {
                     $plCliSerialOk = $false
