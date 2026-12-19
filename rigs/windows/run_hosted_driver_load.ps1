@@ -392,8 +392,14 @@ try {
                 }
                 $bridgeProc = $null
                 Start-Sleep -Milliseconds 150
-                $singleOut = (& $ModemTestExe --single $comPort 2>&1 | Out-String)
-                $singleRc = $LASTEXITCODE
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $singleOut = (& $ModemTestExe --single $comPort 2>&1 | Out-String)
+                    $singleRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
                 $global:LASTEXITCODE = 0
                 Write-Host "VSERIAL_SINGLE_PORT_RC=$singleRc out=$($singleOut.Trim())"
                 if ($singleRc -eq 0) {
@@ -429,8 +435,14 @@ try {
                     throw "vserial-nullmodem did not become ready (stderr=$ne)"
                 }
                 Write-Host "vserial-nullmodem ready: $com0 <-> $com1"
-                $pairOut = (& $ModemTestExe $com0 $com1 --ri-trigger $riFlag 2>&1 | Out-String)
-                $pairRc = $LASTEXITCODE
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $pairOut = (& $ModemTestExe $com0 $com1 --ri-trigger $riFlag 2>&1 | Out-String)
+                    $pairRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
                 $global:LASTEXITCODE = 0
                 Write-Host "VSERIAL_PAIR_MODEM_RC=$pairRc out=$($pairOut.Trim())"
                 if ($pairRc -ne 0 -or $pairOut -notmatch 'SDK_PL_VSERIAL_NULLMODEM_V3_OK') {
