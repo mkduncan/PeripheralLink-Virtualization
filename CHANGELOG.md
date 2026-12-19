@@ -4,12 +4,14 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
 ### Added
-- **QEMU client without KVM (`--accel tcg`):** Added optional `--timeout-scale <1..10>` (default `1`) to `pl_qemu_cli hotplug-test`, `PL_QEMU_ACCEL=kvm|tcg` mode in `rigs/linux/run_cloud_guest.sh` (running the exact same in-guest serial, USB, NIC, removal, snapshot, reset, and planted-fault checks plus `systemd-detect-virt == qemu` and clean `dmesg`), and the `ubuntu-cloud-guest-tcg` job in `.github/workflows/linux-guest-rig.yml`.
+- **QEMU client without KVM (`--accel tcg`):** Added optional `--timeout-scale <1..10>` (default `1`) to `pl_qemu_cli hotplug-test`, `PL_QEMU_ACCEL=kvm|tcg` mode in `rigs/linux/run_cloud_guest.sh` (running the exact same in-guest serial, USB, NIC, removal, snapshot, reset, and planted-fault checks plus `systemd-detect-virt == qemu` and clean `dmesg`), and the `ubuntu-cloud-guest-tcg` job in `.github/workflows/linux-guest-rig.yml`. Archived `docs/evidence/qemu-real-qmp-qga-tcg-summary-50504015485.json`.
 - **Hosted `pl_vserial` null-modem pair:** Built `test_pl_vserial_modem_sdk.exe` statically (`/MT`) in `windows-driver-rig.yml` (`hosted-load-pl_vserial`) and added `-ModemTestExe` to `rigs/windows/run_hosted_driver_load.ps1` to run the unpaired single-port failure check (`--single`), `--install-extra`, `--vserial-nullmodem`, and `SDK_PL_VSERIAL_NULLMODEM_V3_OK` gate on the hosted `windows-2025` runner as well as the KVM guest.
 
 ### Changed
-- **SDK `v0.3.1` pin:** Updated `siblings.lock` SDK pin from `v0.3.0` (`4a435960cfb8a40ef6759d85dba7b46c1c020143`) to `v0.3.1` (`b8a750cb6cc2298bb57fe467de8d027ae8c59afc`).
+- **Version bump & SDK `v0.3.1` pin:** Bumped version from `0.3.1` to `0.4.0` (`CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, and all four Windows `.inf` `DriverVer` lines). Updated `siblings.lock` SDK pin from `v0.3.0` (`4a435960cfb8a40ef6759d85dba7b46c1c020143`) to `v0.3.1` (`b8a750cb6cc2298bb57fe467de8d027ae8c59afc`).
 
 ## [0.3.1] - 2026-12-19
 
