@@ -2632,7 +2632,13 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     ctx->QueuesActive = TRUE;
 
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&defQCfg, WdfIoQueueDispatchParallel);
+    /*
+     * Sequential default-queue dispatch preserves IOCTL arrival order (e.g.
+     * WAIT_ON_MASK followed by SET_WAIT_MASK(0)). Every callback acquires
+     * ctx->Lock without blocking and forwards pended read/write/wait/poll
+     * requests to the manual queues, immediately releasing this queue.
+     */
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&defQCfg, WdfIoQueueDispatchSequential);
     defQCfg.PowerManaged = WdfFalse;
     defQCfg.EvtIoDeviceControl = EvtIoDeviceControl;
     defQCfg.EvtIoRead = EvtIoRead;

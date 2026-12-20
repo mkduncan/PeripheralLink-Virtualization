@@ -6,6 +6,9 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [0.5.0] - 2026-12-20
 
+### Fixed
+- **`pl_vserial` `WAIT_ON_MASK` / `SET_WAIT_MASK(0)` UMDF dispatch race (`windows/serial_umdf/pl_vserial.c`, `rigs/windows/hosted_driver_load.cpp`):** Switched the `pl_vserial` default queue from `WdfIoQueueDispatchParallel` to `WdfIoQueueDispatchSequential` so IOCTLs execute in arrival order (while pended read/write/wait/poll requests still forward immediately to manual queues), and added explicit `WAIT_TIMEOUT` settle waits (`50` ms and `150` ms) plus diagnostic status reporting in `hosted_driver_load.cpp` so overlapped `IOCTL_SERIAL_WAIT_ON_MASK` settles in `WaitMaskQueue` before `PL_SERIAL_OP_INJECT_ERROR` or `IOCTL_SERIAL_SET_WAIT_MASK(0)` arrives.
+
 ### Changed
 - **SDK `v0.5.0` pin & version bump (`siblings.lock`, `CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, 4 `.inf` `DriverVer` lines):** Updated `mkduncan/PeripheralLink` pin from `v0.4.0` (`357eb2352c28a55269213eb04dd10f87dff0f78d`) to `v0.5.0` (`6cd891a37c192964408e0c144c2d79489c75deb1`) and bumped version from `0.4.1` to `0.5.0`.
 - **Dynamic archive-size delta reporting & `v0.4.1` records (`.github/workflows/release.yml`, `README.md`, `docs/VERIFICATION.md`):** Computed `linux-x64` and `windows-x64` archive size deltas vs `v0.4.1` directly from `dist/` during release-note generation, and recorded `v0.4.1` verified release asset digests and runs.
