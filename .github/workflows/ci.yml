@@ -59,6 +59,7 @@ jobs:
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/msvc-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/msvc-x64 --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
+          python PeripheralLink-Virtualization/scripts/verify_packaged_lab.py --self-test --platform windows-x64 --qemu-cli PeripheralLink-Virtualization/build/msvc-x64/pl_qemu_cli.exe
       - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.26100
         shell: pwsh
         run: |
@@ -258,6 +259,7 @@ jobs:
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/linux --output-on-failure
+          python3 PeripheralLink-Virtualization/scripts/verify_packaged_lab.py --self-test --platform linux-x64 --qemu-cli PeripheralLink-Virtualization/build/linux/pl_qemu_cli --pty-bridge PeripheralLink-Virtualization/build/linux/pl_pty_bridge
       - name: Verify Live Linux V3 PTY Serial Bridge (stty + Python termios)
         run: |
           ./PeripheralLink-Virtualization/build/linux/pl_pty_bridge 5000 > /tmp/pl_pty.out &

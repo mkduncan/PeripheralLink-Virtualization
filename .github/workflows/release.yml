@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      plant_package_fault:
+        description: "Dry-run gate test: omit bin/pl_pty_bridge from linux-x64 archive to confirm verify-package blocks publish"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -139,8 +144,14 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           PLAT: ${{ matrix.platform }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          PLANT_FAULT: ${{ github.event_name == 'workflow_dispatch' && inputs.plant_package_fault && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          if [ "$IS_TAG" = "true" ] && [ "$PLANT_FAULT" = "true" ]; then
+            echo "::error::plant_package_fault must never be enabled on a tag release"
+            exit 1
+          fi
           cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build PeripheralLink-Virtualization/build --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build --output-on-failure
@@ -166,7 +177,12 @@ jobs:
           with open(f"meta/deps-{os.environ['PLAT']}.json", "w", encoding="utf-8") as f:
               json.dump({"platform": os.environ["PLAT"], "tool": "ldd", "dependencies": deps_sorted}, f, indent=2)
           PY
-          tar -czf "out/peripherallink-virtualization-${TAG}-${PLAT}.tar.gz" -C stage .
+          if [ "$PLANT_FAULT" = "true" ]; then
+            rm -f stage/bin/pl_pty_bridge
+            echo "PLANTED_PACKAGE_FAULT_REMOVED_PTY_BRIDGE"
+          fi
+          SAFE_TAG="${TAG//\//-}"
+          tar -czf "out/peripherallink-virtualization-${SAFE_TAG}-${PLAT}.tar.gz" -C stage .
       - name: Build, Test, Capture Dependencies & Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -234,7 +250,8 @@ jobs:
           }
           $dlls = @($depOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.\-]+\.dll$' } | Sort-Object -Unique)
           @{ platform = $env:PLAT; tool = "dumpbin /DEPENDENTS"; dependencies = $dlls } | ConvertTo-Json | Set-Content -Path "meta/deps-$($env:PLAT).json" -Encoding UTF8
-          Compress-Archive -Path stage\* -DestinationPath "out/peripherallink-virtualization-$($env:TAG)-$($env:PLAT).zip"
+          $safeTag = $env:TAG -replace '/', '-'
+          Compress-Archive -Path stage\* -DestinationPath "out/peripherallink-virtualization-$safeTag-$($env:PLAT).zip"
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
             $fbStage = "$env:RUNNER_TEMP\release-dryrun-bugcheck-stage"
             if (Test-Path $fbStage) { Remove-Item -Recurse -Force $fbStage }
@@ -267,8 +284,48 @@ jobs:
           path: ${{ runner.temp }}\release-dryrun-bugcheck-stage
           retention-days: 1
 
+  verify-package:
+    name: Verify Packaged Lab Archive ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    needs: [resolve-siblings, build]
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: windows-x64
+            runner: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: repo-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: virt-pkg-${{ matrix.platform }}
+          path: pkg-dl
+      - name: Verify Unpacked Lab Archive (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ARCHIVES=(pkg-dl/out/*.tar.gz)
+          test "${#ARCHIVES[@]}" -eq 1
+          python3 repo-scripts/scripts/verify_packaged_lab.py --archive "${ARCHIVES[0]}" --platform "${{ matrix.platform }}"
+      - name: Verify Unpacked Lab Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archives = @(Get-ChildItem -Path "pkg-dl/out" -Filter "*.zip")
+          if ($archives.Count -ne 1) { throw "Expected exactly 1 .zip archive in pkg-dl/out, got $($archives.Count)" }
+          python repo-scripts/scripts/verify_packaged_lab.py --archive $archives[0].FullName --platform "${{ matrix.platform }}"
+
   dry-run-forced-bugcheck:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.plant_package_fault }}
     name: Dry-Run Forced Bugcheck Self-Test (pl_vhid, Zero .dmp Upload)
     runs-on: ubuntu-24.04
     needs: [resolve-siblings, build]
@@ -312,7 +369,7 @@ jobs:
   publish-release:
     name: Generate SBOM, Attest & Publish Pre-Release
     runs-on: ubuntu-24.04
-    needs: [resolve-siblings, build]
+    needs: [resolve-siblings, build, verify-package]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -375,6 +432,10 @@ jobs:
           set -euo pipefail
           if [ "$IS_TAG" = "true" ] && [ "$TEST_VERIFIER_SUMMARY_FALSE" = "true" ]; then
             echo "::error::test_verifier_summary_false must never be enabled on a tag release"
+            exit 1
+          fi
+          if [ "$IS_TAG" = "true" ] && [ "${{ inputs.plant_package_fault }}" = "true" ]; then
+            echo "::error::plant_package_fault must never be enabled on a tag release"
             exit 1
           fi
           rm -rf /tmp/dv-summaries /tmp/dv-dl-* /tmp/dv-lines.json
@@ -444,7 +505,7 @@ jobs:
               "### Per-Driver & Device Fidelity Labels\n"
               f"{dv_lines['pl_vhid']}\n"
               f"{dv_lines['pl_vnet']}\n"
-              f"{dv_lines['pl_vusb']} All 5 in-box class drivers bound, `comp_fail=0` (zero `vusb:comp_fail` trace hits, `--self-test-comp-fail` gate verified in both Windows rigs), and pinned SDK `{sdk_sha}` (`{sdk_tag}`) `test_windows_winusb_v4` passed `1..4096` B loopback, live non-`pl_vusb` WinUSB check (`other_native_live_checked={live_checked}`, `live_other_planted_v4_rejected={str(live_rejected).lower()}`), injected-tree `unverified` assertion (`other_native_injected_checked=4`, `planted_v4_rejected=true`), and `SDK_WINDOWS_WINUSB_V4_OK` on both rigs.\n"
+              f"{dv_lines['pl_vusb']} All 5 in-box class drivers bound, `comp_fail=0` (zero `vusb:comp_fail` trace hits, `--self-test-comp-fail` gate verified in both Windows rigs), and pinned SDK `{sdk_sha}` (`{sdk_tag}`) `test_windows_winusb_v4` passed `1..4096` B loopback, injected-tree `unverified` assertion (`other_native_injected_checked=4`, `planted_v4_rejected=true`), and `SDK_WINDOWS_WINUSB_V4_OK` on both rigs; the live non-`pl_vusb` WinUSB check (`other_native_live_checked={live_checked}`, `live_other_planted_v4_rejected={str(live_rejected).lower()}`) ran in the Windows KVM guest rig ({win_guest_rig_url}) only.\n"
               f"- **`pl_vserial.dll` (UMDF 2.33, V3, user-mode driver):** test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI run {win_guest_rig_url} (kernel Driver Verifier does not apply to UMDF; UMDF framework verifier `VerifierOn=1` read back before the COM port suite and pinned-SDK `{sdk_sha}` `pl-cli.exe` parity in both {win_hosted_rig_url} and {win_guest_rig_url}; BOTH hosted and KVM rigs pass the SDK null-modem pair modem-line test `SDK_PL_VSERIAL_NULLMODEM_V3_OK` for DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data, while `--single` fails as expected over a single unpaired COM port).\n"
               f"- **Forced-Bugcheck In-Guest Crash-Dump Self-Test (`pl_vhid`, zero `.dmp` uploaded):** gated on every push to `main` (passed inside {win_guest_rig_url}) and in `release.yml` `workflow_dispatch` dry-runs (`FORCED_BUGCHECK_CDB_ANALYSIS_OK`, `dmps=0`).\n"
               f"- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified on pinned Linux `6.6.165` LTS and `6.12.123` LTS (`KASAN`+`UBSAN`+`lockdep`) with pinned SDK `{sdk_sha}` (Ubuntu `6.8` ran the module C runtime test only, not the SDK test), including clean `dmesg` and logged module unload (`PL_VTTY_UNLOAD_OK`) in {linux_rig_url}.\n"
