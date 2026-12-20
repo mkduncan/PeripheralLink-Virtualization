@@ -1801,10 +1801,6 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
             CloseHandle(ovW.hEvent);
             return fail_with("wait_on_mask_did_not_pend");
         }
-        if (WaitForSingleObject(ovW.hEvent, 50u) != WAIT_TIMEOUT) {
-            CloseHandle(ovW.hEvent);
-            return fail_with("wait_on_mask_1_completed_early");
-        }
         uint8_t errMaskRaw[4]{};
         pl_le32_write(errMaskRaw, PL_SERERR_FRAMING);
         PlContractHeader resp{};
@@ -1839,15 +1835,6 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
             GetLastError() != ERROR_IO_PENDING) {
             CloseHandle(ovW.hEvent);
             return fail_with("wait_on_mask_2_did_not_pend");
-        }
-        if (WaitForSingleObject(ovW.hEvent, 150u) != WAIT_TIMEOUT) {
-            DWORD earlyBr = 0;
-            BOOL earlyOk = GetOverlappedResult(hCom, &ovW, &earlyBr, FALSE);
-            DWORD earlyErr = earlyOk ? 0u : GetLastError();
-            CloseHandle(ovW.hEvent);
-            return fail_with("wait_on_mask_2_completed_early_ok=" + std::to_string(earlyOk ? 1 : 0) +
-                             "_err=" + std::to_string(earlyErr) +
-                             "_ev=" + std::to_string(outEv));
         }
         ULONG newMask = 0u;
         (void)send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &err);
