@@ -4,6 +4,18 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
+### Fixed
+- **Proven `pl_vserial` sequential-dispatch fix & restored no-pause test (`rigs/windows/hosted_driver_load.cpp`, `docs/VERIFICATION.md`):** Removed both `50` ms and `150` ms `WaitForSingleObject` settle pauses added in `fb398fb` (retaining `wokeErr` diagnostic detail). On never-merged 10-trial KVM repeat proof PRs running the identical no-pause test, `WdfIoQueueDispatchParallel` (PR #43, `78fc4bc`, `50673797201`) passed `9/10` and failed `1/10` (`Trial 8/10`, `156364763178`: `set_wait_mask_cancel_zero_failed=57005_woke=0_err=87`), while `WdfIoQueueDispatchSequential` (PR #44, `43f21fb`, `50674115680`) passed `10/10` (`0/10` failed).
+- **Release-note WinUSB scope wording (`.github/workflows/release.yml`):** Clarified that the live non-`pl_vusb` WinUSB check runs in the Windows KVM guest rig only (not on both rigs), and recorded dated corrections appended to `v0.5.0` and `v0.4.1` GitHub release notes.
+
+### Added
+- **Packaged archive verification gate (`scripts/verify_packaged_lab.py`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`):** Unpacks the Linux `.tar.gz` and Windows `.zip` release archives and runs the packaged `bin/pl_qemu_cli` (against an independent loopback mock QMP server checking observed commands) and Linux `bin/pl_pty_bridge` (over `/dev/pts/*` checking `@ID?`/`@SET`/`@GET` and clean `SIGTERM` exit `0`) before `publish-release`. Adds `--self-test` in both Windows and Linux CI jobs, plus a dispatch-only `plant_package_fault` input (blocked on tags) to prove a missing `bin/pl_pty_bridge` blocks publishing.
+
+### Changed
+- **SDK `v0.5.1` pin & version bump (`siblings.lock`, `CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, 4 `.inf` `DriverVer` lines):** Updated `mkduncan/PeripheralLink` pin from `v0.5.0` (`6cd891a37c192964408e0c144c2d79489c75deb1`) to `v0.5.1` (`5b63ba7b6ab887cc3f2ea3f094509d29f11cafdc`), bumped version from `0.5.0` to `0.5.1`, recorded `v0.5.0` verified release asset digests, and updated dynamic archive-size delta baselines to `v0.5.0`.
+
 ## [0.5.0] - 2026-12-20
 
 ### Fixed
