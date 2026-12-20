@@ -103,6 +103,17 @@ jobs:
             -ReportDir "$stageRoot\reports" `
             -OnlyDrivers "pl_vhid,pl_vnet,pl_vusb,pl_vserial" `
             -SkipSigning
+          $tools = Get-Content -Raw "$env:RUNNER_TEMP\wdk-nuget\wdk-tools.json" | ConvertFrom-Json
+          $otherDir = "$stageRoot\drivers\pl_other_winusb"
+          New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
+          Copy-Item "PeripheralLink-Virtualization\rigs\windows-guest\pl_other_winusb.inf" "$otherDir\pl_other_winusb.inf" -Force
+          & $tools.stampinf -f "$otherDir\pl_other_winusb.inf" -a amd64 -d "*" -v 0.4.0.0
+          if ($LASTEXITCODE -ne 0) { throw "stampinf failed for pl_other_winusb.inf (exit=$LASTEXITCODE)" }
+          & $tools.infverif /v /u "$otherDir\pl_other_winusb.inf"
+          if ($LASTEXITCODE -ne 0) { throw "InfVerif /v /u failed for pl_other_winusb.inf (exit=$LASTEXITCODE)" }
+          & $tools.inf2cat /driver:$otherDir /os:10_X64 /uselocaltime
+          if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for pl_other_winusb (exit=$LASTEXITCODE)" }
+          if (-not (Test-Path "$otherDir\pl_other_winusb.cat")) { throw "Missing pl_other_winusb.cat" }
       - name: Compile hosted_driver_load.exe & Enforce Zero Microsoft/Cert Files Staged
         shell: pwsh
         run: |
@@ -134,6 +145,12 @@ jobs:
             "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
             /Fe:"$stageRoot\tools\test_pl_vserial_modem_sdk.exe" `
             /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          cl /nologo /MT /EHsc /std:c++latest /W4 /WX /IPeripheralLink\include /IPeripheralLink\tests /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\tests\test_winusb_live_planted_v4.cpp `
+            "$env:RUNNER_TEMP\sdk-guest-tools\peripherallink.lib" `
+            "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
+            /Fe:"$stageRoot\tools\test_winusb_live_planted_v4.exe" `
+            /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
           $PSNativeCommandUseErrorActionPreference = $false
           & "$stageRoot\tools\hosted_driver_load.exe" --self-test-comp-fail
           $selfTestRc = $LASTEXITCODE
@@ -143,7 +160,7 @@ jobs:
           }
           Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$selfTestRc)"
           $global:LASTEXITCODE = 0
-          foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe')) {
+          foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe', 'test_winusb_live_planted_v4.exe')) {
             $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
             Write-Host "=== DLL dependents of $exe ==="
             Write-Host $deps
@@ -164,10 +181,13 @@ jobs:
             'drivers\pl_vusb\pl_vusb.cat',
             'drivers\pl_vusb\pl_vusb.inf',
             'drivers\pl_vusb\pl_vusb.sys',
+            'drivers\pl_other_winusb\pl_other_winusb.cat',
+            'drivers\pl_other_winusb\pl_other_winusb.inf',
             'tools\hosted_driver_load.exe',
             'tools\pl-cli.exe',
             'tools\test_windows_winusb_v4.exe',
             'tools\test_pl_vserial_modem_sdk.exe',
+            'tools\test_winusb_live_planted_v4.exe',
             'reports\packaging-summary.json',
             'reports\pl_vhid-packaging.log',
             'reports\pl_vnet-packaging.log',

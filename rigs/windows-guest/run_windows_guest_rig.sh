@@ -370,12 +370,17 @@ IO_PART="${IO_IMG}@@1M"
 mmd -i "${IO_PART}" ::/drivers "::/drivers/${DRIVER_NAME}" ::/tools ::/tools/dbg ::/scripts ::/results
 mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/${DRIVER_NAME}"/* "::/drivers/${DRIVER_NAME}/"
 mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/hosted_driver_load.exe" ::/tools/
-for opt_tool in pl-cli.exe test_windows_winusb_v4.exe test_pl_vserial_modem_sdk.exe; do
+for opt_tool in pl-cli.exe test_windows_winusb_v4.exe test_pl_vserial_modem_sdk.exe test_winusb_live_planted_v4.exe; do
   if [[ -f "${STAGE_DIR}/tools/${opt_tool}" ]]; then
     mcopy -i "${IO_PART}" "${STAGE_DIR}/tools/${opt_tool}" ::/tools/
     echo "Copied optional tool ${opt_tool} into PLIO"
   fi
 done
+if [[ "${DRIVER_NAME}" == "pl_vusb" && -f "${STAGE_DIR}/drivers/pl_other_winusb/pl_other_winusb.inf" ]]; then
+  mmd -i "${IO_PART}" ::/drivers/pl_other_winusb
+  mcopy -i "${IO_PART}" "${STAGE_DIR}/drivers/pl_other_winusb"/* ::/drivers/pl_other_winusb/
+  echo "Copied pl_other_winusb test fixture INF/CAT into PLIO"
+fi
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/guest_bootstrap.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${SCRIPT_DIR}/firstlogon.ps1" ::/scripts/
 mcopy -i "${IO_PART}" "${WORKDIR}/target_driver.txt" ::/scripts/target_driver.txt
@@ -474,6 +479,10 @@ PY
 sudo chmod 666 /dev/kvm
 ls -la /dev/kvm
 
+EXTRA_USB_ARGS=()
+if [[ "${DRIVER_NAME}" == "pl_vusb" ]]; then
+  EXTRA_USB_ARGS=(-device usb-tablet)
+fi
 echo "=== Booting Windows Server 2025 Evaluation Guest under KVM (Q35 AHCI, no NIC) ==="
 qemu-system-x86_64 \
   -machine q35,accel=kvm \
@@ -497,6 +506,7 @@ qemu-system-x86_64 \
   -vga std \
   -device qemu-xhci \
   -device usb-kbd \
+  "${EXTRA_USB_ARGS[@]}" \
   >"${RESULTS_DIR}/qemu-stdout.log" 2>"${RESULTS_DIR}/qemu-stderr.log" &
 QEMU_PID=$!
 
@@ -751,4 +761,6 @@ else:
     assert (not d.get("summary_nonzero")) or d.get("unload_count_after_rem", 0) >= 1, f"Verifier unload count did not increment for thunked driver: {d}"
 if expected_driver == "pl_vusb":
     assert d.get("winusb_v4_ok") is True, f"SDK WinUSB V4 test failed in guest: {d}"
+    assert int(d.get("other_native_live_checked", 0)) >= 1, f"Expected live non-pl_vusb WinUSB device check >= 1: {d}"
+    assert d.get("live_other_planted_v4_rejected") is True, f"Expected live non-pl_vusb planted V4 rejection: {d}"
 PY

@@ -4339,6 +4339,158 @@ static int cmd_self_test_comp_fail() {
     return 0;
 }
 
+static bool has_pl_vusb_ancestor(DEVINST startInst) {
+    DEVINST cur = startInst;
+    for (int depth = 0; depth < 4; ++depth) {
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS) break;
+        wchar_t pbuf[MAX_DEVICE_ID_LEN] = {};
+        if (CM_Get_Device_IDW(parent, pbuf, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS) {
+            std::wstring pidStr(pbuf);
+            if (icontains_w(pidStr, L"ROOT\\PERIPHERALLINK_VUSBCONTROLLER\\")) {
+                return true;
+            }
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+static int cmd_bind_winusb_compat(const wchar_t* compatId, const wchar_t* infPath) {
+    if (!compatId || !*compatId || !infPath || !*infPath) {
+        std::printf("{\"ok\":false,\"error\":\"missing_compat_or_inf\"}\n");
+        return 2;
+    }
+    HDEVINFO hInfo = SetupDiGetClassDevsW(nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (hInfo == INVALID_HANDLE_VALUE) {
+        std::printf("{\"ok\":false,\"error\":\"setupdi_enum_failed\",\"win32\":%lu}\n", GetLastError());
+        return 1;
+    }
+
+    SP_DEVINFO_DATA did{};
+    did.cbSize = sizeof(did);
+    bool matched = false;
+    DWORD idx = 0;
+    for (;; ++idx) {
+        SP_DEVINFO_DATA curDid{};
+        curDid.cbSize = sizeof(curDid);
+        if (!SetupDiEnumDeviceInfo(hInfo, idx, &curDid)) break;
+        DWORD regType = 0;
+        DWORD need = 0;
+        SetupDiGetDeviceRegistryPropertyW(hInfo, &curDid, SPDRP_COMPATIBLEIDS, &regType, nullptr, 0, &need);
+        if (need == 0 || need > 16384u) continue;
+        std::vector<wchar_t> buf(need / sizeof(wchar_t) + 2u, L'\0');
+        if (!SetupDiGetDeviceRegistryPropertyW(
+                hInfo, &curDid, SPDRP_COMPATIBLEIDS, &regType,
+                reinterpret_cast<PBYTE>(buf.data()), need, nullptr)) {
+            continue;
+        }
+        const wchar_t* p = buf.data();
+        bool idMatch = false;
+        while (*p) {
+            if (iequals_w(p, compatId)) {
+                idMatch = true;
+                break;
+            }
+            p += std::wcslen(p) + 1u;
+        }
+        if (idMatch) {
+            did = curDid;
+            matched = true;
+            break;
+        }
+    }
+
+    if (!matched) {
+        SetupDiDestroyDeviceInfoList(hInfo);
+        std::printf("{\"ok\":false,\"error\":\"compat_device_not_found\"}\n");
+        return 1;
+    }
+
+    if (has_pl_vusb_ancestor(did.DevInst)) {
+        SetupDiDestroyDeviceInfoList(hInfo);
+        std::printf("{\"ok\":false,\"parent_is_pl_vusb\":true,\"error\":\"matched_devnode_under_pl_vusb\"}\n");
+        return 1;
+    }
+
+    BOOL rebootReq = FALSE;
+    BOOL diOk = FALSE;
+    DWORD diErr = 0;
+    SP_DEVINSTALL_PARAMS_W ip{};
+    ip.cbSize = sizeof(ip);
+    if (SetupDiGetDeviceInstallParamsW(hInfo, &did, &ip)) {
+        ip.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
+        wcsncpy_s(ip.DriverPath, MAX_PATH, infPath, _TRUNCATE);
+        if (SetupDiSetDeviceInstallParamsW(hInfo, &did, &ip)) {
+            if (SetupDiBuildDriverInfoList(hInfo, &did, SPDIT_COMPATDRIVER)) {
+                SP_DRVINFO_DATA_W drv{};
+                drv.cbSize = sizeof(drv);
+                if (SetupDiEnumDriverInfoW(hInfo, &did, SPDIT_COMPATDRIVER, 0, &drv)) {
+                    diOk = DiInstallDevice(nullptr, hInfo, &did, &drv, 0, &rebootReq);
+                    diErr = diOk ? ERROR_SUCCESS : GetLastError();
+                } else {
+                    diErr = GetLastError();
+                }
+                SetupDiDestroyDriverInfoList(hInfo, &did, SPDIT_COMPATDRIVER);
+            } else {
+                diErr = GetLastError();
+            }
+        } else {
+            diErr = GetLastError();
+        }
+    } else {
+        diErr = GetLastError();
+    }
+
+    BOOL updOk = FALSE;
+    DWORD updErr = 0;
+    if (!diOk) {
+        updOk = UpdateDriverForPlugAndPlayDevicesW(nullptr, compatId, infPath, INSTALLFLAG_FORCE, &rebootReq);
+        updErr = updOk ? ERROR_SUCCESS : GetLastError();
+    }
+
+    ULONG dnStatus = 0;
+    ULONG dnProblem = 0xFFFFFFFFu;
+    std::wstring svcW;
+    bool boundOk = false;
+    for (int t = 0; t < 20; ++t) {
+        CONFIGRET cr = CM_Get_DevNode_Status(&dnStatus, &dnProblem, did.DevInst, 0);
+        wchar_t sbuf[256] = {};
+        DWORD stype = 0;
+        DWORD sneed = 0;
+        if (SetupDiGetDeviceRegistryPropertyW(
+                hInfo, &did, SPDRP_SERVICE, &stype,
+                reinterpret_cast<PBYTE>(sbuf), static_cast<DWORD>(sizeof(sbuf) - sizeof(wchar_t)), &sneed)) {
+            svcW = sbuf;
+        }
+        if (cr == CR_SUCCESS && dnProblem == 0u && iequals_w(svcW.c_str(), L"winusb")) {
+            boundOk = true;
+            break;
+        }
+        Sleep(500);
+    }
+
+    SetupDiDestroyDeviceInfoList(hInfo);
+    std::string svcUtf8 = utf8_from_wide(svcW.c_str());
+    if (boundOk) {
+        std::printf("{\"ok\":true,\"service\":\"%s\",\"problem\":0,\"parent_is_pl_vusb\":false,\"reboot_required\":%s,\"di_ok\":%s,\"upd_ok\":%s}\n",
+                    json_escape(svcUtf8).c_str(),
+                    rebootReq ? "true" : "false",
+                    diOk ? "true" : "false",
+                    updOk ? "true" : "false");
+        return 0;
+    }
+    std::printf("{\"ok\":false,\"service\":\"%s\",\"problem\":%lu,\"parent_is_pl_vusb\":false,\"reboot_required\":%s,\"di_ok\":%s,\"di_err\":%lu,\"upd_ok\":%s,\"upd_err\":%lu}\n",
+                json_escape(svcUtf8).c_str(),
+                dnProblem,
+                rebootReq ? "true" : "false",
+                diOk ? "true" : "false",
+                diErr,
+                updOk ? "true" : "false",
+                updErr);
+    return 1;
+}
+
 static int cmd_remove(const DriverSpec& spec) {
     trace_log(std::string("remove_enter:") + spec.name);
     int removedCount = 0;
@@ -4375,13 +4527,17 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* mode = nullptr;
     const wchar_t* driverName = nullptr;
     const wchar_t* infPath = nullptr;
+    const wchar_t* compatId = nullptr;
     const wchar_t* riTriggerFile = nullptr;
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
             return cmd_self_test_comp_fail();
         }
-        if (iequals_w(argv[i], L"--install-and-test") ||
+        if (iequals_w(argv[i], L"--bind-winusb-compat") && i + 1 < argc) {
+            mode = argv[i];
+            compatId = argv[++i];
+        } else if (iequals_w(argv[i], L"--install-and-test") ||
             iequals_w(argv[i], L"--install-only") ||
             iequals_w(argv[i], L"--install-extra") ||
             iequals_w(argv[i], L"--test-only") ||
@@ -4413,6 +4569,9 @@ int wmain(int argc, wchar_t** argv) {
             unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
             if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);
         }
+    }
+    if (mode && iequals_w(mode, L"--bind-winusb-compat")) {
+        return cmd_bind_winusb_compat(compatId, infPath);
     }
     if (!mode || !driverName) {
         std::fwprintf(stderr, L"Usage:\n  hosted_driver_load.exe --install-and-test --driver <name> --inf <path>\n  hosted_driver_load.exe --test-only --driver <name>\n  hosted_driver_load.exe --remove --driver <name>\n");

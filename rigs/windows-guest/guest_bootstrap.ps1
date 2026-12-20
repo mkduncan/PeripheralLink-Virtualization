@@ -612,7 +612,7 @@ try {
         if (-not (Test-Path $srcTool)) { throw "Missing $srcTool" }
         $testExe = Join-Path $toolDstRoot "hosted_driver_load.exe"
         Copy-Item -Path $srcTool -Destination $testExe -Force
-        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe", "test_pl_vserial_modem_sdk.exe")) {
+        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe", "test_pl_vserial_modem_sdk.exe", "test_winusb_live_planted_v4.exe")) {
             $optSrc = Join-Path $ioRoot "tools\$optName"
             if (Test-Path $optSrc) {
                 Copy-Item -Path $optSrc -Destination (Join-Path $toolDstRoot $optName) -Force
@@ -677,7 +677,10 @@ try {
             $dDir = Join-Path $drvDstRoot $script:driverName
             $sysPath = Join-Path $dDir $script:sysFile
             $catPath = Join-Path $dDir "$($script:driverName).cat"
-            foreach ($t in @($sysPath, $catPath)) {
+            $signTargets = @($sysPath, $catPath)
+            $otherCat = Join-Path $drvDstRoot "pl_other_winusb\pl_other_winusb.cat"
+            if (Test-Path $otherCat) { $signTargets += $otherCat }
+            foreach ($t in $signTargets) {
                 $sigRes = Set-AuthenticodeSignature -FilePath $t -Certificate $cert -HashAlgorithm SHA256
                 Write-RigLog "Set-AuthenticodeSignature $t Status=$($sigRes.Status) Message=$($sigRes.StatusMessage)"
                 if ($sigRes.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
@@ -742,7 +745,10 @@ try {
                 throw "Missing staged file in Stage 2: $reqFile"
             }
         }
-        foreach ($t in @($sysPath, $catPath)) {
+        $verifyTargets = @($sysPath, $catPath)
+        $otherCatVerify = Join-Path $drvDstRoot "pl_other_winusb\pl_other_winusb.cat"
+        if (Test-Path $otherCatVerify) { $verifyTargets += $otherCatVerify }
+        foreach ($t in $verifyTargets) {
             $checkSig = Get-AuthenticodeSignature -FilePath $t
             $sigThumb = if ($checkSig.SignerCertificate) { $checkSig.SignerCertificate.Thumbprint } else { "" }
             Write-RigLog "Stage 2 signature check $t Status=$($checkSig.Status) Thumbprint=$sigThumb Message=$($checkSig.StatusMessage)"
@@ -1000,6 +1006,43 @@ try {
         $winUsbTestExe = "C:\pl_tools\test_windows_winusb_v4.exe"
         $winUsbV4Ok = $false
         $winUsbV4Detail = "not_applicable"
+        $otherNativeLiveChecked = 0
+        $liveOtherPlantedV4Rejected = $false
+        if ($script:driverName -eq "pl_vusb") {
+            $otherInf = "C:\pl_drivers\pl_other_winusb\pl_other_winusb.inf"
+            $livePlantedExe = "C:\pl_tools\test_winusb_live_planted_v4.exe"
+            if (-not (Test-Path $otherInf)) {
+                throw "Missing non-pl_vusb WinUSB fixture INF at $otherInf"
+            }
+            $otherPnp = Invoke-Native "pnputil.exe" @("/add-driver", $otherInf)
+            Write-RigLog "pnputil add pl_other_winusb exit=$($otherPnp.ExitCode) out=$($otherPnp.Output.Trim() -replace '\r?\n', ' | ')"
+            if ($otherPnp.ExitCode -ne 0 -and $otherPnp.ExitCode -ne 3010) {
+                throw "pnputil /add-driver failed for pl_other_winusb.inf (exit=$($otherPnp.ExitCode))"
+            }
+            if ($otherPnp.Output -match '(oem\d+\.inf)') {
+                Add-Content -Path $oemInfsFile -Value $Matches[1] -Encoding ASCII
+            }
+            $bindRes = Invoke-Native $testExe @("--bind-winusb-compat", "USB\Class_03&SubClass_00&Prot_00", "--inf", $otherInf)
+            Write-RigLog "BIND_OTHER_WINUSB exit=$($bindRes.ExitCode) out=$($bindRes.Output.Trim() -replace '\r?\n', ' | ')"
+            if ($bindRes.ExitCode -ne 0) {
+                throw "Failed to bind in-box winusb.sys to live non-pl_vusb USB tablet (exit=$($bindRes.ExitCode)): $($bindRes.Output.Trim())"
+            }
+            if (-not (Test-Path $livePlantedExe)) {
+                throw "Missing $livePlantedExe for live non-pl_vusb planted-V4 check"
+            }
+            $cleanLiveRes = Invoke-Native $livePlantedExe @()
+            Write-RigLog "LIVE_NON_VUSB_CLEAN exit=$($cleanLiveRes.ExitCode) out=$($cleanLiveRes.Output.Trim() -replace '\r?\n', ' | ')"
+            if ($cleanLiveRes.ExitCode -ne 0 -or $cleanLiveRes.Output -notmatch 'LIVE_NON_VUSB_CLEAN_OK') {
+                throw "Live non-pl_vusb clean label check failed (exit=$($cleanLiveRes.ExitCode)): $($cleanLiveRes.Output.Trim())"
+            }
+            $plantedLiveRes = Invoke-Native $livePlantedExe @("--plant-v4")
+            Write-RigLog "LIVE_NON_VUSB_PLANTED_V4 exit=$($plantedLiveRes.ExitCode) out=$($plantedLiveRes.Output.Trim() -replace '\r?\n', ' | ')"
+            if ($plantedLiveRes.ExitCode -eq 1 -and $plantedLiveRes.Output -match 'LIVE_NON_VUSB_PLANTED_V4_REJECTED') {
+                $liveOtherPlantedV4Rejected = $true
+            } else {
+                throw "Live non-pl_vusb planted-V4 check did not fail with rc=1 and marker (exit=$($plantedLiveRes.ExitCode)): $($plantedLiveRes.Output.Trim())"
+            }
+        }
         if ($script:driverName -eq "pl_vusb" -and (Test-Path $winUsbTestExe)) {
             $testArgs += @(
                 "--winusb-test", $winUsbTestExe,
@@ -1041,7 +1084,8 @@ try {
             if (Test-Path $winUsbJsonPath) {
                 try {
                     $wj = (Get-Content -Raw $winUsbJsonPath) | ConvertFrom-Json
-                    $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0 -and $wj.label_assert_ok -eq $true -and $wj.pl_vusb_fidelity -eq "V4")
+                    $otherNativeLiveChecked = [int]$wj.other_native_live_checked
+                    $winUsbV4Ok = ($wj.status -eq "pass" -and [int]$wj.failures -eq 0 -and $wj.label_assert_ok -eq $true -and $wj.pl_vusb_fidelity -eq "V4" -and $otherNativeLiveChecked -ge 1 -and $liveOtherPlantedV4Rejected)
                     $winUsbV4Detail = (Get-Content -Raw $winUsbJsonPath).Trim()
                 } catch {
                     $winUsbV4Ok = $false
@@ -1339,6 +1383,8 @@ try {
             pl_cli_serial_detail            = $plCliSerialDetail
             winusb_v4_ok                    = $winUsbV4Ok
             winusb_v4_detail                = $winUsbV4Detail
+            other_native_live_checked       = $otherNativeLiveChecked
+            live_other_planted_v4_rejected  = $liveOtherPlantedV4Rejected
             os_caption                      = $os.Caption
             os_build                        = $os.BuildNumber
             system_start_opts               = $startOpts

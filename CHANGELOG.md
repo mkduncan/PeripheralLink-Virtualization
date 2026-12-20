@@ -4,6 +4,9 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+### Added
+- **Live non-`pl_vusb` WinUSB device assertion in KVM guest (`rigs/windows-guest/pl_other_winusb.inf`, `rigs/windows/hosted_driver_load.cpp`, `tests/test_winusb_live_planted_v4.cpp`, `rigs/windows-guest/run_windows_guest_rig.sh`, `rigs/windows-guest/guest_bootstrap.ps1`, `.github/workflows/windows-guest-rig.yml`):** Attaches a QEMU `-device usb-tablet` in the `pl_vusb` KVM guest job and binds Windows in-box `winusb.sys` via the test-only vendor-neutral compatible-ID INF (`USB\Class_03&SubClass_00&Prot_00`, not shipped in release archives) using new `--bind-winusb-compat` mode (verifying no `ROOT\PERIPHERALLINK_VUSBCONTROLLER\` ancestor). Runs `test_winusb_live_planted_v4.exe` against live SetupAPI discovery to confirm `other_native_live_checked >= 1` is labeled `"unverified"` (`LIVE_NON_VUSB_CLEAN_OK`) and that planting `"V4"` on that live device fails with exit code `1` and `LIVE_NON_VUSB_PLANTED_V4_REJECTED`.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added
