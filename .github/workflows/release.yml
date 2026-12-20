@@ -480,8 +480,8 @@ jobs:
               changelog = open("CHANGELOG.md", encoding="utf-8").read()
               assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
           baseline_sizes = {
-              "linux-x64.tar.gz": 478948,
-              "windows-x64.zip": 1294130,
+              "linux-x64.tar.gz": 478331,
+              "windows-x64.zip": 1294664,
           }
           size_parts = []
           for suffix, old_sz in baseline_sizes.items():
@@ -492,7 +492,7 @@ jobs:
               pct = (diff_b / old_sz) * 100.0
               plat_label = suffix.split(".")[0]
               size_parts.append(f"`{plat_label}` `{old_sz}` -> `{new_sz}` B (`{diff_b:+d}` B, `{pct:+.2f}%`)")
-          size_line = "- **Archive sizes vs `v0.4.1`:** " + "; ".join(size_parts) + ".\n"
+          size_line = "- **Archive sizes vs `v0.5.0`:** " + "; ".join(size_parts) + ".\n"
           notes = (
               f"## PeripheralLink-Virtualization `{tag}` (Pre-1.0 Engineering Preview)\n\n"
               "Virtual peripheral C11 driver-core state machines, unsigned Windows WDF driver packages and sources, Linux virtual device tooling, out-of-tree `pl_vtty` Linux kernel module (`GPL-2.0-only`), and QEMU QMP/QGA client (`pl_qemu_cli`).\n\n"
@@ -511,10 +511,10 @@ jobs:
               f"- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified on pinned Linux `6.6.165` LTS and `6.12.123` LTS (`KASAN`+`UBSAN`+`lockdep`) with pinned SDK `{sdk_sha}` (Ubuntu `6.8` ran the module C runtime test only, not the SDK test), including clean `dmesg` and logged module unload (`PL_VTTY_UNLOAD_OK`) in {linux_rig_url}.\n"
               f"- **Linux `dummy_hcd` / ConfigFS USB (V4), `mac80211_hwsim` Wi-Fi (V4), `/dev/uhid` and `hci_vhci` (V3), PTY and `netns`/`veth` (V3):** verified in {linux_rig_url} and {ci_url}.\n"
               f"- **QEMU QMP/QGA client (`pl_qemu_cli`, KVM and TCG `--accel tcg`):** verified in {linux_rig_url} against QEMU `8.2.2` in both `ubuntu-cloud-guest-kvm` (`systemd-detect-virt == kvm`) and `ubuntu-cloud-guest-tcg` (`systemd-detect-virt == qemu`, no `/dev/kvm`; WHPX untested): QMP `query-*` / `qom-list`, `DEVICE_DELETED` and `RESET` events, in-guest serial `virtserialport` echo (`V4`), USB binary device descriptor read (`V4`), isolated NIC ICMP ping (`V4`), device removal inside guest, `savevm`/`loadvm`, `system_reset`, and a planted-fault check (skipped USB attach exits non-zero with `ok=false`).\n\n"
-              "### Comparison vs `v0.4.1`\n"
-              "- **Updated:** re-pinned `siblings.lock` SDK to `PeripheralLink` `v0.5.0` (`6cd891a37c192964408e0c144c2d79489c75deb1`), bumped version `0.4.1 -> 0.5.0`, recorded `v0.4.1` verified release asset digests, and added dynamic archive-size delta reporting.\n"
+              "### Comparison vs `v0.5.0`\n"
+              f"- **Updated:** re-pinned `siblings.lock` SDK to `PeripheralLink` `{sdk_tag}` (`{sdk_sha}`), bumped version `0.5.0 -> 0.5.1`, restored the no-pause `hosted_driver_load.cpp` wait-mask test (10-trial KVM repeat proof recorded in `docs/VERIFICATION.md`: `1/10` failed with parallel dispatch vs `0/10` failed with sequential dispatch), added unpacked-archive `verify-package` checks (`pl_qemu_cli` and Linux `pl_pty_bridge`), recorded `v0.5.0` verified release asset digests, and clarified that the live non-`pl_vusb` WinUSB check runs in the KVM guest rig only.\n"
               + size_line
-              + "- **Regressions:** No functional regressions; archive size deltas vs `v0.4.1` are reported directly above.\n\n"
+              + "- **Regressions:** No functional regressions; archive size deltas vs `v0.5.0` are reported directly above.\n\n"
               "### Included Packages, Integrity & License\n"
               "- **`windows-x64`:** `drivers/x64/` (**unsigned** `.sys`/`.dll`, `.inf`, `.cat` for all 4 drivers), statically linked (`/MT`, zero `VCRUNTIME` imports) `bin/pl_qemu_cli.exe`, `pl_virt_cores`, `pl_qemu_orchestrator`, sources and scripts.\n"
               "- **`linux-x64`:** `bin/pl_pty_bridge`, `bin/pl_qemu_cli`, `pl_virt_cores`, `pl_qemu_orchestrator`, `linux/kmod/pl_vtty/` (`GPL-2.0-only`), sources and scripts.\n"
