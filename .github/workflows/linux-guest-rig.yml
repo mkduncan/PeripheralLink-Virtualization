@@ -211,8 +211,8 @@ jobs:
       matrix:
         include:
           - series: "6.12"
-            version: "6.12.122"
-            sha256: "9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+            version: "6.12.123"
+            sha256: "392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
             artifact: "linux-rig-kasan-ubsan-lockdep"
           - series: "6.6"
             version: "6.6.165"
