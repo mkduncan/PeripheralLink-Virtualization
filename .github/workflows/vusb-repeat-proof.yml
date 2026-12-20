@@ -1,0 +1,275 @@
+name: "Temporary VUSB 10-Trial Repeat Proof (Item 4)"
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-drivers:
+    name: Build & Stage Unsigned Driver Packages (pl_vhid, pl_vnet, pl_vusb, pl_vserial) + Guest Tools (No MS Binaries)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - name: Read Pinned Sibling SHAs (siblings.lock)
+        id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          "$PY" - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"contract_sha={sibs['mkduncan/PeripheralLink-Contract']['sha']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink-Contract
+          ref: ${{ steps.lock.outputs.contract_sha }}
+          path: PeripheralLink-Contract
+      - name: Verify Pinned Contract SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
+          echo "Pinned PeripheralLink-Contract: $got"
+          test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
+          path: PeripheralLink
+      - name: Verify Pinned SDK SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore WDK 10.0.26100.6584 & SDK BuildTools via NuGet
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\restore_wdk_nuget.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget"
+      - name: Build Windows Drivers via MSBuild (Release|x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild PeripheralLink-Virtualization\windows\PeripheralLinkDrivers.sln /p:Configuration=Release /p:Platform=x64 /t:Rebuild /m:4 /nr:false
+      - name: Stage Unsigned KMDF Packages (stampinf, InfVerif, Inf2Cat; Zero Signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageRoot = "$env:RUNNER_TEMP\win-guest-stage"
+          if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+          New-Item -ItemType Directory -Force -Path "$stageRoot\drivers", "$stageRoot\tools", "$stageRoot\reports" | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File PeripheralLink-Virtualization\rigs\windows\package_and_sign_drivers.ps1 `
+            -PackagesDir "$env:RUNNER_TEMP\wdk-nuget" `
+            -BuildOutDir "$PWD\PeripheralLink-Virtualization\windows\out\x64\Release" `
+            -PackageOutDir "$stageRoot\drivers" `
+            -ReportDir "$stageRoot\reports" `
+            -OnlyDrivers "pl_vhid,pl_vnet,pl_vusb,pl_vserial" `
+            -SkipSigning
+          $tools = Get-Content -Raw "$env:RUNNER_TEMP\wdk-nuget\wdk-tools.json" | ConvertFrom-Json
+          $otherDir = "$stageRoot\drivers\pl_other_winusb"
+          New-Item -ItemType Directory -Force -Path $otherDir | Out-Null
+          Copy-Item "PeripheralLink-Virtualization\rigs\windows-guest\pl_other_winusb.inf" "$otherDir\pl_other_winusb.inf" -Force
+          & $tools.stampinf -f "$otherDir\pl_other_winusb.inf" -a amd64 -d "*" -v 0.4.0.0
+          if ($LASTEXITCODE -ne 0) { throw "stampinf failed for pl_other_winusb.inf (exit=$LASTEXITCODE)" }
+          & $tools.infverif /v /u "$otherDir\pl_other_winusb.inf"
+          if ($LASTEXITCODE -ne 0) { throw "InfVerif /v /u failed for pl_other_winusb.inf (exit=$LASTEXITCODE)" }
+          # Inf2Cat enforces WHQL rule B2.6.4.9 forbidding VID/PID-less USB class IDs.
+          # Build the test-fixture-only catalog via Windows SDK makecat (never shipped in releases)
+          # so no real USB vendor ID (such as QEMU's usb-tablet ID) enters the repository.
+          $makecat = Join-Path $env:WindowsSdkVerBinPath "x64\makecat.exe"
+          if (-not (Test-Path $makecat)) {
+            $makecat = (Get-ChildItem "$env:RUNNER_TEMP\wdk-nuget" -Recurse -Filter makecat.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1).FullName
+          }
+          if (-not $makecat -or -not (Test-Path $makecat)) { throw "makecat.exe not found" }
+          $cdfPath = "$env:RUNNER_TEMP\pl_other_winusb.cdf"
+          $cdfContent = @(
+            "[CatalogHeader]",
+            "Name=pl_other_winusb.cat",
+            "PublicVersion=0x0000001",
+            "EncodingType=0x00010001",
+            "CATATTR1=0x10010001:OSAttr:2:10.0",
+            "CatalogVersion=2",
+            "HashAlgorithms=SHA256",
+            "PageHashes=false",
+            "",
+            "[CatalogFiles]",
+            "<HASH>pl_other_winusb.inf=pl_other_winusb.inf"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($cdfPath, $cdfContent + "`n", [System.Text.ASCIIEncoding]::new())
+          Push-Location $otherDir
+          try {
+            & $makecat -v $cdfPath
+            if ($LASTEXITCODE -ne 0) { throw "makecat failed for pl_other_winusb (exit=$LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
+          if (-not (Test-Path "$otherDir\pl_other_winusb.cat")) { throw "Missing pl_other_winusb.cat" }
+      - name: Compile hosted_driver_load.exe & Enforce Zero Microsoft/Cert Files Staged
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stageRoot = "$env:RUNNER_TEMP\win-guest-stage"
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include `
+            PeripheralLink-Contract\src\pl_contract_wire.c `
+            /Fo"$env:RUNNER_TEMP\pl_contract_wire_guest.obj"
+          cl /nologo /c /MT /TC /std:c11 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\windows\usb_udecx\pl_vusb.c `
+            /Fo"$env:RUNNER_TEMP\pl_vusb_guest.obj"
+          cl /nologo /MT /EHsc /std:c++17 /W4 /WX /IPeripheralLink-Contract\include /IPeripheralLink-Virtualization\windows\hid_vhf /IPeripheralLink-Virtualization\windows\usb_udecx `
+            PeripheralLink-Virtualization\rigs\windows\hosted_driver_load.cpp `
+            "$env:RUNNER_TEMP\pl_contract_wire_guest.obj" `
+            "$env:RUNNER_TEMP\pl_vusb_guest.obj" `
+            /Fe:"$stageRoot\tools\hosted_driver_load.exe" `
+            /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
+          cmake -S PeripheralLink -B "$env:RUNNER_TEMP\sdk-guest-tools" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON `
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF `
+            -DPL_BUILD_CLI=ON -DPL_BUILD_TESTS=ON
+          cmake --build "$env:RUNNER_TEMP\sdk-guest-tools" --target pl-cli test_windows_winusb_v4 --parallel 4
+          Copy-Item "$env:RUNNER_TEMP\sdk-guest-tools\pl-cli.exe" "$stageRoot\tools\pl-cli.exe" -Force
+          Copy-Item "$env:RUNNER_TEMP\sdk-guest-tools\test_windows_winusb_v4.exe" "$stageRoot\tools\test_windows_winusb_v4.exe" -Force
+          cl /nologo /MT /EHsc /std:c++latest /W4 /WX /IPeripheralLink\include /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\tests\test_pl_vtty_sdk.cpp `
+            "$env:RUNNER_TEMP\sdk-guest-tools\peripherallink.lib" `
+            "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
+            /Fe:"$stageRoot\tools\test_pl_vserial_modem_sdk.exe" `
+            /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          cl /nologo /MT /EHsc /std:c++latest /W4 /WX /IPeripheralLink\include /IPeripheralLink\tests /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\tests\test_winusb_live_planted_v4.cpp `
+            "$env:RUNNER_TEMP\sdk-guest-tools\peripherallink.lib" `
+            "$env:RUNNER_TEMP\sdk-guest-tools\contract_pkg\peripherallink_contract.lib" `
+            /Fe:"$stageRoot\tools\test_winusb_live_planted_v4.exe" `
+            /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          $PSNativeCommandUseErrorActionPreference = $false
+          & "$stageRoot\tools\hosted_driver_load.exe" --self-test-comp-fail
+          $selfTestRc = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($selfTestRc -eq 0) {
+            throw "Expected hosted_driver_load.exe --self-test-comp-fail to exit non-zero"
+          }
+          Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$selfTestRc)"
+          $global:LASTEXITCODE = 0
+          foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe', 'test_winusb_live_planted_v4.exe')) {
+            $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
+            Write-Host "=== DLL dependents of $exe ==="
+            Write-Host $deps
+            if ($deps -imatch 'VCRUNTIME140|MSVCP140|CONCRT140') {
+              throw "$exe links dynamic MSVC runtime DLL and will not run on bare Server 2025 Eval"
+            }
+          }
+          $allowed = @(
+            'drivers\pl_vhid\pl_vhid.cat',
+            'drivers\pl_vhid\pl_vhid.inf',
+            'drivers\pl_vhid\pl_vhid.sys',
+            'drivers\pl_vnet\pl_vnet.cat',
+            'drivers\pl_vnet\pl_vnet.inf',
+            'drivers\pl_vnet\pl_vnet.sys',
+            'drivers\pl_vserial\pl_vserial.cat',
+            'drivers\pl_vserial\pl_vserial.dll',
+            'drivers\pl_vserial\pl_vserial.inf',
+            'drivers\pl_vusb\pl_vusb.cat',
+            'drivers\pl_vusb\pl_vusb.inf',
+            'drivers\pl_vusb\pl_vusb.sys',
+            'drivers\pl_other_winusb\pl_other_winusb.cat',
+            'drivers\pl_other_winusb\pl_other_winusb.inf',
+            'tools\hosted_driver_load.exe',
+            'tools\pl-cli.exe',
+            'tools\test_windows_winusb_v4.exe',
+            'tools\test_pl_vserial_modem_sdk.exe',
+            'tools\test_winusb_live_planted_v4.exe',
+            'reports\packaging-summary.json',
+            'reports\pl_vhid-packaging.log',
+            'reports\pl_vnet-packaging.log',
+            'reports\pl_vserial-packaging.log',
+            'reports\pl_vusb-packaging.log'
+          )
+          $actual = @(Get-ChildItem -Path $stageRoot -Recurse -File | ForEach-Object {
+            $_.FullName.Substring($stageRoot.Length + 1).Replace('/', '\')
+          } | Sort-Object)
+          Write-Host "Staged artifact files:"
+          $actual | ForEach-Object { Write-Host "  $_" }
+          foreach ($f in $actual) {
+            if ($f -imatch 'signtool|\.(pfx|p12|cer|key)$') {
+              throw "Forbidden Microsoft or certificate binary in stage: $f"
+            }
+            if ($allowed -notcontains $f) {
+              throw "Unexpected staged file: $f"
+            }
+          }
+          foreach ($req in $allowed) {
+            if ($actual -notcontains $req) {
+              throw "Missing required staged file: $req"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-guest-unsigned-stage
+          path: ${{ runner.temp }}\win-guest-stage
+          retention-days: 1
+
+  vusb-trial:
+    name: "VUSB KVM Trial ${{ matrix.trial }}/10 (pl_vusb)"
+    runs-on: ubuntu-24.04
+    needs: build-unsigned-drivers
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        trial: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-guest-unsigned-stage
+          path: ${{ runner.temp }}/win-guest-stage
+      - name: Read Pinned SDK SHA (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
+      - name: Run Windows Server 2025 Eval Guest Rig (pl_vusb trial ${{ matrix.trial }})
+        env:
+          PL_RUN_ID: ${{ github.run_id }}
+          PL_LAB_COMMIT: ${{ github.sha }}
+          PL_SDK_COMMIT: ${{ steps.lock.outputs.sdk_sha }}
+        run: |
+          chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh
+          bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_guest_rig.sh \
+            "${{ runner.temp }}/win-guest-stage" \
+            "${{ runner.temp }}/win-guest-results" \
+            "pl_vusb"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vusb-trial-${{ matrix.trial }}-reports
+          path: ${{ runner.temp }}/win-guest-results
+          retention-days: 7
