@@ -111,8 +111,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "stampinf failed for pl_other_winusb.inf (exit=$LASTEXITCODE)" }
           & $tools.infverif /v /u "$otherDir\pl_other_winusb.inf"
           if ($LASTEXITCODE -ne 0) { throw "InfVerif /v /u failed for pl_other_winusb.inf (exit=$LASTEXITCODE)" }
-          & $tools.inf2cat /driver:$otherDir /os:10_X64 /uselocaltime
-          if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for pl_other_winusb (exit=$LASTEXITCODE)" }
+          # Inf2Cat enforces WHQL rule B2.6.4.9 forbidding VID/PID-less USB class IDs.
+          # Build the test-fixture-only catalog via Windows SDK makecat (never shipped in releases)
+          # so no real USB vendor ID (such as QEMU's usb-tablet ID) enters the repository.
+          $makecat = Join-Path $env:WindowsSdkVerBinPath "x64\makecat.exe"
+          if (-not (Test-Path $makecat)) {
+            $makecat = (Get-ChildItem "$env:RUNNER_TEMP\wdk-nuget" -Recurse -Filter makecat.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1).FullName
+          }
+          if (-not $makecat -or -not (Test-Path $makecat)) { throw "makecat.exe not found" }
+          $cdfPath = "$env:RUNNER_TEMP\pl_other_winusb.cdf"
+          $cdfContent = @(
+            "[CatalogHeader]",
+            "Name=pl_other_winusb.cat",
+            "PublicVersion=0x0000001",
+            "EncodingType=0x00010001",
+            "CATATTR1=0x10010001:OSAttr:2:10.0",
+            "CatalogVersion=2",
+            "HashAlgorithms=SHA256",
+            "PageHashes=false",
+            "",
+            "[CatalogFiles]",
+            "<HASH>pl_other_winusb.inf=pl_other_winusb.inf"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($cdfPath, $cdfContent + "`n", [System.Text.ASCIIEncoding]::new())
+          Push-Location $otherDir
+          try {
+            & $makecat -v $cdfPath
+            if ($LASTEXITCODE -ne 0) { throw "makecat failed for pl_other_winusb (exit=$LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
           if (-not (Test-Path "$otherDir\pl_other_winusb.cat")) { throw "Missing pl_other_winusb.cat" }
       - name: Compile hosted_driver_load.exe & Enforce Zero Microsoft/Cert Files Staged
         shell: pwsh
