@@ -4,6 +4,12 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+### Changed
+- **SDK `v0.5.0` pin & version bump (`siblings.lock`, `CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, 4 `.inf` `DriverVer` lines):** Updated `mkduncan/PeripheralLink` pin from `v0.4.0` (`357eb2352c28a55269213eb04dd10f87dff0f78d`) to `v0.5.0` (`6cd891a37c192964408e0c144c2d79489c75deb1`) and bumped version from `0.4.1` to `0.5.0`.
+- **Dynamic archive-size delta reporting & `v0.4.1` records (`.github/workflows/release.yml`, `README.md`, `docs/VERIFICATION.md`):** Computed `linux-x64` and `windows-x64` archive size deltas vs `v0.4.1` directly from `dist/` during release-note generation, and recorded `v0.4.1` verified release asset digests and runs.
+
 ## [0.4.1] - 2026-12-20
 
 ### Added
