@@ -15,6 +15,7 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ### Changed
 - **Version bump & SDK `v0.4.0` pin (`CMakeLists.txt`, `linux/kmod/pl_vtty/dkms.conf`, 4 `.inf` `DriverVer` lines, `siblings.lock`):** Bumped version from `0.4.0` to `0.4.1` and updated `mkduncan/PeripheralLink` pin from `v0.3.1` (`b8a750cb6cc2298bb57fe467de8d027ae8c59afc`) to `v0.4.0` (`357eb2352c28a55269213eb04dd10f87dff0f78d`).
+- **Linux `6.12.123` debug kernel pin (`rigs/linux/build_and_boot_debug_kernel.sh`, `.github/workflows/linux-guest-rig.yml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Updated pinned Linux `6.12` LTS debug kernel from `6.12.122` (`9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a`) to `6.12.123` (`392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5`) after a second early-boot upstream `6.12.122` KASAN occurrence (`PR #40` `linux-guest-rig.yml` `50599165064` job `156129949571`).
 
 ## [0.4.0] - 2026-12-19
 

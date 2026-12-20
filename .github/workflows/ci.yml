@@ -327,12 +327,12 @@ jobs:
           set -euo pipefail
           python3 PeripheralLink-Virtualization/scripts/check_release_notes.py --self-test
           python3 PeripheralLink-Virtualization/scripts/render_verifier_note.py --self-test
-          KERNEL_VERSION=6.12.122 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
+          KERNEL_VERSION=6.12.123 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
           KERNEL_SERIES=6.6 KERNEL_VERSION=6.6.165 KERNEL_SHA256=d843e7bf83dda952fd3630f3eca90130898c96727af8801eaf12b5b27d6b4d08 bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin
-          if KERNEL_VERSION=6.12.121 KERNEL_SHA256=9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin 2>/dev/null; then
+          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5 bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel version to fail"; exit 1
           fi
-          if KERNEL_VERSION=6.12.122 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin 2>/dev/null; then
+          if KERNEL_VERSION=6.12.123 KERNEL_SHA256=0000000000000000000000000000000000000000000000000000000000000000 bash PeripheralLink-Virtualization/rigs/linux/build_and_boot_debug_kernel.sh --check-pin 2>/dev/null; then
             echo "::error::Expected mismatched kernel sha256 to fail"; exit 1
           fi
           echo "VIRT_GATE_SELF_TESTS_OK"
