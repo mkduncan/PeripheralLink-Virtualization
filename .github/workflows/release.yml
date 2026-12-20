@@ -2,6 +2,12 @@ name: PeripheralLink-Virtualization Release Packaging
 
 on:
   workflow_dispatch:
+    inputs:
+      test_verifier_summary_false:
+        description: "Dry-run gate test: force summary_nonzero=false and assert 'under Driver Verifier' is dropped"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -30,6 +36,7 @@ jobs:
       linux_rig_url: ${{ steps.gate.outputs.linux_rig_url }}
       win_hosted_rig_url: ${{ steps.gate.outputs.win_hosted_rig_url }}
       win_guest_rig_url: ${{ steps.gate.outputs.win_guest_rig_url }}
+      win_guest_run_id: ${{ steps.gate.outputs.win_guest_run_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,6 +82,7 @@ jobs:
           check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url"
           WIN_GUEST_RUN_ID="$(gh run list -R "${{ github.repository }}" --workflow "windows-guest-rig.yml" --commit "${{ github.sha }}" --status completed --json databaseId,conclusion,event --jq '[.[] | select(.event != "pull_request" and .conclusion == "success")] | .[0].databaseId')"
           test -n "$WIN_GUEST_RUN_ID" && test "$WIN_GUEST_RUN_ID" != "null"
+          echo "win_guest_run_id=${WIN_GUEST_RUN_ID}" >> "$GITHUB_OUTPUT"
           gh run view -R "${{ github.repository }}" "$WIN_GUEST_RUN_ID" --json jobs | python3 -c '
           import json, sys
           jobs = json.load(sys.stdin)["jobs"]
@@ -356,6 +364,8 @@ jobs:
           LINUX_RIG_URL: ${{ needs.resolve-siblings.outputs.linux_rig_url }}
           WIN_HOSTED_RIG_URL: ${{ needs.resolve-siblings.outputs.win_hosted_rig_url }}
           WIN_GUEST_RIG_URL: ${{ needs.resolve-siblings.outputs.win_guest_rig_url }}
+          WIN_GUEST_RUN_ID: ${{ needs.resolve-siblings.outputs.win_guest_run_id }}
+          TEST_VERIFIER_SUMMARY_FALSE: ${{ github.event_name == 'workflow_dispatch' && inputs.test_verifier_summary_false && 'true' || 'false' }}
           CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
           CT_SHA: ${{ needs.resolve-siblings.outputs.contract_sha }}
           SDK_TAG: ${{ needs.resolve-siblings.outputs.sdk_tag }}
@@ -363,8 +373,30 @@ jobs:
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          if [ "$IS_TAG" = "true" ] && [ "$TEST_VERIFIER_SUMMARY_FALSE" = "true" ]; then
+            echo "::error::test_verifier_summary_false must never be enabled on a tag release"
+            exit 1
+          fi
+          rm -rf /tmp/dv-summaries /tmp/dv-dl-* /tmp/dv-lines.json
+          mkdir -p /tmp/dv-summaries
+          for drv in pl_vhid pl_vnet pl_vusb; do
+            gh run download "${WIN_GUEST_RUN_ID}" -R "${{ github.repository }}" -n "windows-guest-rig-${drv}-reports" -D "/tmp/dv-dl-${drv}"
+            SUM_PATH="$(find "/tmp/dv-dl-${drv}" -type f -name 'guest-summary.json' | head -n1)"
+            test -n "$SUM_PATH" && test -f "$SUM_PATH"
+            cp "$SUM_PATH" "/tmp/dv-summaries/${drv}-guest-summary.json"
+          done
+          OVERRIDE_ARGS=()
+          if [ "$TEST_VERIFIER_SUMMARY_FALSE" = "true" ]; then
+            OVERRIDE_ARGS=(--override-summary-nonzero false)
+          fi
+          python3 scripts/render_verifier_note.py \
+            --summary-dir /tmp/dv-summaries \
+            --win-guest-rig-url "${WIN_GUEST_RIG_URL}" \
+            --win-hosted-rig-url "${WIN_HOSTED_RIG_URL}" \
+            "${OVERRIDE_ARGS[@]}" \
+            --out-json /tmp/dv-lines.json
           python3 - <<'PY'
-          import os, re
+          import json, os, re
           tag = os.environ["GITHUB_REF_NAME"]
           ver = tag.lstrip("v")
           sha = os.environ["GITHUB_SHA"]
@@ -376,8 +408,13 @@ jobs:
           ct_sha = os.environ["CT_SHA"]
           sdk_tag = os.environ["SDK_TAG"]
           sdk_sha = os.environ["SDK_SHA"]
+          force_false = os.environ["TEST_VERIFIER_SUMMARY_FALSE"] == "true"
           for k, v in [("ci_url", ci_url), ("linux_rig_url", linux_rig_url), ("win_hosted_rig_url", win_hosted_rig_url), ("win_guest_rig_url", win_guest_rig_url), ("ct_sha", ct_sha), ("sdk_sha", sdk_sha)]:
               assert v and v.strip(), f"Release gate failed: missing {k}"
+          dv_lines = json.load(open("/tmp/dv-lines.json", encoding="utf-8"))
+          vusb_sum = json.load(open("/tmp/dv-summaries/pl_vusb-guest-summary.json", encoding="utf-8-sig"))
+          live_checked = vusb_sum.get("other_native_live_checked", 0)
+          live_rejected = vusb_sum.get("live_other_planted_v4_rejected", False)
           if os.environ["IS_TAG"] == "true":
               changelog = open("CHANGELOG.md", encoding="utf-8").read()
               assert re.search(rf"^## \[{re.escape(ver)}\] - \d{{4}}-\d{{2}}-\d{{2}}", changelog, re.MULTILINE), f"CHANGELOG.md missing dated section for {ver}"
@@ -391,16 +428,16 @@ jobs:
               f"- **Windows KVM Guest Rig (`windows-guest-rig.yml`):** {win_guest_rig_url}\n"
               f"- **Pinned Siblings (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`), `mkduncan/PeripheralLink` `{sdk_tag}` (`{sdk_sha}`)\n\n"
               "### Per-Driver & Device Fidelity Labels\n"
-              f"- **`pl_vhid.sys` (KMDF VHF, V3):** test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, non-zero counters), in CI run {win_guest_rig_url}. Also passed hosted `windows-2025` run {win_hosted_rig_url} (WDF Framework Verifier only; no kernel Driver Verifier on hosted runner).\n"
-              f"- **`pl_vnet.sys` (KMDF NetAdapterCx 2.5, V3):** test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, non-zero counters), in CI run {win_guest_rig_url}. Also passed hosted `windows-2025` run {win_hosted_rig_url} (WDF Framework Verifier only; no kernel Driver Verifier on hosted runner).\n"
-              f"- **`pl_vusb.sys` (KMDF UdeCx 1.1, V4):** test-signed with a throwaway certificate and loaded in a disposable virtual machine under Driver Verifier (`0x001209bb`, non-zero counters), in CI run {win_guest_rig_url}. Also passed hosted `windows-2025` run {win_hosted_rig_url} (WDF Framework Verifier only; no kernel Driver Verifier on hosted runner). All 5 in-box class drivers bound, `comp_fail=0` (zero `vusb:comp_fail` trace hits, `--self-test-comp-fail` gate verified in both Windows rigs), and pinned SDK `{sdk_sha}` (`{sdk_tag}`) `test_windows_winusb_v4` passed `1..4096` B loopback, non-vacuous injected-tree `unverified` assertion (`other_native_injected_checked=4`, `planted_v4_rejected=true`), and `SDK_WINDOWS_WINUSB_V4_OK` on both rigs.\n"
+              f"{dv_lines['pl_vhid']}\n"
+              f"{dv_lines['pl_vnet']}\n"
+              f"{dv_lines['pl_vusb']} All 5 in-box class drivers bound, `comp_fail=0` (zero `vusb:comp_fail` trace hits, `--self-test-comp-fail` gate verified in both Windows rigs), and pinned SDK `{sdk_sha}` (`{sdk_tag}`) `test_windows_winusb_v4` passed `1..4096` B loopback, live non-`pl_vusb` WinUSB check (`other_native_live_checked={live_checked}`, `live_other_planted_v4_rejected={str(live_rejected).lower()}`), injected-tree `unverified` assertion (`other_native_injected_checked=4`, `planted_v4_rejected=true`), and `SDK_WINDOWS_WINUSB_V4_OK` on both rigs.\n"
               f"- **`pl_vserial.dll` (UMDF 2.33, V3, user-mode driver):** test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI run {win_guest_rig_url} (kernel Driver Verifier does not apply to UMDF; UMDF framework verifier `VerifierOn=1` read back before the COM port suite and pinned-SDK `{sdk_sha}` `pl-cli.exe` parity in both {win_hosted_rig_url} and {win_guest_rig_url}; BOTH hosted and KVM rigs pass the SDK null-modem pair modem-line test `SDK_PL_VSERIAL_NULLMODEM_V3_OK` for DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data, while `--single` fails as expected over a single unpaired COM port).\n"
               f"- **Forced-Bugcheck In-Guest Crash-Dump Self-Test (`pl_vhid`, zero `.dmp` uploaded):** gated on every push to `main` (passed inside {win_guest_rig_url}) and in `release.yml` `workflow_dispatch` dry-runs (`FORCED_BUGCHECK_CDB_ANALYSIS_OK`, `dmps=0`).\n"
               f"- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified on pinned Linux `6.6.165` LTS and `6.12.122` LTS (`KASAN`+`UBSAN`+`lockdep`) with pinned SDK `{sdk_sha}` (Ubuntu `6.8` ran the module C runtime test only, not the SDK test), including clean `dmesg` and logged module unload (`PL_VTTY_UNLOAD_OK`) in {linux_rig_url}.\n"
               f"- **Linux `dummy_hcd` / ConfigFS USB (V4), `mac80211_hwsim` Wi-Fi (V4), `/dev/uhid` and `hci_vhci` (V3), PTY and `netns`/`veth` (V3):** verified in {linux_rig_url} and {ci_url}.\n"
               f"- **QEMU QMP/QGA client (`pl_qemu_cli`, KVM and TCG `--accel tcg`):** verified in {linux_rig_url} against QEMU `8.2.2` in both `ubuntu-cloud-guest-kvm` (`systemd-detect-virt == kvm`) and `ubuntu-cloud-guest-tcg` (`systemd-detect-virt == qemu`, no `/dev/kvm`; WHPX untested): QMP `query-*` / `qom-list`, `DEVICE_DELETED` and `RESET` events, in-guest serial `virtserialport` echo (`V4`), USB binary device descriptor read (`V4`), isolated NIC ICMP ping (`V4`), device removal inside guest, `savevm`/`loadvm`, `system_reset`, and a planted-fault check (skipped USB attach exits non-zero with `ok=false`).\n\n"
               "### Comparison vs `v0.3.1`\n"
-              "- **Added:** QEMU `--accel tcg` hot-plug rig (`ubuntu-cloud-guest-tcg` in `linux-guest-rig.yml`, `--timeout-scale` in `pl_qemu_cli`, `PL_QEMU_ACCEL=kvm|tcg` in `run_cloud_guest.sh`); hosted `pl_vserial` null-modem pair (`SDK_PL_VSERIAL_NULLMODEM_V3_OK` + `--single` fail in `windows-driver-rig.yml`); `siblings.lock` SDK pin updated from `v0.3.0` (`4a43596`) to `v0.3.1` (`b8a750c`).\n"
+              "- **Added:** QEMU `--accel tcg` hot-plug rig (`ubuntu-cloud-guest-tcg` in `linux-guest-rig.yml`, `--timeout-scale` in `pl_qemu_cli`, `PL_QEMU_ACCEL=kvm|tcg` in `run_cloud_guest.sh`); hosted `pl_vserial` null-modem pair (`SDK_PL_VSERIAL_NULLMODEM_V3_OK` + `--single` fail in `windows-driver-rig.yml`); live non-`pl_vusb` WinUSB device assertion (`pl_other_winusb.inf` test fixture, `test_winusb_live_planted_v4.exe`); dynamic Driver Verifier release-note rendering (`scripts/render_verifier_note.py`); `siblings.lock` SDK pin updated to `v0.4.0` (`357eb23`).\n"
               "- **Regressions:** None measured versus `v0.3.1`.\n\n"
               "### Included Packages, Integrity & License\n"
               "- **`windows-x64`:** `drivers/x64/` (**unsigned** `.sys`/`.dll`, `.inf`, `.cat` for all 4 drivers), statically linked (`/MT`, zero `VCRUNTIME` imports) `bin/pl_qemu_cli.exe`, `pl_virt_cores`, `pl_qemu_orchestrator`, sources and scripts.\n"
@@ -408,10 +445,20 @@ jobs:
               "- **Integrity & Provenance:** Build-derived CycloneDX 1.5 SBOM (`sbom-virtualization.cdx.json`, stripped `ldd` names with no `(0x` addresses), `SHA256SUMS.txt`, `NOTICE.txt`, and SLSA build-provenance attestations.\n"
               "- **License:** MIT License (`Copyright (c) 2026 Michael Duncan`), except `linux/kmod/pl_vtty/` under `GPL-2.0-only`.\n"
           )
+          if force_false:
+              assert "under Driver Verifier" not in notes, "Expected 'under Driver Verifier' to be absent when test_verifier_summary_false=true"
+              print("VERIFIER_SUMMARY_FALSE_DROPPED_PHRASE_OK")
+          else:
+              for drv in ("pl_vhid", "pl_vnet", "pl_vusb"):
+                  s = json.load(open(f"/tmp/dv-summaries/{drv}-guest-summary.json", encoding="utf-8-sig"))
+                  print(f"VERIFIER_LINES_RENDERED_FROM_SUMMARY_OK drv={drv} flags={s.get('verifier_flags_hex')} flags_nz={s.get('verifier_flags_nonzero')} summary_nz={s.get('summary_nonzero')}")
           with open("/tmp/release-notes.md", "w", encoding="utf-8", newline="\n") as f:
               f.write(notes)
           PY
           python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
+            --primary-repo "${{ github.repository }}" \
+            --changelog CHANGELOG.md \
+            --release-repo "${{ github.repository }}" \
             --repo mkduncan/PeripheralLink-Virtualization \
             --repo mkduncan/PeripheralLink \
             --repo mkduncan/PeripheralLink-Contract
