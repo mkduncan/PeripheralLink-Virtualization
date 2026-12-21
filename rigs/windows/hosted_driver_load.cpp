@@ -2956,7 +2956,7 @@ static int cmd_vnet_bridge(const DriverSpec& spec, DWORD durationMs, const wchar
     }
     SetupDiDestroyDeviceInfoList(hInfo);
 
-    std::wstring ctlPath = spec.ctlFallbackPath ? std::wstring(spec.ctlFallbackPath) : std::wstring();
+    std::wstring ctlPath = spec.ctlSymlink ? std::wstring(spec.ctlSymlink) : std::wstring();
     if (ctlPath.empty() && spec.ctlIfaceGuid) {
         ctlPath = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
     }
