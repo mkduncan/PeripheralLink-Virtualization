@@ -380,6 +380,18 @@ jobs:
           got="$(git -C PeripheralLink-Contract rev-parse HEAD)"
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ steps.lock.outputs.contract_sha }}"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/PeripheralLink
+          ref: ${{ steps.lock.outputs.sdk_sha }}
+          path: PeripheralLink
+      - name: Verify Pinned SDK SHA (pl_vnet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          got="$(git -C PeripheralLink rev-parse HEAD)"
+          echo "Pinned PeripheralLink: $got"
+          test "$got" = "${{ steps.lock.outputs.sdk_sha }}"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -423,6 +435,24 @@ jobs:
             "$env:RUNNER_TEMP\pl_vusb_hosted_net.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
+      - name: Build PeripheralLink SDK pl-cli.exe & test_pl_vnet_udp_sdk.exe (Release|x64, /MT)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S PeripheralLink -B "$env:RUNNER_TEMP\sdk-vnet-build" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DPL_STATIC_RUNTIME=ON `
+            -DPL_BUILD_GUI=OFF -DPL_BUILD_MCP=OFF -DPL_BUILD_JAVA=OFF `
+            -DPL_BUILD_TESTS=OFF -DPL_BUILD_CLI=ON
+          cmake --build "$env:RUNNER_TEMP\sdk-vnet-build" --target pl-cli --parallel 4
+          if (-not (Test-Path "$env:RUNNER_TEMP\sdk-vnet-build\pl-cli.exe")) { throw "Missing pl-cli.exe" }
+          cl /nologo /MT /EHsc /std:c++latest /W4 /WX /IPeripheralLink\include /IPeripheralLink-Contract\include `
+            PeripheralLink-Virtualization\tests\test_pl_vnet_udp_sdk.cpp `
+            "$env:RUNNER_TEMP\sdk-vnet-build\peripherallink.lib" `
+            "$env:RUNNER_TEMP\sdk-vnet-build\contract_pkg\peripherallink_contract.lib" `
+            /Fe:"$env:RUNNER_TEMP\test_pl_vnet_udp_sdk.exe" `
+            /link ws2_32.lib setupapi.lib advapi32.lib cfgmgr32.lib iphlpapi.lib winspool.lib
+          if (-not (Test-Path "$env:RUNNER_TEMP\test_pl_vnet_udp_sdk.exe")) { throw "Missing test_pl_vnet_udp_sdk.exe" }
       - name: Load pl_vnet on Hosted windows-2025
         shell: pwsh
         run: |
@@ -433,6 +463,8 @@ jobs:
             -PackageDir "$env:RUNNER_TEMP\hosted-vnet-pkg\pl_vnet" `
             -CertPath "$env:RUNNER_TEMP\pl-ephemeral-cert\throwaway.cer" `
             -HarnessExe "$env:RUNNER_TEMP\hosted_driver_load_net.exe" `
+            -PlCliExe "$env:RUNNER_TEMP\sdk-vnet-build\pl-cli.exe" `
+            -VnetUdpTestExe "$env:RUNNER_TEMP\test_pl_vnet_udp_sdk.exe" `
             -ReportDir "$env:RUNNER_TEMP\hosted-vnet-reports" `
             -RequireHelloOk
       - uses: actions/upload-artifact@v4
