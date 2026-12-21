@@ -2940,6 +2940,286 @@ static bool run_vnet_complete_suite(const DriverSpec& spec,
     return true;
 }
 
+static int cmd_vnet_bridge(const DriverSpec& spec, DWORD durationMs, const wchar_t* stopFile) {
+    static const uint8_t kGuestMac[6] = {0x02u, 0x50u, 0x4Cu, 0x00u, 0x00u, 0x01u};
+    static const uint8_t kPeerMac[6]  = {0x02u, 0x50u, 0x4Cu, 0x00u, 0x00u, 0xFEu};
+    static const uint8_t kGuestIp[4]  = {192u, 0u, 2u, 2u}; /* RFC 5737 TEST-NET-1 */
+    static const uint8_t kPeerIp[4]   = {192u, 0u, 2u, 1u};
+    static const uint16_t kPeerPort   = 19101u;
+
+    HDEVINFO hInfo = INVALID_HANDLE_VALUE;
+    SP_DEVINFO_DATA did{};
+    std::wstring instIdW;
+    if (!find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW)) {
+        std::fwprintf(stderr, L"vnet-bridge: devnode not found\n");
+        return 1;
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+
+    std::wstring ctlPath = spec.ctlFallbackPath ? std::wstring(spec.ctlFallbackPath) : std::wstring();
+    if (ctlPath.empty() && spec.ctlIfaceGuid) {
+        ctlPath = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+    }
+    if (ctlPath.empty()) {
+        std::fwprintf(stderr, L"vnet-bridge: control path not found\n");
+        return 1;
+    }
+
+    HANDLE hCtl = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 40 && hCtl == INVALID_HANDLE_VALUE; ++i) {
+        hCtl = CreateFileW(ctlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, nullptr);
+        if (hCtl == INVALID_HANDLE_VALUE) Sleep(200);
+    }
+    if (hCtl == INVALID_HANDLE_VALUE) {
+        std::fwprintf(stderr, L"vnet-bridge: open failed err=%lu\n", GetLastError());
+        return 1;
+    }
+
+    uint64_t nextReq = 1u;
+    PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                      PL_CONTRACT_MAX_PAYLOAD, spec.expectedFidelity,
+                      PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+    uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+    pl_hello_encode(&hp, hBody, sizeof(hBody));
+    PlContractHeader hResp{};
+    DWORD err = 0;
+    if (!send_contract_frame_ex(hCtl, true, 10u, PL_FAMILY_CONTROL, PL_OP_HELLO, nextReq++,
+                                hBody, sizeof(hBody), &hResp, nullptr, &err)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-bridge: HELLO failed err=%lu\n", err);
+        return 1;
+    }
+
+    uint8_t linkUp[12]{};
+    linkUp[0] = 1u;
+    pl_le32_write(linkUp + 4u, 1500u);
+    pl_le32_write(linkUp + 8u, 1000u);
+    if (!send_contract_frame_ex(hCtl, true, 10u, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, nextReq++,
+                                linkUp, sizeof(linkUp), &hResp, nullptr, &err)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-bridge: SET_LINK_STATE up failed err=%lu\n", err);
+        return 1;
+    }
+
+    NET_LUID luid{};
+    NET_IFINDEX ifIdx = 0;
+    if (!vnet_find_luid_by_mac(kGuestMac, &luid, &ifIdx, 15000)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-bridge: adapter LUID not found\n");
+        return 1;
+    }
+    bool ipIfReady = false;
+    const ULONGLONG ipIfDeadline = GetTickCount64() + 15000u;
+    do {
+        MIB_IPINTERFACE_ROW ipIf{};
+        InitializeIpInterfaceEntry(&ipIf);
+        ipIf.Family = AF_INET;
+        ipIf.InterfaceLuid = luid;
+        if (GetIpInterfaceEntry(&ipIf) == NO_ERROR) {
+            ipIfReady = true;
+            break;
+        }
+        Sleep(200);
+    } while (GetTickCount64() < ipIfDeadline);
+    if (!ipIfReady) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-bridge: IPv4 interface not bound\n");
+        return 1;
+    }
+
+    std::string isoErr;
+    if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-bridge: pre-IP isolation check failed: %hs\n", isoErr.c_str());
+        return 1;
+    }
+
+    bool ipAdded = false;
+    bool arpAdded = false;
+    MIB_UNICASTIPADDRESS_ROW ipRow{};
+    MIB_IPNET_ROW2 arpRow{};
+    auto cleanup = [&]() {
+        if (arpAdded) {
+            (void)DeleteIpNetEntry2(&arpRow);
+            arpAdded = false;
+        }
+        if (ipAdded) {
+            (void)DeleteUnicastIpAddressEntry(&ipRow);
+            ipAdded = false;
+        }
+        CloseHandle(hCtl);
+    };
+
+    InitializeUnicastIpAddressEntry(&ipRow);
+    ipRow.InterfaceLuid = luid;
+    ipRow.Address.Ipv4.sin_family = AF_INET;
+    std::memcpy(&ipRow.Address.Ipv4.sin_addr, kGuestIp, 4u);
+    ipRow.OnLinkPrefixLength = 24u;
+    ipRow.DadState = IpDadStatePreferred;
+    ipRow.SkipAsSource = TRUE;
+    (void)DeleteUnicastIpAddressEntry(&ipRow);
+    DWORD ipRc = ERROR_NOT_FOUND;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        ipRc = CreateUnicastIpAddressEntry(&ipRow);
+        if (ipRc != ERROR_NOT_FOUND) break;
+        Sleep(200);
+    }
+    if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-bridge: CreateUnicastIpAddressEntry failed err=%lu\n", ipRc);
+        return 1;
+    }
+    ipAdded = true;
+
+    for (int i = 0; i < 30; ++i) {
+        MIB_UNICASTIPADDRESS_ROW q = ipRow;
+        if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
+            break;
+        }
+        Sleep(100);
+    }
+
+    std::memset(&arpRow, 0, sizeof(arpRow));
+    arpRow.InterfaceLuid = luid;
+    arpRow.Address.Ipv4.sin_family = AF_INET;
+    std::memcpy(&arpRow.Address.Ipv4.sin_addr, kPeerIp, 4u);
+    std::memcpy(arpRow.PhysicalAddress, kPeerMac, 6u);
+    arpRow.PhysicalAddressLength = 6u;
+    arpRow.State = NlnsPermanent;
+    arpRow.IsRouter = FALSE;
+    arpRow.IsUnreachable = FALSE;
+    (void)DeleteIpNetEntry2(&arpRow);
+    DWORD arpRc = ERROR_NOT_FOUND;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+        arpRc = CreateIpNetEntry2(&arpRow);
+        if (arpRc != ERROR_NOT_FOUND) break;
+        Sleep(200);
+    }
+    if (arpRc != NO_ERROR && arpRc != ERROR_OBJECT_ALREADY_EXISTS) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-bridge: CreateIpNetEntry2 failed err=%lu\n", arpRc);
+        return 1;
+    }
+    arpAdded = true;
+
+    if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-bridge: post-IP isolation check failed: %hs\n", isoErr.c_str());
+        return 1;
+    }
+
+    /* Drain stale background OS TX frames and events before advertising ready */
+    for (int d = 0; d < 64; ++d) {
+        PlContractHeader dr{};
+        std::vector<uint8_t> dp;
+        DWORD derr = 0;
+        if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq++,
+                                     nullptr, 0u, &dr, &dp, &derr) || dp.empty()) {
+            break;
+        }
+    }
+    for (int d = 0; d < 64; ++d) {
+        uint8_t evOut[128]{};
+        DWORD evBr = 0, evErr = 0;
+        if (!send_ioctl_sync_ov(hCtl, IOCTL_PL_POLL_EVENT, nullptr, 0, evOut, sizeof(evOut), &evBr, &evErr, 10u)) {
+            break;
+        }
+    }
+
+    std::printf("VNET_BRIDGE_READY IFINDEX=%lu GUEST_IP=192.0.2.2 PEER_IP=192.0.2.1 PEER_PORT=%u\n",
+                static_cast<unsigned long>(ifIdx), static_cast<unsigned>(kPeerPort));
+    std::fflush(stdout);
+
+    uint64_t echoedCount = 0u;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationMs);
+    while (GetTickCount64() < deadline) {
+        if (stopFile && *stopFile && GetFileAttributesW(stopFile) != INVALID_FILE_ATTRIBUTES) {
+            break;
+        }
+        bool gotAny = false;
+        for (int burst = 0; burst < 16; ++burst) {
+            PlContractHeader tr{};
+            std::vector<uint8_t> frame;
+            DWORD terr = 0;
+            if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq++,
+                                         nullptr, 0u, &tr, &frame, &terr) || frame.empty()) {
+                break;
+            }
+            gotAny = true;
+            if (frame.size() < 14u + 20u + 8u) continue;
+            if (std::memcmp(frame.data(), kPeerMac, 6u) != 0) continue;
+            if (frame[12] != 0x08u || frame[13] != 0x00u) continue;
+            const uint8_t* ip = frame.data() + 14u;
+            if ((ip[0] >> 4) != 4u) continue;
+            uint8_t ihl = static_cast<uint8_t>((ip[0] & 0x0Fu) * 4u);
+            if (ihl < 20u || ip[9] != 17u) continue;
+            if (frame.size() < 14u + static_cast<size_t>(ihl) + 8u) continue;
+            if (std::memcmp(ip + 12u, kGuestIp, 4u) != 0) continue;
+            if (std::memcmp(ip + 16u, kPeerIp, 4u) != 0) continue;
+            const uint8_t* udp = ip + ihl;
+            uint16_t srcPort = static_cast<uint16_t>((static_cast<uint16_t>(udp[0]) << 8) | udp[1]);
+            uint16_t dstPort = static_cast<uint16_t>((static_cast<uint16_t>(udp[2]) << 8) | udp[3]);
+            uint16_t udpLen = static_cast<uint16_t>((static_cast<uint16_t>(udp[4]) << 8) | udp[5]);
+            if (dstPort != kPeerPort || udpLen < 8u) continue;
+            size_t payloadLen = static_cast<size_t>(udpLen - 8u);
+            if (payloadLen > 1472u) continue;
+            if (frame.size() < 14u + static_cast<size_t>(ihl) + static_cast<size_t>(udpLen)) continue;
+
+            const uint16_t replyIpLen = static_cast<uint16_t>(20u + udpLen);
+            std::vector<uint8_t> rxFrame(14u + static_cast<size_t>(replyIpLen), 0u);
+            std::memcpy(rxFrame.data() + 0u, kGuestMac, 6u);
+            std::memcpy(rxFrame.data() + 6u, kPeerMac, 6u);
+            rxFrame[12] = 0x08u;
+            rxFrame[13] = 0x00u;
+
+            uint8_t* rip = rxFrame.data() + 14u;
+            rip[0] = 0x45u;
+            rip[2] = static_cast<uint8_t>(replyIpLen >> 8);
+            rip[3] = static_cast<uint8_t>(replyIpLen & 0xFFu);
+            rip[4] = static_cast<uint8_t>((echoedCount >> 8) & 0xFFu);
+            rip[5] = static_cast<uint8_t>(echoedCount & 0xFFu);
+            rip[8] = 64u;
+            rip[9] = 17u;
+            std::memcpy(rip + 12u, kPeerIp, 4u);
+            std::memcpy(rip + 16u, kGuestIp, 4u);
+            uint16_t ipCsum = vnet_inet_checksum(rip, 20u);
+            rip[10] = static_cast<uint8_t>(ipCsum >> 8);
+            rip[11] = static_cast<uint8_t>(ipCsum & 0xFFu);
+
+            uint8_t* rudp = rip + 20u;
+            rudp[0] = static_cast<uint8_t>(kPeerPort >> 8);
+            rudp[1] = static_cast<uint8_t>(kPeerPort & 0xFFu);
+            rudp[2] = static_cast<uint8_t>(srcPort >> 8);
+            rudp[3] = static_cast<uint8_t>(srcPort & 0xFFu);
+            rudp[4] = static_cast<uint8_t>(udpLen >> 8);
+            rudp[5] = static_cast<uint8_t>(udpLen & 0xFFu);
+            if (payloadLen > 0u) {
+                std::memcpy(rudp + 8u, udp + 8u, payloadLen);
+            }
+            uint16_t udpCsum = vnet_udp_checksum(kPeerIp, kGuestIp, rudp, udpLen);
+            rudp[6] = static_cast<uint8_t>(udpCsum >> 8);
+            rudp[7] = static_cast<uint8_t>(udpCsum & 0xFFu);
+
+            PlContractHeader rr{};
+            DWORD rerr = 0;
+            if (send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_RX, nextReq++,
+                                        rxFrame.data(), rxFrame.size(), &rr, nullptr, &rerr)) {
+                ++echoedCount;
+            }
+        }
+        if (!gotAny) {
+            Sleep(2);
+        }
+    }
+
+    cleanup();
+    std::printf("VNET_BRIDGE_DONE echoed=%llu\n", static_cast<unsigned long long>(echoedCount));
+    std::fflush(stdout);
+    return 0;
+}
+
 static bool send_contract_frame_dev(HANDLE h,
                                     uint64_t sessionId,
                                     uint64_t deviceId,
@@ -4532,6 +4812,7 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* infPath = nullptr;
     const wchar_t* compatId = nullptr;
     const wchar_t* riTriggerFile = nullptr;
+    const wchar_t* stopFile = nullptr;
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
@@ -4546,7 +4827,8 @@ int wmain(int argc, wchar_t** argv) {
             iequals_w(argv[i], L"--test-only") ||
             iequals_w(argv[i], L"--remove") ||
             iequals_w(argv[i], L"--vserial-bridge") ||
-            iequals_w(argv[i], L"--vserial-nullmodem")) {
+            iequals_w(argv[i], L"--vserial-nullmodem") ||
+            iequals_w(argv[i], L"--vnet-bridge")) {
             mode = argv[i];
         } else if (iequals_w(argv[i], L"--driver") && i + 1 < argc) {
             driverName = argv[++i];
@@ -4568,6 +4850,8 @@ int wmain(int argc, wchar_t** argv) {
             g_winUsbRig = argv[++i];
         } else if (iequals_w(argv[i], L"--ri-trigger-file") && i + 1 < argc) {
             riTriggerFile = argv[++i];
+        } else if (iequals_w(argv[i], L"--stop-file") && i + 1 < argc) {
+            stopFile = argv[++i];
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
             unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
             if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);
@@ -4603,6 +4887,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (iequals_w(mode, L"--vserial-nullmodem")) {
         return cmd_vserial_nullmodem(*spec, durationMs, riTriggerFile);
+    }
+    if (iequals_w(mode, L"--vnet-bridge")) {
+        return cmd_vnet_bridge(*spec, durationMs, stopFile);
     }
     return 2;
 }

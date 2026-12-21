@@ -16,6 +16,7 @@ param(
     [string]$ReportDir,
     [string]$PlCliExe = "",
     [string]$ModemTestExe = "",
+    [string]$VnetUdpTestExe = "",
     [string]$WinUsbTestExe = "",
     [string]$RunId = "unset",
     [string]$LabCommit = "unset",
@@ -68,6 +69,8 @@ $plCliSerialOk = $false
 $plCliSerialDetail = "not_run"
 $plVserialNullModemOk = $false
 $plVserialNullModemDetail = "not_run"
+$plVnetSdkUdpOk = $false
+$plVnetSdkUdpDetail = "not_run"
 $winUsbV4Ok = $false
 $winUsbV4Detail = "not_run"
 
@@ -512,6 +515,99 @@ try {
 
         End-Step "retest_and_query_verifier"
     }
+
+    if ($DriverName -eq "pl_vnet" -and $VnetUdpTestExe -and (Test-Path $VnetUdpTestExe) -and $PlCliExe -and (Test-Path $PlCliExe)) {
+        Begin-Step "vnet_sdk_udp_v3"
+        $vnetAd = $null
+        for ($vw = 0; $vw -lt 30 -and -not $vnetAd; $vw++) {
+            $vnetAd = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
+            if (-not $vnetAd) { Start-Sleep -Milliseconds 500 }
+        }
+        if (-not $vnetAd) { throw "pl_vnet adapter (02-50-4C-00-00-01) not found before SDK UDP test" }
+        $vnetOutFile = Join-Path $ReportDir "vnet-bridge-stdout.txt"
+        $vnetErrFile = Join-Path $ReportDir "vnet-bridge-stderr.txt"
+        $vnetStopFile = Join-Path $ReportDir "pl_vnet_bridge_stop.flag"
+        foreach ($vf in @($vnetOutFile, $vnetErrFile, $vnetStopFile)) {
+            if (Test-Path $vf) { Remove-Item -Force $vf -ErrorAction SilentlyContinue }
+        }
+        $vnetBridgeProc = $null
+        try {
+            $statsBefore = Get-NetAdapterStatistics -Name $vnetAd.Name
+            $vnetBridgeProc = Start-Process -FilePath $HarnessExe -ArgumentList "--vnet-bridge --driver pl_vnet --duration-ms 30000 --stop-file `"$vnetStopFile`"" -NoNewWindow -PassThru -RedirectStandardOutput $vnetOutFile -RedirectStandardError $vnetErrFile
+            [void]$vnetBridgeProc.Handle
+            $bridgeIfIdx = ""
+            for ($vi = 0; $vi -lt 150; $vi++) {
+                if (Test-Path $vnetOutFile) {
+                    $vtxt = Get-Content -Raw $vnetOutFile -ErrorAction SilentlyContinue
+                    if ($vtxt -match 'VNET_BRIDGE_READY IFINDEX=(\d+)') {
+                        $bridgeIfIdx = $Matches[1]
+                        break
+                    }
+                }
+                if ($vnetBridgeProc.HasExited) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (-not $bridgeIfIdx) {
+                $ve = if (Test-Path $vnetErrFile) { Get-Content -Raw $vnetErrFile -ErrorAction SilentlyContinue } else { "" }
+                throw "vnet-bridge did not become ready (stderr=$ve)"
+            }
+            Write-Host "vnet-bridge ready on ifIndex=$bridgeIfIdx"
+
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $udpOut = (& $VnetUdpTestExe --ifindex $bridgeIfIdx --guest-ip 192.0.2.2 --peer-ip 192.0.2.1 --peer-port 19101 2>&1 | Out-String)
+                $udpRc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            $global:LASTEXITCODE = 0
+            Write-Host "VNET_SDK_UDP_RC=$udpRc out=$($udpOut.Trim())"
+            if ($udpRc -ne 0 -or $udpOut -notmatch 'SDK_PL_VNET_UDP_V3_OK') {
+                throw "test_pl_vnet_udp_sdk failed (rc=$udpRc): $($udpOut.Trim())"
+            }
+
+            $cliUdpOut = (& $PlCliExe --json --timeout 3000 send "udp:192.0.2.1:19101?local_bind=192.0.2.2" "PL-CLI-VNET-UDP-OK" 2>&1 | Out-String)
+            $cliUdpRc = $LASTEXITCODE
+            Write-Host "VNET_PL_CLI_UDP_RC=$cliUdpRc out=$($cliUdpOut.Trim())"
+            if ($cliUdpRc -ne 0) {
+                throw "pl-cli UDP send over pl_vnet failed (rc=$cliUdpRc): $($cliUdpOut.Trim())"
+            }
+            $cliUdpObj = $cliUdpOut.Trim() | ConvertFrom-Json
+            if ($cliUdpObj.ok -ne $true -or $cliUdpObj.reply -ne "PL-CLI-VNET-UDP-OK") {
+                throw "pl-cli UDP reply mismatch over pl_vnet: $($cliUdpOut.Trim())"
+            }
+
+            Start-Sleep -Milliseconds 150
+            $statsAfter = Get-NetAdapterStatistics -Name $vnetAd.Name
+            $txPktDelta = [int64]$statsAfter.SentUnicastPackets - [int64]$statsBefore.SentUnicastPackets
+            $rxPktDelta = [int64]$statsAfter.ReceivedUnicastPackets - [int64]$statsBefore.ReceivedUnicastPackets
+            $txByteDelta = [int64]$statsAfter.SentBytes - [int64]$statsBefore.SentBytes
+            $rxByteDelta = [int64]$statsAfter.ReceivedBytes - [int64]$statsBefore.ReceivedBytes
+            Write-Host "VNET_ADAPTER_STATS_OK sent_pkts_delta=$txPktDelta recv_pkts_delta=$rxPktDelta sent_bytes_delta=$txByteDelta recv_bytes_delta=$rxByteDelta"
+            if ($txPktDelta -le 0 -or $rxPktDelta -le 0 -or $txByteDelta -le 0 -or $rxByteDelta -le 0) {
+                throw "Expected positive Get-NetAdapterStatistics deltas on pl_vnet: txPkt=$txPktDelta rxPkt=$rxPktDelta txByte=$txByteDelta rxByte=$rxByteDelta"
+            }
+
+            $plVnetSdkUdpOk = $true
+            $plVnetSdkUdpDetail = "ok_sdk_udp_4pkts_1816B_and_pl_cli_tx_pkts_delta=${txPktDelta}_rx_pkts_delta=${rxPktDelta}"
+            Set-Content -Path (Join-Path $ReportDir "vnet-sdk-udp.log") -Value ("IFINDEX=$bridgeIfIdx`r`n$($udpOut.Trim())`r`nPL_CLI=$($cliUdpOut.Trim())`r`nSTATS=sent_pkts:$txPktDelta recv_pkts:$rxPktDelta sent_bytes:$txByteDelta recv_bytes:$rxByteDelta`r`n") -Encoding UTF8
+        } catch {
+            $plVnetSdkUdpOk = $false
+            $plVnetSdkUdpDetail = $_.Exception.Message
+            Write-Host "VNET_SDK_UDP_ERROR: $plVnetSdkUdpDetail"
+        } finally {
+            if ($vnetBridgeProc -and -not $vnetBridgeProc.HasExited) {
+                try { Set-Content -Path $vnetStopFile -Value "stop" -Encoding ASCII -ErrorAction SilentlyContinue } catch {}
+                if (-not $vnetBridgeProc.WaitForExit(3000)) {
+                    try { Stop-Process -Id $vnetBridgeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    try { $vnetBridgeProc.WaitForExit(2000) | Out-Null } catch {}
+                }
+            }
+            if (Test-Path $vnetStopFile) { Remove-Item -Force $vnetStopFile -ErrorAction SilentlyContinue }
+        }
+        End-Step "vnet_sdk_udp_v3"
+    }
 }
 finally {
     Begin-Step "remove_devnode"
@@ -646,6 +742,8 @@ $report = [PSCustomObject]@{
     pl_cli_serial_detail            = $plCliSerialDetail
     pl_vserial_nullmodem_ok         = $plVserialNullModemOk
     pl_vserial_nullmodem_detail     = $plVserialNullModemDetail
+    pl_vnet_sdk_udp_ok              = $plVnetSdkUdpOk
+    pl_vnet_sdk_udp_detail          = $plVnetSdkUdpDetail
     winusb_v4_ok                    = $winUsbV4Ok
     winusb_v4_detail                = $winUsbV4Detail
     install_and_test                = $installObj
@@ -699,6 +797,9 @@ if ($DriverName -eq "pl_vserial" -and $PlCliExe -and -not $plCliSerialOk) {
 }
 if ($DriverName -eq "pl_vserial" -and $ModemTestExe -and -not $plVserialNullModemOk) {
     throw "Hosted load FAILED: pl_vserial null-modem SDK test failed ($plVserialNullModemDetail)"
+}
+if ($DriverName -eq "pl_vnet" -and $VnetUdpTestExe -and -not $plVnetSdkUdpOk) {
+    throw "Hosted load FAILED: pl_vnet SDK UDP test failed ($plVnetSdkUdpDetail)"
 }
 if ($DriverName -eq "pl_vusb" -and $WinUsbTestExe -and -not $winUsbV4Ok) {
     throw "Hosted load FAILED: pl_vusb SDK WinUSB V4 test failed ($winUsbV4Detail)"

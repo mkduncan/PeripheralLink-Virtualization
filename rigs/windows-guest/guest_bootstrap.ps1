@@ -1062,19 +1062,125 @@ try {
         $testExit = $testRes.ExitCode
         Set-Content -Path (Join-Path $resDir "test-under-dv.json") -Value $testOut.Trim() -Encoding UTF8
         Write-RigLog "hosted_driver_load --test-only exit=$testExit out=$($testOut.Trim())"
+        $plVnetSdkUdpOk = $false
+        $plVnetSdkUdpDetail = "not_applicable"
         if ($script:driverName -eq "pl_vnet") {
-            $vnetAd = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
-            if ($vnetAd) {
-                $vb = @(Get-NetAdapterBinding -Name $vnetAd.Name -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
-                $bh = @($vb | Where-Object { $_.ComponentID -match '^(ms_bridge|ms_macbridge|vms_pp|ms_implat)$' })
-                $ba = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*MAC Bridge*' -or $_.InterfaceDescription -like '*Network Bridge*' })
-                $fe = @(Get-NetIPInterface -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.Forwarding -eq 'Enabled' })
-                $dr = @(Get-NetRoute -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0" })
-                Write-RigLog ("pl_vnet isolation: name=$($vnetAd.Name) ifIndex=$($vnetAd.ifIndex) bindings=[$((@($vb.ComponentID)) -join ',')] bridgeHits=$($bh.Count) bridgeAdapters=$($ba.Count) fwdEnabled=$($fe.Count) defaultRoutes=$($dr.Count)")
-                if ($bh.Count -gt 0 -or $ba.Count -gt 0 -or $fe.Count -gt 0 -or $dr.Count -gt 0) {
-                    throw "pl_vnet isolation FAILED in guest: bridgeHits=$($bh.Count) bridgeAdapters=$($ba.Count) fwdEnabled=$($fe.Count) defaultRoutes=$($dr.Count)"
-                }
+            $vnetAd = $null
+            for ($vw = 0; $vw -lt 30 -and -not $vnetAd; $vw++) {
+                $vnetAd = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
+                if (-not $vnetAd) { Start-Sleep -Milliseconds 500 }
             }
+            if (-not $vnetAd) {
+                throw "pl_vnet adapter (02-50-4C-00-00-01) not found after --test-only"
+            }
+            $vb = @(Get-NetAdapterBinding -Name $vnetAd.Name -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
+            $bh = @($vb | Where-Object { $_.ComponentID -match '^(ms_bridge|ms_macbridge|vms_pp|ms_implat)$' })
+            $ba = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*MAC Bridge*' -or $_.InterfaceDescription -like '*Network Bridge*' })
+            $fe = @(Get-NetIPInterface -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.Forwarding -eq 'Enabled' })
+            $dr = @(Get-NetRoute -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0" })
+            Write-RigLog ("pl_vnet isolation: name=$($vnetAd.Name) ifIndex=$($vnetAd.ifIndex) bindings=[$((@($vb.ComponentID)) -join ',')] bridgeHits=$($bh.Count) bridgeAdapters=$($ba.Count) fwdEnabled=$($fe.Count) defaultRoutes=$($dr.Count)")
+            if ($bh.Count -gt 0 -or $ba.Count -gt 0 -or $fe.Count -gt 0 -or $dr.Count -gt 0) {
+                throw "pl_vnet isolation FAILED in guest: bridgeHits=$($bh.Count) bridgeAdapters=$($ba.Count) fwdEnabled=$($fe.Count) defaultRoutes=$($dr.Count)"
+            }
+
+            $vnetUdpExe = "C:\pl_tools\test_pl_vnet_udp_sdk.exe"
+            $plCliExe = "C:\pl_tools\pl-cli.exe"
+            if (-not (Test-Path $vnetUdpExe)) { throw "missing $vnetUdpExe" }
+            if (-not (Test-Path $plCliExe)) { throw "missing $plCliExe" }
+
+            Begin-Step "stage3_vnet_sdk_udp_v3"
+            $vnetOutFile = Join-Path $resDir "vnet-bridge-stdout.txt"
+            $vnetErrFile = Join-Path $resDir "vnet-bridge-stderr.txt"
+            $vnetStopFile = Join-Path $env:TEMP "pl_vnet_bridge_stop.flag"
+            foreach ($vf in @($vnetOutFile, $vnetErrFile, $vnetStopFile)) {
+                if (Test-Path $vf) { Remove-Item -Force $vf -ErrorAction SilentlyContinue }
+            }
+            $vnetBridgeProc = $null
+            try {
+                $statsBefore = Get-NetAdapterStatistics -Name $vnetAd.Name
+                $vnetBridgeProc = Start-Process -FilePath $testExe -ArgumentList "--vnet-bridge --driver pl_vnet --duration-ms 30000 --stop-file `"$vnetStopFile`"" -NoNewWindow -PassThru -RedirectStandardOutput $vnetOutFile -RedirectStandardError $vnetErrFile
+                [void]$vnetBridgeProc.Handle
+                $bridgeIfIdx = ""
+                for ($vi = 0; $vi -lt 150; $vi++) {
+                    if (Test-Path $vnetOutFile) {
+                        $vtxt = Get-Content -Raw $vnetOutFile -ErrorAction SilentlyContinue
+                        if ($vtxt -match 'VNET_BRIDGE_READY IFINDEX=(\d+)') {
+                            $bridgeIfIdx = $Matches[1]
+                            break
+                        }
+                    }
+                    if ($vnetBridgeProc.HasExited) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                if (-not $bridgeIfIdx) {
+                    $ve = if (Test-Path $vnetErrFile) { Get-Content -Raw $vnetErrFile -ErrorAction SilentlyContinue } else { "" }
+                    throw "vnet-bridge did not become ready (stderr=$ve)"
+                }
+                Write-RigLog "vnet-bridge ready on ifIndex=$bridgeIfIdx"
+
+                $udpRes = Invoke-Native $vnetUdpExe @("--ifindex", $bridgeIfIdx, "--guest-ip", "192.0.2.2", "--peer-ip", "192.0.2.1", "--peer-port", "19101")
+                Write-RigLog "VNET_SDK_UDP_RC=$($udpRes.ExitCode) out=$($udpRes.Output.Trim() -replace '\r?\n', ' | ')"
+                if ($udpRes.ExitCode -ne 0 -or $udpRes.Output -notmatch 'SDK_PL_VNET_UDP_V3_OK') {
+                    throw "test_pl_vnet_udp_sdk failed (rc=$($udpRes.ExitCode)): $($udpRes.Output.Trim())"
+                }
+
+                $cliUdpRes = Invoke-Native $plCliExe @("--json", "--timeout", "3000", "send", "udp:192.0.2.1:19101?local_bind=192.0.2.2", "PL-CLI-VNET-UDP-OK")
+                Write-RigLog "VNET_PL_CLI_UDP_RC=$($cliUdpRes.ExitCode) out=$($cliUdpRes.Output.Trim() -replace '\r?\n', ' ')"
+                if ($cliUdpRes.ExitCode -ne 0) {
+                    throw "pl-cli UDP send over pl_vnet failed (rc=$($cliUdpRes.ExitCode)): $($cliUdpRes.Output.Trim())"
+                }
+                $cliUdpObj = $cliUdpRes.Output.Trim() | ConvertFrom-Json
+                if ($cliUdpObj.ok -ne $true -or $cliUdpObj.reply -ne "PL-CLI-VNET-UDP-OK") {
+                    throw "pl-cli UDP reply mismatch over pl_vnet: $($cliUdpRes.Output.Trim())"
+                }
+
+                Start-Sleep -Milliseconds 150
+                $statsAfter = Get-NetAdapterStatistics -Name $vnetAd.Name
+                $txPktDelta = [int64]$statsAfter.SentUnicastPackets - [int64]$statsBefore.SentUnicastPackets
+                $rxPktDelta = [int64]$statsAfter.ReceivedUnicastPackets - [int64]$statsBefore.ReceivedUnicastPackets
+                $txByteDelta = [int64]$statsAfter.SentBytes - [int64]$statsBefore.SentBytes
+                $rxByteDelta = [int64]$statsAfter.ReceivedBytes - [int64]$statsBefore.ReceivedBytes
+                Write-RigLog "VNET_ADAPTER_STATS_OK sent_pkts_delta=$txPktDelta recv_pkts_delta=$rxPktDelta sent_bytes_delta=$txByteDelta recv_bytes_delta=$rxByteDelta"
+                if ($txPktDelta -le 0 -or $rxPktDelta -le 0 -or $txByteDelta -le 0 -or $rxByteDelta -le 0) {
+                    throw "Expected positive Get-NetAdapterStatistics deltas on pl_vnet: txPkt=$txPktDelta rxPkt=$rxPktDelta txByte=$txByteDelta rxByte=$rxByteDelta"
+                }
+
+                Set-Content -Path $vnetStopFile -Value "stop" -Encoding ASCII
+                if (-not $vnetBridgeProc.WaitForExit(5000)) {
+                    try { Stop-Process -Id $vnetBridgeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                    try { $vnetBridgeProc.WaitForExit(3000) | Out-Null } catch {}
+                }
+                if (Test-Path $vnetOutFile) {
+                    Write-RigLog ("VNET_BRIDGE_STDOUT: " + ((Get-Content -Raw $vnetOutFile) -replace '\r?\n', ' | '))
+                }
+
+                $vb2 = @(Get-NetAdapterBinding -Name $vnetAd.Name -ErrorAction SilentlyContinue | Where-Object { $_.Enabled })
+                $bh2 = @($vb2 | Where-Object { $_.ComponentID -match '^(ms_bridge|ms_macbridge|vms_pp|ms_implat)$' })
+                $ba2 = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*MAC Bridge*' -or $_.InterfaceDescription -like '*Network Bridge*' })
+                $fe2 = @(Get-NetIPInterface -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.Forwarding -eq 'Enabled' })
+                $dr2 = @(Get-NetRoute -InterfaceIndex $vnetAd.ifIndex -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq "0.0.0.0/0" -or $_.DestinationPrefix -eq "::/0" })
+                if ($bh2.Count -gt 0 -or $ba2.Count -gt 0 -or $fe2.Count -gt 0 -or $dr2.Count -gt 0) {
+                    throw "pl_vnet post-UDP isolation FAILED: bridgeHits=$($bh2.Count) bridgeAdapters=$($ba2.Count) fwdEnabled=$($fe2.Count) defaultRoutes=$($dr2.Count)"
+                }
+
+                $plVnetSdkUdpOk = $true
+                $plVnetSdkUdpDetail = "ok_sdk_udp_4pkts_1816B_and_pl_cli_tx_pkts_delta=${txPktDelta}_rx_pkts_delta=${rxPktDelta}"
+                Set-Content -Path (Join-Path $resDir "vnet-sdk-udp.log") -Value ("IFINDEX=$bridgeIfIdx`r`n$($udpRes.Output.Trim())`r`nPL_CLI=$($cliUdpRes.Output.Trim())`r`nSTATS=sent_pkts:$txPktDelta recv_pkts:$rxPktDelta sent_bytes:$txByteDelta recv_bytes:$rxByteDelta`r`n") -Encoding UTF8
+            } catch {
+                $plVnetSdkUdpOk = $false
+                $plVnetSdkUdpDetail = $_.Exception.Message
+                Write-RigLog "VNET_SDK_UDP_ERROR: $plVnetSdkUdpDetail"
+            } finally {
+                if ($vnetBridgeProc -and -not $vnetBridgeProc.HasExited) {
+                    try { Set-Content -Path $vnetStopFile -Value "stop" -Encoding ASCII -ErrorAction SilentlyContinue } catch {}
+                    if (-not $vnetBridgeProc.WaitForExit(3000)) {
+                        try { Stop-Process -Id $vnetBridgeProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                        try { $vnetBridgeProc.WaitForExit(2000) | Out-Null } catch {}
+                    }
+                }
+                if (Test-Path $vnetStopFile) { Remove-Item -Force $vnetStopFile -ErrorAction SilentlyContinue }
+            }
+            End-Step "stage3_vnet_sdk_udp_v3 ok=$plVnetSdkUdpOk"
         }
         if ($script:driverName -eq "pl_vusb" -and (Test-Path $winUsbTestExe)) {
             $winUsbLogPath = "$winUsbJsonPath.log"
@@ -1366,12 +1472,13 @@ try {
             Write-RigLog "VUSB_COMP_FAIL_GATE clean=$vusbCompFailClean trace_hits=$($traceHits.Count) inst_ok=$instCompOk test_ok=$testCompOk"
         }
         $winUsbGate = if ($script:driverName -eq "pl_vusb" -and $winUsbV4Detail -ne "not_applicable") { $winUsbV4Ok -and $vusbCompFailClean } else { $vusbCompFailClean }
+        $vnetUdpGate = if ($script:driverName -eq "pl_vnet") { $plVnetSdkUdpOk } else { $true }
         $vserialGate = if ($script:isUmdf) { $plCliSerialOk } else { $true }
 
         if ($script:isUmdf) {
             $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk -and $vserialGate
         } else {
-            $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk -and $winUsbGate
+            $overallPass = (-not $bugcheckDetected) -and $testSigningOn -and $wdfReadbackOk -and $certRemovedRoot -and $certRemovedTrustedPublisher -and $verifierDriverLoaded -and $postParsed.flags_nonzero -and $verifierCleanUnload -and $testUnderDvOk -and $removeUnderDvOk -and $winUsbGate -and $vnetUdpGate
         }
 
         $summary = [PSCustomObject]@{
@@ -1381,6 +1488,8 @@ try {
             umdf_restarted_for_verifier     = $umdfRestartedForVerifier
             pl_cli_serial_ok                = $plCliSerialOk
             pl_cli_serial_detail            = $plCliSerialDetail
+            pl_vnet_sdk_udp_ok              = $plVnetSdkUdpOk
+            pl_vnet_sdk_udp_detail          = $plVnetSdkUdpDetail
             winusb_v4_ok                    = $winUsbV4Ok
             winusb_v4_detail                = $winUsbV4Detail
             other_native_live_checked       = $otherNativeLiveChecked
