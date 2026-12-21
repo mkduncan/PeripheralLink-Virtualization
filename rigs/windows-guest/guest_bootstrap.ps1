@@ -1062,6 +1062,39 @@ try {
         $testExit = $testRes.ExitCode
         Set-Content -Path (Join-Path $resDir "test-under-dv.json") -Value $testOut.Trim() -Encoding UTF8
         Write-RigLog "hosted_driver_load --test-only exit=$testExit out=$($testOut.Trim())"
+        $wmTrials = 0
+        $wmPassed = 0
+        $wmFailed = 0
+        $wmFirstErrors = @()
+        if ($script:driverName -eq "pl_vserial") {
+            Begin-Step "stage3_vserial_waitmask_1000"
+            $wmTrials = 1000
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                for ($t = 1; $t -le $wmTrials; $t++) {
+                    $global:LASTEXITCODE = 0
+                    $wmOut = & $testExe --vserial-waitmask-once --driver pl_vserial 2>&1
+                    $wmEc = $LASTEXITCODE
+                    if ($wmEc -eq 0) {
+                        $wmPassed++
+                    } else {
+                        $wmFailed++
+                        if ($wmFirstErrors.Count -lt 10) {
+                            $wmFirstErrors += "trial=$t ec=$wmEc out=$(($wmOut -join ' ').Trim())"
+                        }
+                    }
+                    if (($t % 250) -eq 0) {
+                        Write-RigLog "VSERIAL_WAITMASK_PROGRESS trial=$t/$wmTrials passed=$wmPassed failed=$wmFailed"
+                    }
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            Write-RigLog "VSERIAL_WAITMASK_1000_SUMMARY trials=$wmTrials passed=$wmPassed failed=$wmFailed"
+            foreach ($fe in $wmFirstErrors) { Write-RigLog "VSERIAL_WAITMASK_FAIL $fe" }
+            End-Step "stage3_vserial_waitmask_1000 passed=$wmPassed failed=$wmFailed"
+        }
         if ($script:driverName -eq "pl_vnet") {
             $vnetAd = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq "02-50-4C-00-00-01" } | Select-Object -First 1
             if ($vnetAd) {
@@ -1354,6 +1387,9 @@ try {
         try { $remObj = $remOut.Trim() | ConvertFrom-Json } catch {}
 
         $testUnderDvOk = ($testExit -eq 0) -and $testObj -and ($testObj.ok -eq $true)
+        if ($script:driverName -eq "pl_vserial") {
+            $testUnderDvOk = $testUnderDvOk -and ($wmFailed -eq 0) -and ($wmPassed -eq $wmTrials)
+        }
         $removeUnderDvOk = ($remExit -eq 0) -and $remObj -and ($remObj.ok -eq $true)
         $verifierDriverLoaded = if ($script:isUmdf) { $false } else { $postParsed.driver_listed -and ($postParsed.load_count -ge 1) }
         $verifierCleanUnload = if ($script:isUmdf) { $serviceStoppedAfterRem } else { $serviceStoppedAfterRem -and ((-not $postParsed.summary_nonzero) -or ($unloadedParsed.unload_count -ge 1)) }
@@ -1381,6 +1417,10 @@ try {
             umdf_restarted_for_verifier     = $umdfRestartedForVerifier
             pl_cli_serial_ok                = $plCliSerialOk
             pl_cli_serial_detail            = $plCliSerialDetail
+            waitmask_trials                 = $wmTrials
+            waitmask_passed                 = $wmPassed
+            waitmask_failed                 = $wmFailed
+            waitmask_first_errors           = $wmFirstErrors
             winusb_v4_ok                    = $winUsbV4Ok
             winusb_v4_detail                = $winUsbV4Detail
             other_native_live_checked       = $otherNativeLiveChecked

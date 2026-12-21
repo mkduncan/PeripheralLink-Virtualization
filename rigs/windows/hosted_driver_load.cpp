@@ -4494,6 +4494,65 @@ static int cmd_bind_winusb_compat(const wchar_t* compatId, const wchar_t* infPat
     return 1;
 }
 
+static int cmd_vserial_waitmask_once(const DriverSpec& spec) {
+    std::wstring comName = get_devnode_port_name(spec.hwId);
+    if (comName.empty()) {
+        std::printf("missing_port_name_in_registry\n");
+        return 1;
+    }
+    std::wstring comWinPath = L"\\\\.\\" + comName;
+    HANDLE hCom = CreateFileW(comWinPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hCom == INVALID_HANDLE_VALUE) {
+        std::printf("open_com_failed_%s_err=%lu\n",
+                    utf8_from_wide(comName.c_str()).c_str(),
+                    static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+    DWORD br = 0, err = 0, wbr = 0;
+    ULONG mask = SERIAL_EV_RXCHAR | SERIAL_EV_CTS | SERIAL_EV_ERR;
+    if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &mask, sizeof(mask), nullptr, 0, &br, &err)) {
+        CloseHandle(hCom);
+        std::printf("set_wait_mask_initial_failed_err=%lu\n", static_cast<unsigned long>(err));
+        return 1;
+    }
+    ULONG outEv = 0xDEADu;
+    OVERLAPPED ovW{};
+    ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ovW.hEvent) {
+        CloseHandle(hCom);
+        std::printf("create_event_failed_err=%lu\n", static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+    if (DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW) ||
+        GetLastError() != ERROR_IO_PENDING) {
+        DWORD le = GetLastError();
+        CloseHandle(ovW.hEvent);
+        CloseHandle(hCom);
+        std::printf("wait_on_mask_2_did_not_pend_err=%lu\n", static_cast<unsigned long>(le));
+        return 1;
+    }
+    ULONG newMask = 0u;
+    (void)send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &err);
+    bool woke = (WaitForSingleObject(ovW.hEvent, 2000u) == WAIT_OBJECT_0) &&
+                GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
+    DWORD wokeErr = woke ? 0u : GetLastError();
+    if (!woke) {
+        CancelIoEx(hCom, &ovW);
+        (void)GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
+    }
+    CloseHandle(ovW.hEvent);
+    CloseHandle(hCom);
+    if (!woke || outEv != 0u) {
+        std::printf("set_wait_mask_cancel_zero_failed=%lu_woke=%d_err=%lu\n",
+                    static_cast<unsigned long>(outEv),
+                    woke ? 1 : 0,
+                    static_cast<unsigned long>(wokeErr));
+        return 1;
+    }
+    return 0;
+}
+
 static int cmd_remove(const DriverSpec& spec) {
     trace_log(std::string("remove_enter:") + spec.name);
     int removedCount = 0;
@@ -4546,7 +4605,8 @@ int wmain(int argc, wchar_t** argv) {
             iequals_w(argv[i], L"--test-only") ||
             iequals_w(argv[i], L"--remove") ||
             iequals_w(argv[i], L"--vserial-bridge") ||
-            iequals_w(argv[i], L"--vserial-nullmodem")) {
+            iequals_w(argv[i], L"--vserial-nullmodem") ||
+            iequals_w(argv[i], L"--vserial-waitmask-once")) {
             mode = argv[i];
         } else if (iequals_w(argv[i], L"--driver") && i + 1 < argc) {
             driverName = argv[++i];
@@ -4603,6 +4663,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (iequals_w(mode, L"--vserial-nullmodem")) {
         return cmd_vserial_nullmodem(*spec, durationMs, riTriggerFile);
+    }
+    if (iequals_w(mode, L"--vserial-waitmask-once")) {
+        return cmd_vserial_waitmask_once(*spec);
     }
     return 2;
 }

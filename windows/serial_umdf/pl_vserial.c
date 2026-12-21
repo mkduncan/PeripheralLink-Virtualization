@@ -2638,7 +2638,7 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
      * ctx->Lock without blocking and forwards pended read/write/wait/poll
      * requests to the manual queues, immediately releasing this queue.
      */
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&defQCfg, WdfIoQueueDispatchSequential);
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&defQCfg, WdfIoQueueDispatchParallel);
     defQCfg.PowerManaged = WdfFalse;
     defQCfg.EvtIoDeviceControl = EvtIoDeviceControl;
     defQCfg.EvtIoRead = EvtIoRead;
