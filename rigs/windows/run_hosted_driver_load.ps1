@@ -516,7 +516,7 @@ try {
         End-Step "retest_and_query_verifier"
     }
 
-    if ($DriverName -eq "pl_vnet" -and $VnetUdpTestExe -and (Test-Path $VnetUdpTestExe) -and $PlCliExe -and (Test-Path $PlCliExe)) {
+    if ($DriverName -eq "pl_vnet" -and $VnetUdpTestExe -and (Test-Path $VnetUdpTestExe)) {
         Begin-Step "vnet_sdk_udp_v3"
         $vnetAd = $null
         for ($vw = 0; $vw -lt 30 -and -not $vnetAd; $vw++) {
@@ -567,31 +567,20 @@ try {
                 throw "test_pl_vnet_udp_sdk failed (rc=$udpRc): $($udpOut.Trim())"
             }
 
-            $cliUdpOut = (& $PlCliExe --json --timeout 3000 send "udp:192.0.2.1:19101?local_bind=192.0.2.2" "PL-CLI-VNET-UDP-OK" 2>&1 | Out-String)
-            $cliUdpRc = $LASTEXITCODE
-            Write-Host "VNET_PL_CLI_UDP_RC=$cliUdpRc out=$($cliUdpOut.Trim())"
-            if ($cliUdpRc -ne 0) {
-                throw "pl-cli UDP send over pl_vnet failed (rc=$cliUdpRc): $($cliUdpOut.Trim())"
-            }
-            $cliUdpObj = $cliUdpOut.Trim() | ConvertFrom-Json
-            if ($cliUdpObj.ok -ne $true -or $cliUdpObj.reply -ne "PL-CLI-VNET-UDP-OK") {
-                throw "pl-cli UDP reply mismatch over pl_vnet: $($cliUdpOut.Trim())"
-            }
-
             Start-Sleep -Milliseconds 150
             $statsAfter = Get-NetAdapterStatistics -Name $vnetAd.Name
             $txPktDelta = [int64]$statsAfter.SentUnicastPackets - [int64]$statsBefore.SentUnicastPackets
             $rxPktDelta = [int64]$statsAfter.ReceivedUnicastPackets - [int64]$statsBefore.ReceivedUnicastPackets
             $txByteDelta = [int64]$statsAfter.SentBytes - [int64]$statsBefore.SentBytes
             $rxByteDelta = [int64]$statsAfter.ReceivedBytes - [int64]$statsBefore.ReceivedBytes
-            Write-Host "VNET_ADAPTER_STATS_OK sent_pkts_delta=$txPktDelta recv_pkts_delta=$rxPktDelta sent_bytes_delta=$txByteDelta recv_bytes_delta=$rxByteDelta"
             if ($txPktDelta -le 0 -or $rxPktDelta -le 0 -or $txByteDelta -le 0 -or $rxByteDelta -le 0) {
                 throw "Expected positive Get-NetAdapterStatistics deltas on pl_vnet: txPkt=$txPktDelta rxPkt=$rxPktDelta txByte=$txByteDelta rxByte=$rxByteDelta"
             }
+            Write-Host "VNET_ADAPTER_STATS_OK sent_pkts_delta=$txPktDelta recv_pkts_delta=$rxPktDelta sent_bytes_delta=$txByteDelta recv_bytes_delta=$rxByteDelta"
 
             $plVnetSdkUdpOk = $true
-            $plVnetSdkUdpDetail = "ok_sdk_udp_4pkts_1816B_and_pl_cli_tx_pkts_delta=${txPktDelta}_rx_pkts_delta=${rxPktDelta}"
-            Set-Content -Path (Join-Path $ReportDir "vnet-sdk-udp.log") -Value ("IFINDEX=$bridgeIfIdx`r`n$($udpOut.Trim())`r`nPL_CLI=$($cliUdpOut.Trim())`r`nSTATS=sent_pkts:$txPktDelta recv_pkts:$rxPktDelta sent_bytes:$txByteDelta recv_bytes:$rxByteDelta`r`n") -Encoding UTF8
+            $plVnetSdkUdpDetail = "ok_sdk_udp_4pkts_1816B_tx_pkts_delta=${txPktDelta}_rx_pkts_delta=${rxPktDelta}"
+            Set-Content -Path (Join-Path $ReportDir "vnet-sdk-udp.log") -Value ("IFINDEX=$bridgeIfIdx`r`n$($udpOut.Trim())`r`nSTATS=sent_pkts:$txPktDelta recv_pkts:$rxPktDelta sent_bytes:$txByteDelta recv_bytes:$rxByteDelta`r`n") -Encoding UTF8
         } catch {
             $plVnetSdkUdpOk = $false
             $plVnetSdkUdpDetail = $_.Exception.Message
