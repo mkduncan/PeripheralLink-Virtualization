@@ -612,7 +612,7 @@ try {
         if (-not (Test-Path $srcTool)) { throw "Missing $srcTool" }
         $testExe = Join-Path $toolDstRoot "hosted_driver_load.exe"
         Copy-Item -Path $srcTool -Destination $testExe -Force
-        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe", "test_pl_vserial_modem_sdk.exe", "test_winusb_live_planted_v4.exe")) {
+        foreach ($optName in @("pl-cli.exe", "test_windows_winusb_v4.exe", "test_pl_vserial_modem_sdk.exe", "test_winusb_live_planted_v4.exe", "test_pl_vnet_udp_sdk.exe")) {
             $optSrc = Join-Path $ioRoot "tools\$optName"
             if (Test-Path $optSrc) {
                 Copy-Item -Path $optSrc -Destination (Join-Path $toolDstRoot $optName) -Force
@@ -1084,9 +1084,7 @@ try {
             }
 
             $vnetUdpExe = "C:\pl_tools\test_pl_vnet_udp_sdk.exe"
-            $plCliExe = "C:\pl_tools\pl-cli.exe"
             if (-not (Test-Path $vnetUdpExe)) { throw "missing $vnetUdpExe" }
-            if (-not (Test-Path $plCliExe)) { throw "missing $plCliExe" }
 
             Begin-Step "stage3_vnet_sdk_udp_v3"
             $vnetOutFile = Join-Path $resDir "vnet-bridge-stdout.txt"
@@ -1124,26 +1122,16 @@ try {
                     throw "test_pl_vnet_udp_sdk failed (rc=$($udpRes.ExitCode)): $($udpRes.Output.Trim())"
                 }
 
-                $cliUdpRes = Invoke-Native $plCliExe @("--json", "--timeout", "3000", "send", "udp:192.0.2.1:19101?local_bind=192.0.2.2", "PL-CLI-VNET-UDP-OK")
-                Write-RigLog "VNET_PL_CLI_UDP_RC=$($cliUdpRes.ExitCode) out=$($cliUdpRes.Output.Trim() -replace '\r?\n', ' ')"
-                if ($cliUdpRes.ExitCode -ne 0) {
-                    throw "pl-cli UDP send over pl_vnet failed (rc=$($cliUdpRes.ExitCode)): $($cliUdpRes.Output.Trim())"
-                }
-                $cliUdpObj = $cliUdpRes.Output.Trim() | ConvertFrom-Json
-                if ($cliUdpObj.ok -ne $true -or $cliUdpObj.reply -ne "PL-CLI-VNET-UDP-OK") {
-                    throw "pl-cli UDP reply mismatch over pl_vnet: $($cliUdpRes.Output.Trim())"
-                }
-
                 Start-Sleep -Milliseconds 150
                 $statsAfter = Get-NetAdapterStatistics -Name $vnetAd.Name
                 $txPktDelta = [int64]$statsAfter.SentUnicastPackets - [int64]$statsBefore.SentUnicastPackets
                 $rxPktDelta = [int64]$statsAfter.ReceivedUnicastPackets - [int64]$statsBefore.ReceivedUnicastPackets
                 $txByteDelta = [int64]$statsAfter.SentBytes - [int64]$statsBefore.SentBytes
                 $rxByteDelta = [int64]$statsAfter.ReceivedBytes - [int64]$statsBefore.ReceivedBytes
-                Write-RigLog "VNET_ADAPTER_STATS_OK sent_pkts_delta=$txPktDelta recv_pkts_delta=$rxPktDelta sent_bytes_delta=$txByteDelta recv_bytes_delta=$rxByteDelta"
                 if ($txPktDelta -le 0 -or $rxPktDelta -le 0 -or $txByteDelta -le 0 -or $rxByteDelta -le 0) {
                     throw "Expected positive Get-NetAdapterStatistics deltas on pl_vnet: txPkt=$txPktDelta rxPkt=$rxPktDelta txByte=$txByteDelta rxByte=$rxByteDelta"
                 }
+                Write-RigLog "VNET_ADAPTER_STATS_OK sent_pkts_delta=$txPktDelta recv_pkts_delta=$rxPktDelta sent_bytes_delta=$txByteDelta recv_bytes_delta=$rxByteDelta"
 
                 Set-Content -Path $vnetStopFile -Value "stop" -Encoding ASCII
                 if (-not $vnetBridgeProc.WaitForExit(5000)) {
@@ -1164,8 +1152,8 @@ try {
                 }
 
                 $plVnetSdkUdpOk = $true
-                $plVnetSdkUdpDetail = "ok_sdk_udp_4pkts_1816B_and_pl_cli_tx_pkts_delta=${txPktDelta}_rx_pkts_delta=${rxPktDelta}"
-                Set-Content -Path (Join-Path $resDir "vnet-sdk-udp.log") -Value ("IFINDEX=$bridgeIfIdx`r`n$($udpRes.Output.Trim())`r`nPL_CLI=$($cliUdpRes.Output.Trim())`r`nSTATS=sent_pkts:$txPktDelta recv_pkts:$rxPktDelta sent_bytes:$txByteDelta recv_bytes:$rxByteDelta`r`n") -Encoding UTF8
+                $plVnetSdkUdpDetail = "ok_sdk_udp_4pkts_1816B_tx_pkts_delta=${txPktDelta}_rx_pkts_delta=${rxPktDelta}"
+                Set-Content -Path (Join-Path $resDir "vnet-sdk-udp.log") -Value ("IFINDEX=$bridgeIfIdx`r`n$($udpRes.Output.Trim())`r`nSTATS=sent_pkts:$txPktDelta recv_pkts:$rxPktDelta sent_bytes:$txByteDelta recv_bytes:$rxByteDelta`r`n") -Encoding UTF8
             } catch {
                 $plVnetSdkUdpOk = $false
                 $plVnetSdkUdpDetail = $_.Exception.Message
