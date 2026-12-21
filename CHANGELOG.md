@@ -4,10 +4,11 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-20
+## [0.5.1] - 2026-12-21
 
 ### Fixed
-- **Proven `pl_vserial` sequential-dispatch fix & restored no-pause test (`rigs/windows/hosted_driver_load.cpp`, `docs/VERIFICATION.md`):** Removed both `50` ms and `150` ms `WaitForSingleObject` settle pauses added in `fb398fb` (retaining `wokeErr` diagnostic detail). On never-merged 10-trial KVM repeat proof PRs running the identical no-pause test, `WdfIoQueueDispatchParallel` (PR #43, `78fc4bc`, `50673797201`) passed `9/10` and failed `1/10` (`Trial 8/10`, `156364763178`: `set_wait_mask_cancel_zero_failed=57005_woke=0_err=87`), while `WdfIoQueueDispatchSequential` (PR #44, `43f21fb`, `50674115680`) passed `10/10` (`0/10` failed).
+- **Restored no-pause `pl_vserial` wait-mask test (`rigs/windows/hosted_driver_load.cpp`, `docs/VERIFICATION.md`):** Removed both `50` ms and `150` ms `WaitForSingleObject` settle pauses added in `fb398fb` (retaining `wokeErr` diagnostic detail). On never-merged 10-trial KVM repeat PRs running the identical no-pause test, `WdfIoQueueDispatchParallel` (PR #43, `78fc4bc`, `50673797201`) passed `9/10` and failed `1/10` (`Trial 8/10`, `156364763178`: `set_wait_mask_cancel_zero_failed=57005_woke=0_err=87`), while `WdfIoQueueDispatchSequential` (PR #44, `43f21fb`, `50674115680`) passed `10/10` (`0/10` failed). One failure in 20 trials does not statistically distinguish the fix (Fisher p = 0.5), so these 10-trial runs are inconclusive and a 1,000-trial repeat proof is tracked separately.
+- **UTC publication-date gate, dynamic release-note counts & records (`scripts/check_release_notes.py`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`, `README.md`, `docs/VERIFICATION.md`):** Added `--expected-version` and `--expected-publish-date` (with self-tests) so `release.yml` fails when `CHANGELOG.md`'s date for the version being published differs from the UTC publication date (on tags and unpublished dry-runs). Derived `other_native_injected_checked` and `planted_v4_rejected` from `guest-summary.json` and removed typed 10-trial proof counts from `release.yml`. Added CI verification of published `v0.4.1` and `v0.5.0` release notes (`PUBLISHED_NOTES_CHECK_OK`). Updated `README.md` from `v0.4.1` (`78af612`) to `main` `b54a68a` and recorded PR #45 (including attempt 1 apt HTTP 403 rerun) and `b54a68a` runs in `docs/VERIFICATION.md`.
 - **Release-note WinUSB scope wording (`.github/workflows/release.yml`):** Clarified that the live non-`pl_vusb` WinUSB check runs in the Windows KVM guest rig only (not on both rigs), and recorded dated corrections appended to `v0.5.0` and `v0.4.1` GitHub release notes.
 
 ### Added
