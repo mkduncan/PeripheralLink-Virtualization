@@ -694,21 +694,46 @@ typedef enum PL_VSERIAL_TRACE_EVENT_ID {
     PL_VSERIAL_TRACE_DATA      = 5
 } PL_VSERIAL_TRACE_EVENT_ID;
 
+#define IOCTL_PL_VSERIAL_DUMP_TRACE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x8F0u, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define PL_VSERIAL_ORDER_RING_CAP 64u
+
+typedef struct _PL_VSERIAL_ORDER_REC {
+    int64_t  qpc;
+    uint32_t seq;
+    uint32_t pid;
+    uint32_t tid;
+    uint32_t stage;         /* 1=HOST_IN_CALLER_CTX, 2=DRV_SEQ_Q_ENTER, 3=DRV_SEQ_Q_EXIT */
+    uint32_t ioctl;
+    uint32_t in_mask;
+    uint32_t core_wait_mask;
+    uint32_t queued_waits;
+    int32_t  status;
+} PL_VSERIAL_ORDER_REC;
+
+typedef struct _PL_VSERIAL_ORDER_DUMP {
+    int64_t  qpc_freq;
+    uint32_t total_written;
+    uint32_t host_pid;
+    PL_VSERIAL_ORDER_REC records[PL_VSERIAL_ORDER_RING_CAP];
+} PL_VSERIAL_ORDER_DUMP;
+
 typedef struct _PL_VSERIAL_WDF_CTX {
-    WDFWAITLOCK         Lock;
-    WDFQUEUE            PollQueue;
-    WDFQUEUE            ReadQueue;
-    WDFQUEUE            WriteQueue;
-    WDFQUEUE            WaitMaskQueue;
-    WDFTIMER            IoTimer;
-    BOOLEAN             QueuesActive;
-    BOOLEAN             InD0;
-    BOOLEAN             HasSymbolicLink;
-    BOOLEAN             CreatedDevicemapEntry;
-    LONG                DataOpenCount;
-    WCHAR               ComPortName[32];
-    WCHAR               PdoName[256];
-    PlVSerialCoreState* Core;
+    WDFWAITLOCK          Lock;
+    WDFQUEUE             PollQueue;
+    WDFQUEUE             ReadQueue;
+    WDFQUEUE             WriteQueue;
+    WDFQUEUE             WaitMaskQueue;
+    WDFTIMER             IoTimer;
+    BOOLEAN              QueuesActive;
+    BOOLEAN              InD0;
+    BOOLEAN              HasSymbolicLink;
+    BOOLEAN              CreatedDevicemapEntry;
+    LONG                 DataOpenCount;
+    WCHAR                ComPortName[32];
+    WCHAR                PdoName[256];
+    PlVSerialCoreState*  Core;
+    volatile LONG        OrderTraceSeq;
+    PL_VSERIAL_ORDER_REC OrderTraceRing[PL_VSERIAL_ORDER_RING_CAP];
 } PL_VSERIAL_WDF_CTX, *PPL_VSERIAL_WDF_CTX;
 
 typedef struct _PL_VSERIAL_FILE_CTX {
@@ -754,6 +779,7 @@ static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl;
 static EVT_WDF_IO_QUEUE_IO_READ EvtIoRead;
 static EVT_WDF_IO_QUEUE_IO_WRITE EvtIoWrite;
 static EVT_WDF_TIMER EvtIoTimer;
+static EVT_WDF_IO_IN_CALLER_CONTEXT EvtIoInCallerContext;
 
 static VOID PlVSerialTraceEmit(USHORT EventId,
                                UCHAR Level,
@@ -780,6 +806,78 @@ static VOID PlVSerialTraceEmit(USHORT EventId,
     EventDataDescCreate(&data[4], &Code, sizeof(Code));
     EventDataDescCreate(&data[5], &Status, sizeof(Status));
     (void)EventWrite(g_PlVSerialEtwRegHandle, &desc, 6u, data);
+}
+
+static VOID PlVSerialRecordOrder(_In_ PPL_VSERIAL_WDF_CTX ctx,
+                                 uint32_t stage,
+                                 uint32_t ioctl,
+                                 uint32_t in_mask,
+                                 uint32_t core_wait_mask,
+                                 uint32_t queued_waits,
+                                 LONG status) {
+    LARGE_INTEGER qpc;
+    uint32_t pid = GetCurrentProcessId();
+    uint32_t tid = GetCurrentThreadId();
+    LONG s;
+    PL_VSERIAL_ORDER_REC* slot;
+
+    qpc.QuadPart = 0;
+    (void)QueryPerformanceCounter(&qpc);
+    s = InterlockedIncrement(&ctx->OrderTraceSeq);
+    slot = &ctx->OrderTraceRing[(uint32_t)(s - 1) % PL_VSERIAL_ORDER_RING_CAP];
+    slot->qpc = qpc.QuadPart;
+    slot->seq = (uint32_t)s;
+    slot->pid = pid;
+    slot->tid = tid;
+    slot->stage = stage;
+    slot->ioctl = ioctl;
+    slot->in_mask = in_mask;
+    slot->core_wait_mask = core_wait_mask;
+    slot->queued_waits = queued_waits;
+    slot->status = (int32_t)status;
+    PlVSerialTraceEmit(PL_VSERIAL_TRACE_IOCTL,
+                       4u,
+                       (uint64_t)stage,
+                       (uint64_t)(uint32_t)s,
+                       (uint64_t)tid,
+                       ioctl,
+                       (in_mask & 0xFFFFu) | ((core_wait_mask & 0xFFFFu) << 16),
+                       status);
+}
+
+_Use_decl_annotations_
+static VOID EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request) {
+    WDF_REQUEST_PARAMETERS params;
+    PPL_VSERIAL_WDF_CTX ctx = PlVSerialGetContext(Device);
+    NTSTATUS status;
+
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(Request, &params);
+    if (params.Type == WdfRequestTypeDeviceControl) {
+        ULONG ioctl = params.Parameters.DeviceIoControl.IoControlCode;
+        if (ioctl == IOCTL_SERIAL_WAIT_ON_MASK || ioctl == IOCTL_SERIAL_SET_WAIT_MASK) {
+            uint32_t inMask = 0u;
+            uint32_t coreMask = 0xFFFFFFFFu;
+            if (ioctl == IOCTL_SERIAL_SET_WAIT_MASK) {
+                inMask = 0xFFFFFFFFu;
+                if (params.Parameters.DeviceIoControl.InputBufferLength >= sizeof(ULONG)) {
+                    PULONG pMask = NULL;
+                    if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), (PVOID*)&pMask, NULL)) && pMask != NULL) {
+                        inMask = (uint32_t)(*pMask);
+                    }
+                }
+            }
+            if (ctx->Core != NULL) {
+                coreMask = ctx->Core->wait_mask;
+            }
+            PlVSerialRecordOrder(ctx, 1u, ioctl, inMask, coreMask, 0u, STATUS_SUCCESS);
+        }
+    }
+
+    status = WdfDeviceEnqueueRequest(Device, Request);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestCompleteWithInformation(Request, status, 0u);
+    }
 }
 
 static BOOLEAN PlVSerialIsControlFileName(_In_opt_ PCUNICODE_STRING Name) {
@@ -1630,6 +1728,22 @@ static VOID PlVSerialHandleControlIoctl(_In_ WDFDEVICE Device,
             }
         }
         PlVSerialTraceEmit(PL_VSERIAL_TRACE_IOCTL, 4u, sessId, cancelled, devId, gen, IOCTL_PL_CANCEL_ALL, status);
+    } else if (IoControlCode == IOCTL_PL_VSERIAL_DUMP_TRACE) {
+        PVOID outBuf = NULL;
+        size_t outLen = 0u;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(PL_VSERIAL_ORDER_DUMP), &outBuf, &outLen);
+        if (NT_SUCCESS(status) && outBuf != NULL && outLen >= sizeof(PL_VSERIAL_ORDER_DUMP)) {
+            PL_VSERIAL_ORDER_DUMP* dump = (PL_VSERIAL_ORDER_DUMP*)outBuf;
+            LARGE_INTEGER freq;
+            freq.QuadPart = 0;
+            (void)QueryPerformanceFrequency(&freq);
+            dump->qpc_freq = freq.QuadPart;
+            dump->total_written = (uint32_t)InterlockedCompareExchange(&ctx->OrderTraceSeq, 0, 0);
+            dump->host_pid = GetCurrentProcessId();
+            memcpy(dump->records, ctx->OrderTraceRing, sizeof(ctx->OrderTraceRing));
+            bytesReturned = sizeof(PL_VSERIAL_ORDER_DUMP);
+            status = STATUS_SUCCESS;
+        }
     }
 
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -1652,7 +1766,8 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 
     if (IoControlCode == IOCTL_PL_TRANSACT ||
         IoControlCode == IOCTL_PL_POLL_EVENT ||
-        IoControlCode == IOCTL_PL_CANCEL_ALL) {
+        IoControlCode == IOCTL_PL_CANCEL_ALL ||
+        IoControlCode == IOCTL_PL_VSERIAL_DUMP_TRACE) {
         PlVSerialHandleControlIoctl(device, ctx, Request, OutputBufferLength, InputBufferLength, IoControlCode);
         return;
     }
@@ -1843,12 +1958,22 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         }
         case IOCTL_SERIAL_SET_WAIT_MASK: {
             PULONG mask = NULL;
+            ULONG queuedWaits = 0u;
+            if (ctx->WaitMaskQueue != NULL) {
+                (void)WdfIoQueueGetState(ctx->WaitMaskQueue, &queuedWaits, NULL);
+            }
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), (PVOID*)&mask, NULL);
+            PlVSerialRecordOrder(ctx, 2u, IOCTL_SERIAL_SET_WAIT_MASK,
+                                 (NT_SUCCESS(status) && mask != NULL) ? (uint32_t)(*mask) : 0xFFFFFFFFu,
+                                 ctx->Core->wait_mask, queuedWaits, status);
             if (NT_SUCCESS(status)) {
                 ctx->Core->wait_mask = (*mask) & PL_SERIAL_EV_VALID_MASK;
                 ctx->Core->event_history_mask = 0u;
                 completeOldWaitZero = TRUE;
             }
+            PlVSerialRecordOrder(ctx, 3u, IOCTL_SERIAL_SET_WAIT_MASK,
+                                 (NT_SUCCESS(status) && mask != NULL) ? (uint32_t)(*mask) : 0xFFFFFFFFu,
+                                 ctx->Core->wait_mask, queuedWaits, status);
             break;
         }
         case IOCTL_SERIAL_GET_WAIT_MASK: {
@@ -1862,21 +1987,29 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         }
         case IOCTL_SERIAL_WAIT_ON_MASK: {
             PULONG outMask = NULL;
+            ULONG queuedWaits = 0u;
+            if (ctx->WaitMaskQueue != NULL) {
+                (void)WdfIoQueueGetState(ctx->WaitMaskQueue, &queuedWaits, NULL);
+            }
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID*)&outMask, NULL);
+            PlVSerialRecordOrder(ctx, 2u, IOCTL_SERIAL_WAIT_ON_MASK,
+                                 0u, ctx->Core->wait_mask, queuedWaits, status);
             if (NT_SUCCESS(status)) {
-                ULONG queuedWaits = 0u;
-                if (ctx->WaitMaskQueue != NULL) {
-                    (void)WdfIoQueueGetState(ctx->WaitMaskQueue, &queuedWaits, NULL);
-                }
                 if (ctx->Core->wait_mask == 0u || queuedWaits > 0u) {
                     status = STATUS_INVALID_PARAMETER;
+                    PlVSerialRecordOrder(ctx, 3u, IOCTL_SERIAL_WAIT_ON_MASK,
+                                         0u, ctx->Core->wait_mask, queuedWaits, status);
                 } else {
                     uint32_t hit = ctx->Core->event_history_mask & ctx->Core->wait_mask;
                     if (hit != 0u) {
                         ctx->Core->event_history_mask &= ~hit;
                         *outMask = hit;
                         bytesReturned = sizeof(ULONG);
+                        PlVSerialRecordOrder(ctx, 3u, IOCTL_SERIAL_WAIT_ON_MASK,
+                                             hit, ctx->Core->wait_mask, queuedWaits, status);
                     } else if (ctx->QueuesActive && ctx->WaitMaskQueue != NULL) {
+                        PlVSerialRecordOrder(ctx, 3u, IOCTL_SERIAL_WAIT_ON_MASK,
+                                             0u, ctx->Core->wait_mask, queuedWaits, STATUS_PENDING);
                         status = WdfRequestForwardToIoQueue(Request, ctx->WaitMaskQueue);
                         WdfWaitLockRelease(ctx->Lock);
                         if (!NT_SUCCESS(status)) {
@@ -1885,8 +2018,13 @@ static VOID EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                         return;
                     } else {
                         status = STATUS_DEVICE_REMOVED;
+                        PlVSerialRecordOrder(ctx, 3u, IOCTL_SERIAL_WAIT_ON_MASK,
+                                             0u, ctx->Core->wait_mask, queuedWaits, status);
                     }
                 }
+            } else {
+                PlVSerialRecordOrder(ctx, 3u, IOCTL_SERIAL_WAIT_ON_MASK,
+                                     0u, ctx->Core->wait_mask, queuedWaits, status);
             }
             break;
         }
@@ -2570,6 +2708,8 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&reqAttrs, PL_VSERIAL_REQ_CTX);
     WdfDeviceInitSetRequestAttributes(DeviceInit, &reqAttrs);
+
+    WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, EvtIoInCallerContext);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, PL_VSERIAL_WDF_CTX);
     attrs.EvtCleanupCallback = EvtDeviceCleanup;

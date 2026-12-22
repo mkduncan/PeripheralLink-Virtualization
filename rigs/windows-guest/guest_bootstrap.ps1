@@ -1324,6 +1324,65 @@ try {
                 }
                 End-Step "stage3_vserial_pl_cli_parity ok=$plCliSerialOk"
             }
+
+            Begin-Step "stage3_vserial_order_trace"
+            $etlPath = Join-Path $resDir "pl_vserial_order.etl"
+            $csvPath = Join-Path $resDir "vserial-etw.csv"
+            $excerptPath = Join-Path $resDir "vserial-etw-excerpt.txt"
+            $traceOut = Join-Path $resDir "vserial-order-trace.txt"
+            $provOut = Join-Path $resDir "etw-providers.txt"
+            try {
+                $provRes = Invoke-Native "cmd.exe" @("/c", "logman query providers | findstr /I `"DriverFrameworks WUDF`"")
+                Set-Content -Path $provOut -Value $provRes.Output -Encoding UTF8
+                Write-RigLog ("ETW_PROVIDERS: " + (($provRes.Output.Trim()) -replace '\r?\n', ' | '))
+
+                if (Test-Path $etlPath) { Remove-Item -Force $etlPath -ErrorAction SilentlyContinue }
+                if (Test-Path $csvPath) { Remove-Item -Force $csvPath -ErrorAction SilentlyContinue }
+                $etwCreate = Invoke-Native "logman.exe" @(
+                    "create", "trace", "pl_vserial_order", "-ets",
+                    "-o", $etlPath, "-ct", "perf",
+                    "-p", "{7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E12}", "0xffffffffffffffff", "5"
+                )
+                Write-RigLog "ETW_CREATE rc=$($etwCreate.ExitCode) out=$($etwCreate.Output.Trim() -replace '\r?\n', ' ')"
+
+                $etwUpd = Invoke-Native "logman.exe" @(
+                    "update", "trace", "pl_vserial_order", "-ets",
+                    "-p", "Microsoft-Windows-DriverFrameworks-UserMode", "0xffffffffffffffff", "5"
+                )
+                Write-RigLog "ETW_UPDATE_UMDF rc=$($etwUpd.ExitCode) out=$($etwUpd.Output.Trim() -replace '\r?\n', ' ')"
+
+                $traceRes = Invoke-HarnessBounded $testExe @(
+                    "--vserial-waitmask-trace", "300",
+                    "--driver", "pl_vserial",
+                    "--trace-out", $traceOut
+                ) 180
+                Write-RigLog "VSERIAL_ORDER_TRACE_EXIT=$($traceRes.ExitCode)"
+                if ($traceRes.Output) {
+                    $lastLine = ($traceRes.Output -split '\r?\n' | Where-Object { $_ -match 'VSERIAL_ORDER_TRACE_SUMMARY' } | Select-Object -Last 1)
+                    if ($lastLine) { Write-RigLog $lastLine }
+                }
+
+                $etwStop = Invoke-Native "logman.exe" @("stop", "pl_vserial_order", "-ets")
+                Write-RigLog "ETW_STOP rc=$($etwStop.ExitCode)"
+
+                if (Test-Path $etlPath) {
+                    $trpRes = Invoke-Native "tracerpt.exe" @($etlPath, "-o", $csvPath, "-of", "CSV", "-y")
+                    Write-RigLog "TRACERPT rc=$($trpRes.ExitCode)"
+                    if (Test-Path $csvPath) {
+                        $allLines = Get-Content -Path $csvPath -ErrorAction SilentlyContinue
+                        $head = @($allLines | Select-Object -First 200)
+                        $hits = @($allLines | Where-Object { $_ -match '7A4E2F10|UserMode|WUDF' } | Select-Object -First 400)
+                        $combined = @("=== ETW CSV HEAD (200) ===") + $head + @("=== ETW FILTERED HITS (up to 400) ===") + $hits
+                        Set-Content -Path $excerptPath -Value $combined -Encoding UTF8
+                    }
+                }
+            } catch {
+                Write-RigLog "VSERIAL_ORDER_TRACE_ERROR: $($_.Exception.Message)"
+            } finally {
+                if (Test-Path $etlPath) { Remove-Item -Force $etlPath -ErrorAction SilentlyContinue }
+                if (Test-Path $csvPath) { Remove-Item -Force $csvPath -ErrorAction SilentlyContinue }
+            }
+            End-Step "stage3_vserial_order_trace"
         }
         End-Step "stage3_test_under_verifier"
 

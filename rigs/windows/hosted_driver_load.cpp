@@ -20,6 +20,7 @@
 #include <hidsdi.h>
 #include <hidpi.h>
 #include <initguid.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -4805,6 +4806,246 @@ static int cmd_remove(const DriverSpec& spec) {
     return allRemoved ? 0 : 1;
 }
 
+#ifndef IOCTL_PL_VSERIAL_DUMP_TRACE
+#define IOCTL_PL_VSERIAL_DUMP_TRACE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x8F0u, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+static constexpr size_t kPlVSerialOrderRingCap = 64u;
+
+struct PlVSerialOrderRec {
+    int64_t  qpc;
+    uint32_t seq;
+    uint32_t pid;
+    uint32_t tid;
+    uint32_t stage;
+    uint32_t ioctl;
+    uint32_t in_mask;
+    uint32_t core_wait_mask;
+    uint32_t queued_waits;
+    int32_t  status;
+};
+
+struct PlVSerialOrderDump {
+    int64_t  qpc_freq;
+    uint32_t total_written;
+    uint32_t host_pid;
+    PlVSerialOrderRec records[kPlVSerialOrderRingCap];
+};
+
+static const char* vserial_ioctl_name(uint32_t code) {
+    if (code == IOCTL_SERIAL_WAIT_ON_MASK) return "WAIT_ON_MASK";
+    if (code == IOCTL_SERIAL_SET_WAIT_MASK) return "SET_WAIT_MASK";
+    return "OTHER";
+}
+
+static const char* vserial_stage_name(uint32_t st) {
+    if (st == 1u) return "HOST_IN_CALLER_CTX";
+    if (st == 2u) return "DRV_SEQ_Q_ENTER";
+    if (st == 3u) return "DRV_SEQ_Q_EXIT";
+    return "STAGE?";
+}
+
+struct MergedTraceRow {
+    int64_t     qpc;
+    const char* layer;
+    uint32_t    pid;
+    uint32_t    tid;
+    std::string event;
+    std::string ioctl;
+    uint32_t    in_mask;
+    uint32_t    core_wait_mask;
+    uint32_t    queued_waits;
+    int32_t     status;
+};
+
+static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const wchar_t* traceOutPath) {
+    HDEVINFO hInfo = INVALID_HANDLE_VALUE;
+    SP_DEVINFO_DATA did{};
+    std::wstring instIdW;
+    if (!find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW)) {
+        std::printf("VSERIAL_ORDER_TRACE_ERROR devnode_not_found\n");
+        return 1;
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+    std::wstring ctlPath = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+    if (ctlPath.empty()) {
+        std::printf("VSERIAL_ORDER_TRACE_ERROR control_iface_not_found\n");
+        return 1;
+    }
+    if (spec.ctlRefSuffix && !ends_with_ci(ctlPath, spec.ctlRefSuffix)) ctlPath += spec.ctlRefSuffix;
+    std::wstring comName = get_devnode_port_name(spec.hwId);
+    if (comName.empty()) {
+        std::printf("VSERIAL_ORDER_TRACE_ERROR missing_com_port_name\n");
+        return 1;
+    }
+
+    HANDLE hCtl = CreateFileW(ctlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hCtl == INVALID_HANDLE_VALUE) {
+        std::printf("VSERIAL_ORDER_TRACE_ERROR open_ctl_err=%lu\n", static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+    std::wstring comWinPath = L"\\\\.\\" + comName;
+    HANDLE hCom = CreateFileW(comWinPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hCom == INVALID_HANDLE_VALUE) {
+        DWORD le = GetLastError();
+        CloseHandle(hCtl);
+        std::printf("VSERIAL_ORDER_TRACE_ERROR open_com_err=%lu\n", static_cast<unsigned long>(le));
+        return 1;
+    }
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    uint32_t callerPid = GetCurrentProcessId();
+    uint32_t callerTid = GetCurrentThreadId();
+    int64_t padQpc = freq.QuadPart / 20; /* +/- 50 ms window */
+
+    FILE* tf = nullptr;
+    if (traceOutPath && traceOutPath[0] != L'\0') {
+        _wfopen_s(&tf, traceOutPath, L"wb");
+    }
+    auto emit_line = [tf](const std::string& s) {
+        std::fwrite(s.data(), 1, s.size(), stdout);
+        std::fflush(stdout);
+        if (tf) {
+            std::fwrite(s.data(), 1, s.size(), tf);
+            std::fflush(tf);
+        }
+    };
+
+    int passed = 0;
+    int failed = 0;
+    int passDumped = 0;
+    int failDumped = 0;
+    uint32_t hostPid = 0u;
+
+    for (int i = 1; i <= trials; ++i) {
+        DWORD br = 0, err = 0, wbr = 0;
+        ULONG mask = SERIAL_EV_RXCHAR | SERIAL_EV_CTS | SERIAL_EV_ERR;
+        if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &mask, sizeof(mask), nullptr, 0, &br, &err)) {
+            failed++;
+            emit_line("TRIAL " + std::to_string(i) + " SETUP_SET_WAIT_MASK_FAIL err=" + std::to_string(err) + "\n");
+            continue;
+        }
+        ULONG outEv = 0xDEADu;
+        OVERLAPPED ovW{};
+        ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ovW.hEvent) {
+            failed++;
+            emit_line("TRIAL " + std::to_string(i) + " CREATE_EVENT_FAIL\n");
+            continue;
+        }
+        LARGE_INTEGER t0{}, t1{}, t2{}, t3{}, t4{};
+        QueryPerformanceCounter(&t0);
+        BOOL imm = DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW);
+        DWORD pendErr = imm ? 0u : GetLastError();
+        QueryPerformanceCounter(&t1);
+        if (imm || pendErr != ERROR_IO_PENDING) {
+            CloseHandle(ovW.hEvent);
+            failed++;
+            emit_line("TRIAL " + std::to_string(i) + " WAIT_DID_NOT_PEND imm=" + std::to_string(imm) +
+                      " err=" + std::to_string(pendErr) + "\n");
+            continue;
+        }
+        ULONG newMask = 0u;
+        DWORD setErr = 0u;
+        QueryPerformanceCounter(&t2);
+        BOOL setOk = send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &setErr) ? TRUE : FALSE;
+        QueryPerformanceCounter(&t3);
+        DWORD waitRet = WaitForSingleObject(ovW.hEvent, 2000u);
+        bool woke = (waitRet == WAIT_OBJECT_0) &&
+                    GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
+        DWORD wokeErr = woke ? 0u : GetLastError();
+        QueryPerformanceCounter(&t4);
+        if (!woke) {
+            CancelIoEx(hCom, &ovW);
+            (void)GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
+        }
+        CloseHandle(ovW.hEvent);
+
+        bool trialOk = woke && (outEv == 0u);
+        if (trialOk) passed++;
+        else failed++;
+
+        bool wantDump = (trialOk && passDumped < 2) || (!trialOk && failDumped < 8);
+        if (wantDump) {
+            if (trialOk) passDumped++;
+            else failDumped++;
+
+            PlVSerialOrderDump dump{};
+            DWORD dbr = 0u, derr = 0u;
+            bool dumpOk = send_ioctl_sync_ov(hCtl, IOCTL_PL_VSERIAL_DUMP_TRACE, nullptr, 0,
+                                             &dump, sizeof(dump), &dbr, &derr);
+            if (dumpOk && dump.host_pid != 0u) hostPid = dump.host_pid;
+
+            std::vector<MergedTraceRow> rows;
+            rows.push_back({t0.QuadPart, "CALLER", callerPid, callerTid, "WAIT_ISSUE_BEGIN", "WAIT_ON_MASK", 0u, 0u, 0u, 0});
+            rows.push_back({t1.QuadPart, "CALLER", callerPid, callerTid, "WAIT_ISSUE_RET", "WAIT_ON_MASK", 0u, 0u, 0u, static_cast<int32_t>(pendErr)});
+            rows.push_back({t2.QuadPart, "CALLER", callerPid, callerTid, "SET0_ISSUE_BEGIN", "SET_WAIT_MASK", 0u, 0u, 0u, 0});
+            rows.push_back({t3.QuadPart, "CALLER", callerPid, callerTid, setOk ? "SET0_ISSUE_RET_OK" : "SET0_ISSUE_RET_ERR", "SET_WAIT_MASK", 0u, 0u, 0u, static_cast<int32_t>(setErr)});
+            rows.push_back({t4.QuadPart, "CALLER", callerPid, callerTid, "WAIT_COMPLETE", "WAIT_ON_MASK", outEv, 0u, 0u, static_cast<int32_t>(wokeErr)});
+
+            if (dumpOk) {
+                for (size_t k = 0; k < kPlVSerialOrderRingCap; ++k) {
+                    const auto& r = dump.records[k];
+                    if (r.seq == 0u || r.qpc == 0) continue;
+                    if (r.qpc < t0.QuadPart - padQpc || r.qpc > t4.QuadPart + padQpc) continue;
+                    rows.push_back({
+                        r.qpc,
+                        (r.stage == 1u) ? "HOST" : "DRIVER",
+                        r.pid,
+                        r.tid,
+                        std::string(vserial_stage_name(r.stage)) + "#" + std::to_string(r.seq),
+                        vserial_ioctl_name(r.ioctl),
+                        r.in_mask,
+                        r.core_wait_mask,
+                        r.queued_waits,
+                        r.status
+                    });
+                }
+            }
+            std::stable_sort(rows.begin(), rows.end(), [](const MergedTraceRow& a, const MergedTraceRow& b) {
+                return a.qpc < b.qpc;
+            });
+
+            char hdr[256];
+            std::snprintf(hdr, sizeof(hdr),
+                          "\n=== TRIAL %d %s outEv=%lu woke=%d err=%lu dumpOk=%d dumpTotal=%u dumpErr=%lu ===\n"
+                          "  delta_us   qpc                 layer   pid    tid    event                     ioctl          in_mask    core_mask  qwaits status\n",
+                          i, trialOk ? "PASS" : "FAIL",
+                          static_cast<unsigned long>(outEv), woke ? 1 : 0,
+                          static_cast<unsigned long>(wokeErr), dumpOk ? 1 : 0,
+                          dump.total_written, static_cast<unsigned long>(derr));
+            emit_line(hdr);
+            for (const auto& r : rows) {
+                double dus = (freq.QuadPart > 0)
+                    ? (static_cast<double>(r.qpc - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart))
+                    : 0.0;
+                char line[320];
+                std::snprintf(line, sizeof(line),
+                              "  %9.1f  %-18lld  %-6s  %-5u  %-5u  %-24s  %-13s  0x%08x 0x%08x %-6u 0x%08x\n",
+                              dus, static_cast<long long>(r.qpc), r.layer, r.pid, r.tid,
+                              r.event.c_str(), r.ioctl.c_str(),
+                              r.in_mask, r.core_wait_mask, r.queued_waits,
+                              static_cast<unsigned int>(r.status));
+                emit_line(line);
+            }
+        }
+    }
+
+    CloseHandle(hCom);
+    CloseHandle(hCtl);
+
+    double rate = trials > 0 ? (100.0 * static_cast<double>(failed) / static_cast<double>(trials)) : 0.0;
+    char sum[256];
+    std::snprintf(sum, sizeof(sum),
+                  "\nVSERIAL_ORDER_TRACE_SUMMARY trials=%d passed=%d failed=%d rate_pct=%.2f caller_pid=%u host_pid=%u qpc_freq=%lld\n",
+                  trials, passed, failed, rate, callerPid, hostPid, static_cast<long long>(freq.QuadPart));
+    emit_line(sum);
+    if (tf) std::fclose(tf);
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     g_traceStartTick = GetTickCount64();
     const wchar_t* mode = nullptr;
@@ -4813,6 +5054,8 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* compatId = nullptr;
     const wchar_t* riTriggerFile = nullptr;
     const wchar_t* stopFile = nullptr;
+    const wchar_t* traceOutPath = nullptr;
+    int traceTrials = 300;
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
@@ -4821,6 +5064,10 @@ int wmain(int argc, wchar_t** argv) {
         if (iequals_w(argv[i], L"--bind-winusb-compat") && i + 1 < argc) {
             mode = argv[i];
             compatId = argv[++i];
+        } else if (iequals_w(argv[i], L"--vserial-waitmask-trace") && i + 1 < argc) {
+            mode = argv[i];
+            traceTrials = static_cast<int>(std::wcstol(argv[++i], nullptr, 10));
+            if (traceTrials <= 0 || traceTrials > 2000) traceTrials = 300;
         } else if (iequals_w(argv[i], L"--install-and-test") ||
             iequals_w(argv[i], L"--install-only") ||
             iequals_w(argv[i], L"--install-extra") ||
@@ -4836,6 +5083,8 @@ int wmain(int argc, wchar_t** argv) {
             infPath = argv[++i];
         } else if (iequals_w(argv[i], L"--trace-file") && i + 1 < argc) {
             g_traceFilePath = argv[++i];
+        } else if (iequals_w(argv[i], L"--trace-out") && i + 1 < argc) {
+            traceOutPath = argv[++i];
         } else if (iequals_w(argv[i], L"--winusb-test") && i + 1 < argc) {
             g_winUsbTestExe = argv[++i];
         } else if (iequals_w(argv[i], L"--winusb-json") && i + 1 < argc) {
@@ -4890,6 +5139,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (iequals_w(mode, L"--vnet-bridge")) {
         return cmd_vnet_bridge(*spec, durationMs, stopFile);
+    }
+    if (iequals_w(mode, L"--vserial-waitmask-trace")) {
+        return cmd_vserial_waitmask_trace(*spec, traceTrials, traceOutPath);
     }
     return 2;
 }
