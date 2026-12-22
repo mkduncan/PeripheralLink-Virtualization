@@ -105,10 +105,15 @@ def _parse_arp_op(frame: bytes) -> int | None:
     return None
 
 
-def recv_exact(sock: socket.socket, n: int) -> bytes | None:
+def recv_exact(sock: socket.socket, n: int, stop_ev: threading.Event | None = None) -> bytes | None:
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        if stop_ev is not None and stop_ev.is_set():
+            return None
+        try:
+            chunk = sock.recv(n - len(buf))
+        except socket.timeout:
+            continue
         if not chunk:
             return None
         buf.extend(chunk)
@@ -119,14 +124,14 @@ def send_frame(sock: socket.socket, frame: bytes) -> None:
     sock.sendall(FRAME_HDR.pack(len(frame)) + frame)
 
 
-def recv_frame(sock: socket.socket) -> bytes | None:
-    hdr = recv_exact(sock, FRAME_HDR.size)
+def recv_frame(sock: socket.socket, stop_ev: threading.Event | None = None) -> bytes | None:
+    hdr = recv_exact(sock, FRAME_HDR.size, stop_ev)
     if hdr is None:
         return None
     (flen,) = FRAME_HDR.unpack(hdr)
     if flen < MIN_FRAME_BYTES or flen > MAX_FRAME_BYTES:
         raise ValueError(f"invalid Ethernet frame length: {flen}")
-    return recv_exact(sock, flen)
+    return recv_exact(sock, flen, stop_ev)
 
 
 class L2Bridge:
@@ -174,26 +179,27 @@ class L2Bridge:
     def _pump(self, src: socket.socket, dst: socket.socket, direction: str, stop_ev: threading.Event) -> None:
         stat_key = "frames_a_to_b" if direction == "a_to_b" else "frames_b_to_a"
         src.settimeout(0.2)
-        while not stop_ev.is_set():
-            try:
-                frame = recv_frame(src)
-            except socket.timeout:
-                continue
-            except (OSError, ValueError):
-                break
-            if frame is None:
-                break
-            drop, seq = self._should_drop(direction, frame)
-            if drop:
+        try:
+            while not stop_ev.is_set():
+                try:
+                    frame = recv_frame(src, stop_ev)
+                except (OSError, ValueError):
+                    break
+                if frame is None:
+                    break
+                drop, seq = self._should_drop(direction, frame)
+                if drop:
+                    with self.lock:
+                        self.stats["dropped_seqs"].append(seq)
+                    continue
+                try:
+                    send_frame(dst, frame)
+                except OSError:
+                    break
                 with self.lock:
-                    self.stats["dropped_seqs"].append(seq)
-                continue
-            try:
-                send_frame(dst, frame)
-            except OSError:
-                break
-            with self.lock:
-                self.stats[stat_key] += 1
+                    self.stats[stat_key] += 1
+        finally:
+            stop_ev.set()
 
     def bridge_sockets(self, sock_a: socket.socket, sock_b: socket.socket, stop_ev: threading.Event) -> dict:
         ta = threading.Thread(target=self._pump, args=(sock_a, sock_b, "a_to_b", stop_ev), daemon=True)
@@ -322,6 +328,71 @@ def _run_bridge_scenario(loss_pct: int, drop_log: Path) -> tuple[dict, str, str,
     return result_box[0], tx_hasher.hexdigest(), rx_hasher.hexdigest(), gaps
 
 
+def _run_split_frame_and_disconnect_checks(tmp: Path) -> None:
+    # 1. Verify argparse help formatting does not raise ValueError (e.g. Python 3.14)
+    help_text = _build_parser().format_help()
+    assert "--loss-pct" in help_text
+
+    # 2. Split-frame timeout test: send header + 10 bytes, sleep >0.2s timeout, send rest
+    sa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sa.bind(("127.0.0.1", 0))
+    sb.bind(("127.0.0.1", 0))
+    sa.listen(1)
+    sb.listen(1)
+    pa, pb = sa.getsockname()[1], sb.getsockname()[1]
+
+    drop_log = tmp / "disconnect.json"
+    stop_ev = threading.Event()
+    bridge = L2Bridge(loss_pct=0, udp_port=19101, drop_log_path=drop_log)
+    t_start: list[float] = []
+    t_end: list[float] = []
+
+    def _run_switch() -> None:
+        ca, _ = sa.accept()
+        cb, _ = sb.accept()
+        try:
+            bridge.bridge_sockets(ca, cb, stop_ev)
+        finally:
+            t_end.append(time.monotonic())
+            ca.close()
+            cb.close()
+            sa.close()
+            sb.close()
+
+    sw = threading.Thread(target=_run_switch, daemon=True)
+    sw.start()
+
+    ca = socket.create_connection(("127.0.0.1", pa), timeout=5.0)
+    cb = socket.create_connection(("127.0.0.1", pb), timeout=5.0)
+    cb.settimeout(3.0)
+    try:
+        frame60 = bytes.fromhex("02504c00000202504c0000010800") + bytes((i & 0xFF) for i in range(46))
+        assert len(frame60) == 60
+        raw = FRAME_HDR.pack(len(frame60)) + frame60
+        ca.sendall(raw[:14])
+        time.sleep(0.32)
+        ca.sendall(raw[14:])
+        got = recv_frame(cb)
+        assert got == frame60, f"split frame corrupted: got len={len(got) if got else None}"
+
+        # 3. Single-peer disconnect: close only peer A while peer B stays open & idle
+        t_start.append(time.monotonic())
+        ca.close()
+        sw.join(timeout=2.0)
+        assert not sw.is_alive(), "bridge_sockets() hung after single-peer disconnect"
+        assert (t_end[0] - t_start[0]) < 2.0
+        assert drop_log.is_file(), "drop_log not written after single-peer disconnect"
+        disk = json.loads(drop_log.read_text(encoding="utf-8"))
+        assert disk["frames_a_to_b"] == 1, disk
+    finally:
+        try:
+            ca.close()
+        except OSError:
+            pass
+        cb.close()
+
+
 def run_self_test() -> int:
     # Verify payload lengths strictly span 1..1472 bytes and every seq round-trips
     lengths = [len(encode_datagram_payload(s)) for s in range(TOTAL_DATAGRAMS)]
@@ -345,21 +416,29 @@ def run_self_test() -> int:
         assert disk_log["dropped_seqs"] == loss_stats["dropped_seqs"]
         assert loss_gaps == disk_log["dropped_seqs"], f"gaps != drop_log: {loss_gaps} vs {disk_log['dropped_seqs']}"
 
+        _run_split_frame_and_disconnect_checks(tmp)
+
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
-        f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} gaps_equal_drop_log=true"
+        f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
+        "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true"
     )
     return 0
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Two-port L2 Ethernet switch for pl_vnet guest bridging.")
     ap.add_argument("--sock-a", help="Unix domain socket path for guest A")
     ap.add_argument("--sock-b", help="Unix domain socket path for guest B")
-    ap.add_argument("--loss-pct", type=int, default=0, choices=(0, 5), help="Deterministic planted A->B UDP loss %")
+    ap.add_argument("--loss-pct", type=int, default=0, choices=(0, 5), help="Deterministic planted A->B UDP loss percent")
     ap.add_argument("--udp-port", type=int, default=19101, help="Target UDP destination port for loss accounting")
     ap.add_argument("--drop-log", help="Write JSON drop log and bridge stats to this path")
     ap.add_argument("--self-test", action="store_true", help="Run loopback L2 bridge self-test")
+    return ap
+
+
+def main() -> int:
+    ap = _build_parser()
     args = ap.parse_args()
 
     if args.self_test:
