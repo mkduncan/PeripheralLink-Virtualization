@@ -1345,11 +1345,19 @@ try {
                 )
                 Write-RigLog "ETW_CREATE rc=$($etwCreate.ExitCode) out=$($etwCreate.Output.Trim() -replace '\r?\n', ' ')"
 
-                $etwUpd = Invoke-Native "logman.exe" @(
-                    "update", "trace", "pl_vserial_order", "-ets",
-                    "-p", "Microsoft-Windows-DriverFrameworks-UserMode", "0xffffffffffffffff", "5"
+                $extraProviders = @(
+                    @{ name = "caller_etw"; guid = "{7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E13}" },
+                    @{ name = "umdf_perf";  guid = "{9FA5DD5D-999E-466A-8CA9-7B3A66F8882F}" },
+                    @{ name = "umdf_op";    guid = "{2E35AAEB-857F-4BEB-A418-2E6C0E54D988}" },
+                    @{ name = "kmdf_perf";  guid = "{486A5C7C-11CC-46C5-9DE7-43DFE0BB57C1}" }
                 )
-                Write-RigLog "ETW_UPDATE_UMDF rc=$($etwUpd.ExitCode) out=$($etwUpd.Output.Trim() -replace '\r?\n', ' ')"
+                foreach ($ep in $extraProviders) {
+                    $etwUpd = Invoke-Native "logman.exe" @(
+                        "update", "trace", "pl_vserial_order", "-ets",
+                        "-p", $ep.guid, "0xffffffffffffffff", "5"
+                    )
+                    Write-RigLog "ETW_UPDATE_$($ep.name) guid=$($ep.guid) rc=$($etwUpd.ExitCode) out=$($etwUpd.Output.Trim() -replace '\r?\n', ' ')"
+                }
 
                 $traceRes = Invoke-HarnessBounded $testExe @(
                     "--vserial-waitmask-trace", "300",
@@ -1365,15 +1373,64 @@ try {
                 $etwStop = Invoke-Native "logman.exe" @("stop", "pl_vserial_order", "-ets")
                 Write-RigLog "ETW_STOP rc=$($etwStop.ExitCode)"
 
+                $winFile = "$traceOut.windows.txt"
                 if (Test-Path $etlPath) {
                     $trpRes = Invoke-Native "tracerpt.exe" @($etlPath, "-o", $csvPath, "-of", "CSV", "-y")
                     Write-RigLog "TRACERPT rc=$($trpRes.ExitCode)"
                     if (Test-Path $csvPath) {
-                        $allLines = Get-Content -Path $csvPath -ErrorAction SilentlyContinue
-                        $head = @($allLines | Select-Object -First 200)
-                        $hits = @($allLines | Where-Object { $_ -match '7A4E2F10|UserMode|WUDF' } | Select-Object -First 400)
-                        $combined = @("=== ETW CSV HEAD (200) ===") + $head + @("=== ETW FILTERED HITS (up to 400) ===") + $hits
-                        Set-Content -Path $excerptPath -Value $combined -Encoding UTF8
+                        $allLines = @(Get-Content -Path $csvPath -ErrorAction SilentlyContinue)
+                        $outLines = New-Object System.Collections.Generic.List[string]
+                        $outLines.Add("=== ETW CSV SUMMARY ===")
+                        $outLines.Add("total_csv_lines=$($allLines.Count)")
+                        if ($allLines.Count -gt 0) {
+                            $outLines.Add("header=$($allLines[0])")
+                        }
+                        $evCounts = @{}
+                        for ($li = 1; $li -lt $allLines.Count; $li++) {
+                            $row = $allLines[$li]
+                            if (-not $row) { continue }
+                            $c0 = ($row -split ',', 2)[0].Trim()
+                            if ($evCounts.ContainsKey($c0)) { $evCounts[$c0]++ } else { $evCounts[$c0] = 1 }
+                        }
+                        $outLines.Add("=== EVENT COUNTS (col 0) ===")
+                        foreach ($kv in ($evCounts.GetEnumerator() | Sort-Object -Property Value -Descending)) {
+                            $outLines.Add("  $($kv.Key)=$($kv.Value)")
+                        }
+                        if (Test-Path $winFile) {
+                            $winRows = @(Get-Content -Path $winFile -ErrorAction SilentlyContinue)
+                            foreach ($wr in $winRows) {
+                                $parts = ($wr.Trim()) -split '\s+'
+                                if ($parts.Count -lt 6) { continue }
+                                $tr = [int]$parts[0]
+                                $st = $parts[1]
+                                $tagVal = 0x504C0000 + $tr
+                                $tagHex = ("0x{0:x8}" -f $tagVal)
+                                $tagDec = [string]$tagVal
+                                $first = -1
+                                $last = -1
+                                for ($li = 1; $li -lt $allLines.Count; $li++) {
+                                    $ln = $allLines[$li]
+                                    if ($ln -match $tagHex -or $ln -match $tagDec) {
+                                        if ($first -lt 0) { $first = $li }
+                                        $last = $li
+                                    }
+                                }
+                                $outLines.Add("=== ETW WINDOW TRIAL $tr ($st) tag=$tagHex/$tagDec first=$first last=$last ===")
+                                if ($first -ge 1) {
+                                    $lo = [Math]::Max(1, $first - 8)
+                                    $hi = [Math]::Min($allLines.Count - 1, $last + 8)
+                                    for ($li = $lo; $li -le $hi; $li++) {
+                                        $outLines.Add($allLines[$li])
+                                    }
+                                } else {
+                                    $outLines.Add("(no matching tag rows found in CSV)")
+                                }
+                            }
+                        }
+                        $outLines.Add("=== ETW FALLBACK HITS (FxRequest|9FA5DD5D|7A4E2F10|UserMode, up to 150) ===")
+                        $hits = @($allLines | Where-Object { $_ -match 'FxRequest|9FA5DD5D|7A4E2F10|UserMode' } | Select-Object -First 150)
+                        foreach ($h in $hits) { $outLines.Add($h) }
+                        Set-Content -Path $excerptPath -Value $outLines -Encoding UTF8
                     }
                 }
             } catch {

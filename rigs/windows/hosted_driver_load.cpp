@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <evntprov.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #pragma comment(lib, "ws2_32.lib")
@@ -4806,6 +4807,37 @@ static int cmd_remove(const DriverSpec& spec) {
     return allRemoved ? 0 : 1;
 }
 
+// {7A4E2F10-9C3B-4D8E-A512-6F8B1C4D9E13}
+DEFINE_GUID(GUID_PL_VSERIAL_CALLER_ETW_PROVIDER,
+            0x7A4E2F10u, 0x9C3Bu, 0x4D8Eu,
+            0xA5u, 0x12u, 0x6Fu, 0x8Bu, 0x1Cu, 0x4Du, 0x9Eu, 0x13u);
+
+static void emit_caller_etw(REGHANDLE reg,
+                            USHORT eventId,
+                            uint32_t trial,
+                            uint32_t step,
+                            uint32_t ioctl,
+                            uint32_t detail,
+                            uint32_t err) {
+    if (reg == 0u) return;
+    EVENT_DESCRIPTOR desc{};
+    EventDescCreate(&desc, eventId, 0u, 0u, 4u, 0u, 0u, 0x1ULL);
+    uint32_t fields[5] = {
+        0x504C0000u | (trial & 0xFFFFu),
+        step,
+        ioctl,
+        detail,
+        err
+    };
+    EVENT_DATA_DESCRIPTOR data[5]{};
+    EventDataDescCreate(&data[0], &fields[0], sizeof(fields[0]));
+    EventDataDescCreate(&data[1], &fields[1], sizeof(fields[1]));
+    EventDataDescCreate(&data[2], &fields[2], sizeof(fields[2]));
+    EventDataDescCreate(&data[3], &fields[3], sizeof(fields[3]));
+    EventDataDescCreate(&data[4], &fields[4], sizeof(fields[4]));
+    (void)EventWrite(reg, &desc, 5u, data);
+}
+
 #ifndef IOCTL_PL_VSERIAL_DUMP_TRACE
 #define IOCTL_PL_VSERIAL_DUMP_TRACE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x8F0u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #endif
@@ -4813,6 +4845,7 @@ static constexpr size_t kPlVSerialOrderRingCap = 64u;
 
 struct PlVSerialOrderRec {
     int64_t  qpc;
+    uint64_t req_handle;
     uint32_t seq;
     uint32_t pid;
     uint32_t tid;
@@ -4822,6 +4855,7 @@ struct PlVSerialOrderRec {
     uint32_t core_wait_mask;
     uint32_t queued_waits;
     int32_t  status;
+    uint32_t pad;
 };
 
 struct PlVSerialOrderDump {
@@ -4838,7 +4872,6 @@ static const char* vserial_ioctl_name(uint32_t code) {
 }
 
 static const char* vserial_stage_name(uint32_t st) {
-    if (st == 1u) return "HOST_IN_CALLER_CTX";
     if (st == 2u) return "DRV_SEQ_Q_ENTER";
     if (st == 3u) return "DRV_SEQ_Q_EXIT";
     return "STAGE?";
@@ -4846,6 +4879,7 @@ static const char* vserial_stage_name(uint32_t st) {
 
 struct MergedTraceRow {
     int64_t     qpc;
+    uint64_t    req_handle;
     const char* layer;
     uint32_t    pid;
     uint32_t    tid;
@@ -4901,8 +4935,15 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
     int64_t padQpc = freq.QuadPart / 20; /* +/- 50 ms window */
 
     FILE* tf = nullptr;
+    FILE* wf = nullptr;
     if (traceOutPath && traceOutPath[0] != L'\0') {
         _wfopen_s(&tf, traceOutPath, L"wb");
+        std::wstring winPath = std::wstring(traceOutPath) + L".windows.txt";
+        _wfopen_s(&wf, winPath.c_str(), L"wb");
+    }
+    REGHANDLE callerEtwReg = 0u;
+    if (EventRegister(&GUID_PL_VSERIAL_CALLER_ETW_PROVIDER, nullptr, nullptr, &callerEtwReg) != ERROR_SUCCESS) {
+        callerEtwReg = 0u;
     }
     auto emit_line = [tf](const std::string& s) {
         std::fwrite(s.data(), 1, s.size(), stdout);
@@ -4936,34 +4977,47 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
             continue;
         }
         LARGE_INTEGER t0{}, t1{}, t2{}, t3{}, t4{};
+        BOOL setOk = FALSE;
+        DWORD setErr = 0u;
+        bool woke = false;
+        DWORD wokeErr = 0u;
+        bool trialOk = false;
         QueryPerformanceCounter(&t0);
+        emit_caller_etw(callerEtwReg, 101u, static_cast<uint32_t>(i), 1u, IOCTL_SERIAL_WAIT_ON_MASK, 0u, 0u);
         BOOL imm = DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW);
         DWORD pendErr = imm ? 0u : GetLastError();
         QueryPerformanceCounter(&t1);
+        emit_caller_etw(callerEtwReg, 102u, static_cast<uint32_t>(i), 2u, IOCTL_SERIAL_WAIT_ON_MASK, static_cast<uint32_t>(imm), pendErr);
         if (imm || pendErr != ERROR_IO_PENDING) {
             CloseHandle(ovW.hEvent);
-            failed++;
-            emit_line("TRIAL " + std::to_string(i) + " WAIT_DID_NOT_PEND imm=" + std::to_string(imm) +
-                      " err=" + std::to_string(pendErr) + "\n");
-            continue;
+            trialOk = false;
+            setOk = FALSE;
+            setErr = 0u;
+            woke = false;
+            wokeErr = pendErr;
+            t2 = t3 = t4 = t1;
+            emit_caller_etw(callerEtwReg, 105u, static_cast<uint32_t>(i), 5u, IOCTL_SERIAL_WAIT_ON_MASK, outEv, wokeErr);
+        } else {
+            ULONG newMask = 0u;
+            QueryPerformanceCounter(&t2);
+            emit_caller_etw(callerEtwReg, 103u, static_cast<uint32_t>(i), 3u, IOCTL_SERIAL_SET_WAIT_MASK, newMask, 0u);
+            setOk = send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &setErr) ? TRUE : FALSE;
+            QueryPerformanceCounter(&t3);
+            emit_caller_etw(callerEtwReg, 104u, static_cast<uint32_t>(i), 4u, IOCTL_SERIAL_SET_WAIT_MASK, static_cast<uint32_t>(setOk), setErr);
+            DWORD waitRet = WaitForSingleObject(ovW.hEvent, 2000u);
+            woke = (waitRet == WAIT_OBJECT_0) &&
+                   GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
+            wokeErr = woke ? 0u : GetLastError();
+            QueryPerformanceCounter(&t4);
+            emit_caller_etw(callerEtwReg, 105u, static_cast<uint32_t>(i), 5u, IOCTL_SERIAL_WAIT_ON_MASK, outEv, wokeErr);
+            if (!woke) {
+                CancelIoEx(hCom, &ovW);
+                (void)GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
+            }
+            CloseHandle(ovW.hEvent);
+            trialOk = woke && (outEv == 0u);
         }
-        ULONG newMask = 0u;
-        DWORD setErr = 0u;
-        QueryPerformanceCounter(&t2);
-        BOOL setOk = send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &setErr) ? TRUE : FALSE;
-        QueryPerformanceCounter(&t3);
-        DWORD waitRet = WaitForSingleObject(ovW.hEvent, 2000u);
-        bool woke = (waitRet == WAIT_OBJECT_0) &&
-                    GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
-        DWORD wokeErr = woke ? 0u : GetLastError();
-        QueryPerformanceCounter(&t4);
-        if (!woke) {
-            CancelIoEx(hCom, &ovW);
-            (void)GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
-        }
-        CloseHandle(ovW.hEvent);
 
-        bool trialOk = woke && (outEv == 0u);
         if (trialOk) passed++;
         else failed++;
 
@@ -4978,12 +5032,23 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
                                              &dump, sizeof(dump), &dbr, &derr);
             if (dumpOk && dump.host_pid != 0u) hostPid = dump.host_pid;
 
+            if (wf) {
+                std::fprintf(wf, "%d %s %lld %lld %u %u\n",
+                             i, trialOk ? "PASS" : "FAIL",
+                             static_cast<long long>(t0.QuadPart),
+                             static_cast<long long>(t4.QuadPart),
+                             callerPid, hostPid);
+                std::fflush(wf);
+            }
+
             std::vector<MergedTraceRow> rows;
-            rows.push_back({t0.QuadPart, "CALLER", callerPid, callerTid, "WAIT_ISSUE_BEGIN", "WAIT_ON_MASK", 0u, 0u, 0u, 0});
-            rows.push_back({t1.QuadPart, "CALLER", callerPid, callerTid, "WAIT_ISSUE_RET", "WAIT_ON_MASK", 0u, 0u, 0u, static_cast<int32_t>(pendErr)});
-            rows.push_back({t2.QuadPart, "CALLER", callerPid, callerTid, "SET0_ISSUE_BEGIN", "SET_WAIT_MASK", 0u, 0u, 0u, 0});
-            rows.push_back({t3.QuadPart, "CALLER", callerPid, callerTid, setOk ? "SET0_ISSUE_RET_OK" : "SET0_ISSUE_RET_ERR", "SET_WAIT_MASK", 0u, 0u, 0u, static_cast<int32_t>(setErr)});
-            rows.push_back({t4.QuadPart, "CALLER", callerPid, callerTid, "WAIT_COMPLETE", "WAIT_ON_MASK", outEv, 0u, 0u, static_cast<int32_t>(wokeErr)});
+            rows.push_back({t0.QuadPart, 0u, "CALLER", callerPid, callerTid, "WAIT_ISSUE_BEGIN", "WAIT_ON_MASK", 0u, 0u, 0u, 0});
+            rows.push_back({t1.QuadPart, 0u, "CALLER", callerPid, callerTid, "WAIT_ISSUE_RET", "WAIT_ON_MASK", 0u, 0u, 0u, static_cast<int32_t>(pendErr)});
+            if (!imm && pendErr == ERROR_IO_PENDING) {
+                rows.push_back({t2.QuadPart, 0u, "CALLER", callerPid, callerTid, "SET0_ISSUE_BEGIN", "SET_WAIT_MASK", 0u, 0u, 0u, 0});
+                rows.push_back({t3.QuadPart, 0u, "CALLER", callerPid, callerTid, setOk ? "SET0_ISSUE_RET_OK" : "SET0_ISSUE_RET_ERR", "SET_WAIT_MASK", 0u, 0u, 0u, static_cast<int32_t>(setErr)});
+            }
+            rows.push_back({t4.QuadPart, 0u, "CALLER", callerPid, callerTid, "WAIT_COMPLETE", "WAIT_ON_MASK", outEv, 0u, 0u, static_cast<int32_t>(wokeErr)});
 
             if (dumpOk) {
                 for (size_t k = 0; k < kPlVSerialOrderRingCap; ++k) {
@@ -4992,7 +5057,8 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
                     if (r.qpc < t0.QuadPart - padQpc || r.qpc > t4.QuadPart + padQpc) continue;
                     rows.push_back({
                         r.qpc,
-                        (r.stage == 1u) ? "HOST" : "DRIVER",
+                        r.req_handle,
+                        "DRIVER",
                         r.pid,
                         r.tid,
                         std::string(vserial_stage_name(r.stage)) + "#" + std::to_string(r.seq),
@@ -5008,10 +5074,10 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
                 return a.qpc < b.qpc;
             });
 
-            char hdr[256];
+            char hdr[320];
             std::snprintf(hdr, sizeof(hdr),
                           "\n=== TRIAL %d %s outEv=%lu woke=%d err=%lu dumpOk=%d dumpTotal=%u dumpErr=%lu ===\n"
-                          "  delta_us   qpc                 layer   pid    tid    event                     ioctl          in_mask    core_mask  qwaits status\n",
+                          "  delta_us   qpc                 req_handle          layer   pid    tid    event                     ioctl          in_mask    core_mask  qwaits status\n",
                           i, trialOk ? "PASS" : "FAIL",
                           static_cast<unsigned long>(outEv), woke ? 1 : 0,
                           static_cast<unsigned long>(wokeErr), dumpOk ? 1 : 0,
@@ -5021,10 +5087,12 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
                 double dus = (freq.QuadPart > 0)
                     ? (static_cast<double>(r.qpc - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart))
                     : 0.0;
-                char line[320];
+                char line[360];
                 std::snprintf(line, sizeof(line),
-                              "  %9.1f  %-18lld  %-6s  %-5u  %-5u  %-24s  %-13s  0x%08x 0x%08x %-6u 0x%08x\n",
-                              dus, static_cast<long long>(r.qpc), r.layer, r.pid, r.tid,
+                              "  %9.1f  %-18lld  0x%016llx  %-6s  %-5u  %-5u  %-24s  %-13s  0x%08x 0x%08x %-6u 0x%08x\n",
+                              dus, static_cast<long long>(r.qpc),
+                              static_cast<unsigned long long>(r.req_handle),
+                              r.layer, r.pid, r.tid,
                               r.event.c_str(), r.ioctl.c_str(),
                               r.in_mask, r.core_wait_mask, r.queued_waits,
                               static_cast<unsigned int>(r.status));
@@ -5033,6 +5101,9 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
         }
     }
 
+    if (callerEtwReg != 0u) {
+        (void)EventUnregister(callerEtwReg);
+    }
     CloseHandle(hCom);
     CloseHandle(hCtl);
 
@@ -5042,6 +5113,7 @@ static int cmd_vserial_waitmask_trace(const DriverSpec& spec, int trials, const 
                   "\nVSERIAL_ORDER_TRACE_SUMMARY trials=%d passed=%d failed=%d rate_pct=%.2f caller_pid=%u host_pid=%u qpc_freq=%lld\n",
                   trials, passed, failed, rate, callerPid, hostPid, static_cast<long long>(freq.QuadPart));
     emit_line(sum);
+    if (wf) std::fclose(wf);
     if (tf) std::fclose(tf);
     return 0;
 }
