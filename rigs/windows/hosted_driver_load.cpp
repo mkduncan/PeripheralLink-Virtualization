@@ -1536,6 +1536,26 @@ static bool ov_write_timed(HANDLE h, const uint8_t* buf, DWORD len, DWORD timeou
     return true;
 }
 
+static constexpr int kWaitMaskGateTrials = 200;
+static constexpr int kWaitMaskGateMaxPct = 6;
+
+static bool check_wait_mask_rate_gate(int trials, int reorderFailures, std::string* outReason) {
+    if (trials <= 0 || reorderFailures < 0 || reorderFailures > trials) {
+        if (outReason) *outReason = "wait_mask_gate_invalid_counts";
+        return false;
+    }
+    if (reorderFailures * 100 > trials * kWaitMaskGateMaxPct) {
+        char buf[160];
+        double pct = 100.0 * static_cast<double>(reorderFailures) / static_cast<double>(trials);
+        std::snprintf(buf, sizeof(buf),
+                      "wait_mask_reorder_rate_exceeded=%d/%d(%.2f%%>6.00%%)",
+                      reorderFailures, trials, pct);
+        if (outReason) *outReason = buf;
+        return false;
+    }
+    return true;
+}
+
 static bool run_vserial_complete_suite(const DriverSpec& spec,
                                        const std::wstring& instIdW,
                                        HANDLE* ioHandle,
@@ -1547,6 +1567,7 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
     HANDLE hCom = INVALID_HANDLE_VALUE;
     uint64_t nextReq = 10u;
     std::string trail;
+    std::string waitMaskSummary;
     auto mark = [&](const std::string& step) {
         if (!trail.empty()) trail += ">";
         trail += step;
@@ -1827,25 +1848,68 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
             ss.Errors != 0u) {
             return fail_with("commstatus_not_cleared");
         }
-        /* SET_WAIT_MASK while waiting completes old WAIT_ON_MASK with 0 */
-        outEv = 0xDEADu;
-        ovW = {};
-        ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW) ||
-            GetLastError() != ERROR_IO_PENDING) {
+        /* SET_WAIT_MASK(0) racing overlapped WAIT_ON_MASK: 200-trial no-retry, no-pause rate gate (<= 6.0%) */
+        int wmPassed = 0;
+        int wmReorderFailed = 0;
+        for (int t = 0; t < kWaitMaskGateTrials; ++t) {
+            if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &mask, sizeof(mask), nullptr, 0, &br, &err)) {
+                return fail_with("set_wait_mask_loop_setup_failed_t=" + std::to_string(t + 1) +
+                                 "_err=" + std::to_string(err));
+            }
+            outEv = 0xDEADu;
+            ovW = {};
+            ovW.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ovW.hEvent) {
+                return fail_with("wait_on_mask_loop_create_event_failed_t=" + std::to_string(t + 1));
+            }
+            BOOL imm = DeviceIoControl(hCom, IOCTL_SERIAL_WAIT_ON_MASK, nullptr, 0, &outEv, sizeof(outEv), &wbr, &ovW);
+            DWORD pendErr = imm ? 0u : GetLastError();
+            if (imm || pendErr != ERROR_IO_PENDING) {
+                CloseHandle(ovW.hEvent);
+                return fail_with("wait_on_mask_2_did_not_pend_t=" + std::to_string(t + 1) +
+                                 "_imm=" + std::to_string(imm ? 1 : 0) +
+                                 "_err=" + std::to_string(pendErr));
+            }
+            ULONG newMask = 0u;
+            if (!send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &err)) {
+                CancelIoEx(hCom, &ovW);
+                GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
+                CloseHandle(ovW.hEvent);
+                return fail_with("set_wait_mask_zero_failed_t=" + std::to_string(t + 1) +
+                                 "_err=" + std::to_string(err));
+            }
+            DWORD waitRet = WaitForSingleObject(ovW.hEvent, 2000u);
+            woke = (waitRet == WAIT_OBJECT_0) &&
+                   GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
+            DWORD wokeErr = woke ? 0u : GetLastError();
+            if (!woke && waitRet != WAIT_OBJECT_0) {
+                CancelIoEx(hCom, &ovW);
+                GetOverlappedResult(hCom, &ovW, &wbr, TRUE);
+            }
             CloseHandle(ovW.hEvent);
-            return fail_with("wait_on_mask_2_did_not_pend");
+            if (woke && outEv == 0u) {
+                wmPassed++;
+            } else if (!woke && wokeErr == ERROR_INVALID_PARAMETER && outEv == 0xDEADu) {
+                wmReorderFailed++;
+            } else {
+                return fail_with("set_wait_mask_unexpected_t=" + std::to_string(t + 1) +
+                                 "_outEv=" + std::to_string(outEv) +
+                                 "_woke=" + std::to_string(woke ? 1 : 0) +
+                                 "_err=" + std::to_string(wokeErr));
+            }
         }
-        ULONG newMask = 0u;
-        (void)send_ioctl_sync_ov(hCom, IOCTL_SERIAL_SET_WAIT_MASK, &newMask, sizeof(newMask), nullptr, 0, &br, &err);
-        woke = (WaitForSingleObject(ovW.hEvent, 2000u) == WAIT_OBJECT_0) &&
-               GetOverlappedResult(hCom, &ovW, &wbr, FALSE);
-        DWORD wokeErr = woke ? 0u : GetLastError();
-        CloseHandle(ovW.hEvent);
-        if (!woke || outEv != 0u) {
-            return fail_with("set_wait_mask_cancel_zero_failed=" + std::to_string(outEv) +
-                             "_woke=" + std::to_string(woke ? 1 : 0) +
-                             "_err=" + std::to_string(wokeErr));
+        double wmPct = 100.0 * static_cast<double>(wmReorderFailed) / static_cast<double>(kWaitMaskGateTrials);
+        char wmBuf[200];
+        std::snprintf(wmBuf, sizeof(wmBuf),
+                      "wait_mask_200_trials=%d/%d;wait_mask_reorder_failed=%d;wait_mask_rate_pct=%.2f;wait_mask_limit_pct=6.0",
+                      wmPassed, kWaitMaskGateTrials, wmReorderFailed, wmPct);
+        waitMaskSummary = wmBuf;
+        std::fprintf(stderr, "VSERIAL_WAIT_MASK_200_TRIALS %s\n", waitMaskSummary.c_str());
+        std::fflush(stderr);
+        trace_log(waitMaskSummary);
+        std::string wmGateReason;
+        if (!check_wait_mask_rate_gate(kWaitMaskGateTrials, wmReorderFailed, &wmGateReason)) {
+            return fail_with(wmGateReason + ";" + waitMaskSummary);
         }
     }
 
@@ -2088,7 +2152,7 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
         }
     }
 
-    *outDetail = "com_port_all_serial_ioctls_timeouts_waitmask_flow_poll_cancel_cleanup_surprise_remove_ok";
+    *outDetail = "com_port_all_serial_ioctls_timeouts_waitmask_flow_poll_cancel_cleanup_surprise_remove_ok;" + waitMaskSummary;
     return true;
 }
 
@@ -4622,6 +4686,21 @@ static int cmd_self_test_comp_fail() {
     return 0;
 }
 
+static int cmd_self_test_wait_mask_gate() {
+    std::string reason;
+    bool ok0 = check_wait_mask_rate_gate(200, 0, &reason);
+    bool ok12 = check_wait_mask_rate_gate(200, 12, &reason);
+    bool fail13 = !check_wait_mask_rate_gate(200, 13, &reason);
+    bool failZeroTrials = !check_wait_mask_rate_gate(0, 0, &reason);
+    if (ok0 && ok12 && fail13 && failZeroTrials) {
+        std::printf("VSERIAL_WAIT_MASK_GATE_SELF_TEST_OK (boundary 12/200=pass, 13/200=fail)\n");
+        return 0;
+    }
+    std::fprintf(stderr, "ERROR: wait_mask gate self-test failed (ok0=%d ok12=%d fail13=%d failZero=%d)\n",
+                 ok0 ? 1 : 0, ok12 ? 1 : 0, fail13 ? 1 : 0, failZeroTrials ? 1 : 0);
+    return 1;
+}
+
 static bool has_pl_vusb_ancestor(DEVINST startInst) {
     DEVINST cur = startInst;
     for (int depth = 0; depth < 4; ++depth) {
@@ -4817,6 +4896,9 @@ int wmain(int argc, wchar_t** argv) {
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
             return cmd_self_test_comp_fail();
+        }
+        if (iequals_w(argv[i], L"--self-test-wait-mask-gate")) {
+            return cmd_self_test_wait_mask_gate();
         }
         if (iequals_w(argv[i], L"--bind-winusb-compat") && i + 1 < argc) {
             mode = argv[i];

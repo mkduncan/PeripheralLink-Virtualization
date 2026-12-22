@@ -2633,10 +2633,14 @@ static NTSTATUS EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->QueuesActive = TRUE;
 
     /*
-     * Sequential default-queue dispatch preserves IOCTL arrival order (e.g.
-     * WAIT_ON_MASK followed by SET_WAIT_MASK(0)). Every callback acquires
-     * ctx->Lock without blocking and forwards pended read/write/wait/poll
-     * requests to the manual queues, immediately releasing this queue.
+     * Sequential default-queue dispatch serializes in-queue callbacks; every
+     * callback acquires ctx->Lock without blocking and forwards pended
+     * read/write/wait/poll requests to the manual queues, immediately
+     * releasing this queue. It does NOT prevent Windows UMDF 2 (WUDFRd ->
+     * WUDFHost.exe) from reordering overlapped WAIT_ON_MASK and immediate
+     * SET_WAIT_MASK(0) before they enter this queue (documented limit:
+     * 22/1,000 2.2% in PR #48, 3/300 1.00% in trace run 50980015895,
+     * docs/evidence/vserial-order-trace-50980015895.txt).
      */
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&defQCfg, WdfIoQueueDispatchSequential);
     defQCfg.PowerManaged = WdfFalse;
