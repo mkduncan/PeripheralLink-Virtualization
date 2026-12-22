@@ -24,6 +24,18 @@ void pl_vnet_core_init(PlVNetCoreState* st, uint64_t device_id, uint8_t mac_last
 }
 
 _Use_decl_annotations_
+bool pl_vnet_mac_is_valid_local_unicast(const uint8_t mac[6]) {
+    if (!mac) return false;
+    if ((mac[0] & 0x01u) != 0u) return false; /* reject multicast/broadcast */
+    if ((mac[0] & 0x02u) == 0u) return false; /* require locally administered */
+    if (mac[0] == 0x02u && mac[1] == 0u && mac[2] == 0u &&
+        mac[3] == 0u && mac[4] == 0u && mac[5] == 0u) {
+        return false;
+    }
+    return true;
+}
+
+_Use_decl_annotations_
 void pl_vnet_core_attach_datapath(PlVNetCoreState* st, PlVNetDatapath* dp) {
     if (!st) return;
     st->dp = dp;
@@ -1491,24 +1503,40 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE Device,
     NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES rxFilterCaps;
     NET_ADAPTER_TX_CAPABILITIES txCaps;
     NET_ADAPTER_RX_CAPABILITIES rxCaps;
-    NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
+    NET_ADAPTER_LINK_LAYER_ADDRESS permMac;
+    NET_ADAPTER_LINK_LAYER_ADDRESS curMac;
+    NETCONFIGURATION netCfg = NULL;
     uint32_t mtu;
     bool linkUp;
     uint32_t speedMbps;
     NTSTATUS status;
 
     WdfSpinLockAcquire(ctx->Lock);
-    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6u, ctx->Core.mac_addr);
+    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&permMac, 6u, ctx->Core.mac_addr);
+    curMac = permMac;
     mtu = ctx->Core.mtu;
     linkUp = ctx->Core.link_up;
     speedMbps = ctx->Core.speed_mbps;
     WdfSpinLockRelease(ctx->Lock);
 
+    if (NT_SUCCESS(NetAdapterOpenConfiguration(ctx->Adapter, WDF_NO_OBJECT_ATTRIBUTES, &netCfg))) {
+        NET_ADAPTER_LINK_LAYER_ADDRESS overrideMac;
+        if (NT_SUCCESS(NetConfigurationQueryLinkLayerAddress(netCfg, &overrideMac)) &&
+            overrideMac.Length == 6u &&
+            pl_vnet_mac_is_valid_local_unicast(overrideMac.Address)) {
+            WdfSpinLockAcquire(ctx->Lock);
+            memcpy(ctx->Core.mac_addr, overrideMac.Address, 6u);
+            WdfSpinLockRelease(ctx->Lock);
+            NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&curMac, 6u, overrideMac.Address);
+        }
+        NetConfigurationClose(netCfg);
+    }
+
     NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&linkCaps, 1000000000ULL, 1000000000ULL);
     NetAdapterSetLinkLayerCapabilities(ctx->Adapter, &linkCaps);
     NetAdapterSetLinkLayerMtuSize(ctx->Adapter, mtu);
-    NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &macAddr);
-    NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &macAddr);
+    NetAdapterSetPermanentLinkLayerAddress(ctx->Adapter, &permMac);
+    NetAdapterSetCurrentLinkLayerAddress(ctx->Adapter, &curMac);
     NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&rxFilterCaps, EvtAdapterSetReceiveFilter);
     rxFilterCaps.SupportedPacketFilters = (NET_PACKET_FILTER_FLAGS)(
         NetPacketFilterFlagDirected |
