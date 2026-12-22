@@ -1904,8 +1904,6 @@ static bool run_vserial_complete_suite(const DriverSpec& spec,
                       "wait_mask_200_trials=%d/%d;wait_mask_reorder_failed=%d;wait_mask_rate_pct=%.2f;wait_mask_limit_pct=6.0",
                       wmPassed, kWaitMaskGateTrials, wmReorderFailed, wmPct);
         waitMaskSummary = wmBuf;
-        std::fprintf(stderr, "VSERIAL_WAIT_MASK_200_TRIALS %s\n", waitMaskSummary.c_str());
-        std::fflush(stderr);
         trace_log(waitMaskSummary);
         std::string wmGateReason;
         if (!check_wait_mask_rate_gate(kWaitMaskGateTrials, wmReorderFailed, &wmGateReason)) {
