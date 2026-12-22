@@ -397,9 +397,12 @@ function Invoke-BridgePass([string]$Tag, [int]$WirePort, [string]$LocalIp, [stri
                 throw "Guest B data receiver timed out ($Tag)"
             }
             $rxProc.WaitForExit()
-            # Signal A that B's receiver has finished so neither side tears down the L2 bridge early
-            $null = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", "DONE!", "--no-reply", "--timeout", "5000")
-            Start-Sleep -Milliseconds 500
+            # Signal A that B's receiver has finished (repeat 5x for 5% loss & bind-race tolerance)
+            for ($d = 0; $d -lt 5; $d++) {
+                $null = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", "DONE!", "--no-reply", "--timeout", "5000")
+                Start-Sleep -Milliseconds 400
+            }
+            Start-Sleep -Milliseconds 1500
             $rxStdout = if (Test-Path $rxOut) { Get-Content -Raw $rxOut } else { "" }
             $rxStderr = if (Test-Path $rxErr) { Get-Content -Raw $rxErr } else { "" }
             if ($rxProc.ExitCode -ne 0) {
@@ -412,10 +415,10 @@ function Invoke-BridgePass([string]$Tag, [int]$WirePort, [string]$LocalIp, [stri
                 foreach ($line in Get-Content -Path $jsonl) {
                     if (-not $line.Trim()) { continue }
                     $row = $line | ConvertFrom-Json
-                    $len = [int]$row.len
+                    $len = [int]$row.bytes
                     if ($len -lt $minLen) { $minLen = $len }
                     if ($len -gt $maxLen) { $maxLen = $len }
-                    $sq = Decode-SeqFromHex ([string]$row.hex)
+                    $sq = Decode-SeqFromHex ([string]$row.payload_hex)
                     if ($sq -ge 0) { [void]$seen.Add($sq) }
                 }
             }
@@ -424,9 +427,9 @@ function Invoke-BridgePass([string]$Tag, [int]$WirePort, [string]$LocalIp, [stri
 
             $postNb = Get-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -ErrorAction SilentlyContinue
             $arpDyn = ($null -ne $postNb -and $postNb.State -ne "Permanent" -and $postNb.LinkLayerAddress -eq "02-50-4C-00-00-01")
-            Write-RigLog "Guest B pass ($Tag) done: received=$($rj.received_count) min=$minLen max=$maxLen missing=$($missing.Count) arp_dyn=$arpDyn"
+            Write-RigLog "Guest B pass ($Tag) done: received=$($rj.count) min=$minLen max=$maxLen missing=$($missing.Count) arp_dyn=$arpDyn"
             return [ordered]@{
-                received_count = [int]$rj.received_count
+                received_count = [int]$rj.count
                 min_len        = $minLen
                 max_len        = $maxLen
                 sha256         = [string]$rj.sha256
@@ -435,7 +438,10 @@ function Invoke-BridgePass([string]$Tag, [int]$WirePort, [string]$LocalIp, [stri
                 arp_dynamic    = [bool]$arpDyn
             }
         } else {
-            # Role A: sender
+            # Role A: sender (allow inbound UDP 19104 for READY!/DONE! control acks inside disposable guest)
+            $ruleA = "PLVNetUdp_${Tag}_19104"
+            Remove-NetFirewallRule -DisplayName $ruleA -ErrorAction SilentlyContinue | Out-Null
+            New-NetFirewallRule -DisplayName $ruleA -Direction Inbound -Protocol UDP -LocalPort 19104 -Action Allow | Out-Null
             $batchPath = Join-Path $env:TEMP "batch_1000_$Tag.hex"
             New-BatchHex1000 $batchPath
             $ready = $false
@@ -449,7 +455,7 @@ function Invoke-BridgePass([string]$Tag, [int]$WirePort, [string]$LocalIp, [stri
             $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19101?local_bind=${LocalIp}&local_port=19102", "--batch-hex", $batchPath, "--pace-us", "2500", "--no-reply", "--timeout", "60000")
             if ($tx.ExitCode -ne 0) { throw "Guest A batch send failed ($Tag): $($tx.Output)" }
             # Wait for B's DONE! ack so we do not close the L2 bridge while datagrams are still in flight
-            $doneWait = Invoke-Native $plCli @("--json", "receive", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "--count", "1", "--idle-timeout-ms", "30000", "--timeout", "45000")
+            $doneWait = Invoke-Native $plCli @("--json", "receive", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "--count", "1", "--idle-timeout-ms", "45000", "--timeout", "60000")
             Write-RigLog "Guest A DONE wait ($Tag): rc=$($doneWait.ExitCode)"
             if ($doneWait.ExitCode -ne 0) { throw "Guest A timed out waiting for Guest B DONE! ($Tag): $($doneWait.Output)" }
             $tj = $tx.Output | ConvertFrom-Json
