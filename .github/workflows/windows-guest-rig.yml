@@ -335,6 +335,59 @@ jobs:
           path: ${{ runner.temp }}/win-guest-results
           retention-days: 14
 
+  windows-two-guest-udp:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.force_bugcheck == true) }}
+    name: "Two Windows Guests UDP via pl_vnet + SDK pl-cli.exe"
+    runs-on: ubuntu-24.04
+    needs: build-unsigned-drivers
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: PeripheralLink-Virtualization
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-guest-unsigned-stage
+          path: ${{ runner.temp }}/win-guest-stage
+      - name: Self-Test L2 Bridge (Unix & Loopback TCP, Clean + 5% Loss)
+        run: python3 PeripheralLink-Virtualization/rigs/windows-guest/vnet_l2_bridge.py --self-test
+      - name: Read Pinned SDK Tag & SHA (siblings.lock)
+        id: lock
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("PeripheralLink-Virtualization/siblings.lock", "r", encoding="utf-8") as f:
+              sibs = {s["repo"]: s for s in json.load(f)["siblings"]}
+          print(f"sdk_tag={sibs['mkduncan/PeripheralLink']['tag']}")
+          print(f"sdk_sha={sibs['mkduncan/PeripheralLink']['sha']}")
+          PY
+      - name: Run Dual Server 2025 Eval KVM Guests UDP Exchange
+        env:
+          SDK_TAG: ${{ steps.lock.outputs.sdk_tag }}
+          PL_RUN_ID: ${{ github.run_id }}
+          PL_LAB_COMMIT: ${{ github.sha }}
+          PL_SDK_COMMIT: ${{ steps.lock.outputs.sdk_sha }}
+        run: |
+          chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh
+          bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh \
+            "${{ runner.temp }}/win-guest-stage" \
+            "${{ runner.temp }}/win-two-guest-results"
+      - name: Sanitize Results (Ensure Zero *.dmp Crash Dumps Uploaded)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d "${{ runner.temp }}/win-two-guest-results" ]; then
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh "${{ runner.temp }}/win-two-guest-results"
+            bash PeripheralLink-Virtualization/rigs/windows-guest/sanitize_results_for_upload.sh --check-only "${{ runner.temp }}/win-two-guest-results"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-two-guest-udp-reports
+          path: ${{ runner.temp }}/win-two-guest-results
+          retention-days: 14
+
   forced-bugcheck-cdb-self-test:
     name: "Forced Bugcheck In-Guest cdb.exe Self-Test (pl_vhid, Zero .dmp Upload)"
     runs-on: ubuntu-24.04

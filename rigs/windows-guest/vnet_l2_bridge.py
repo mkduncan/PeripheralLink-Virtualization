@@ -393,6 +393,155 @@ def _run_split_frame_and_disconnect_checks(tmp: Path) -> None:
         cb.close()
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Two-port L2 Ethernet switch for pl_vnet guest bridging.")
+    ap.add_argument("--sock-a", help="Unix domain socket path for guest A")
+    ap.add_argument("--sock-b", help="Unix domain socket path for guest B")
+    ap.add_argument("--tcp-port-a", type=int, help="Loopback TCP listen port on 127.0.0.1 for guest A")
+    ap.add_argument("--tcp-port-b", type=int, help="Loopback TCP listen port on 127.0.0.1 for guest B")
+    ap.add_argument("--loss-pct", type=int, default=0, choices=(0, 5), help="Deterministic planted A->B UDP loss percent")
+    ap.add_argument("--udp-port", type=int, default=19101, help="Target UDP destination port for loss accounting")
+    ap.add_argument("--drop-log", help="Write JSON drop log and bridge stats to this path")
+    ap.add_argument("--self-test", action="store_true", help="Run loopback L2 bridge self-test")
+    return ap
+
+
+def _run_tcp_cli_scenario(loss_pct: int, drop_log: Path) -> tuple[dict, str, str, list[int]]:
+    import subprocess
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    pa = _free_port()
+    pb = _free_port()
+    while pb == pa:
+        pb = _free_port()
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            __file__,
+            "--tcp-port-a", str(pa),
+            "--tcp-port-b", str(pb),
+            "--loss-pct", str(loss_pct),
+            "--udp-port", "19101",
+            "--drop-log", str(drop_log),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def _connect_retry(port: int) -> socket.socket:
+        deadline = time.monotonic() + 5.0
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                return socket.create_connection(("127.0.0.1", port), timeout=1.0)
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.05)
+        raise RuntimeError(f"failed to connect to tcp port {port}: {last_err}")
+
+    try:
+        # Connect B before A intentionally to prove concurrent accept never deadlocks
+        cb = _connect_retry(pb)
+        ca = _connect_retry(pa)
+        cb.settimeout(3.0)
+        ca.settimeout(3.0)
+
+        mac_a = bytes.fromhex("02504c000001")
+        mac_b = bytes.fromhex("02504c000002")
+        ip_a = socket.inet_aton("192.0.2.2")
+        ip_b = socket.inet_aton("192.0.2.3")
+        bcast = b"\xff\xff\xff\xff\xff\xff"
+        port = 19101
+        arp_req = _build_arp_frame(mac_a, bcast, 1, mac_a, ip_a, b"\x00" * 6, ip_b)
+        arp_rep = _build_arp_frame(mac_b, mac_a, 2, mac_b, ip_b, mac_a, ip_a)
+        received_seqs: set[int] = set()
+        rx_hasher = hashlib.sha256()
+        tx_hasher = hashlib.sha256()
+        rx_done = threading.Event()
+
+        def _rx_worker() -> None:
+            got_arp = recv_frame(cb)
+            assert got_arp == arp_req
+            send_frame(cb, arp_rep)
+            while not rx_done.is_set():
+                try:
+                    f = recv_frame(cb)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if f is None:
+                    break
+                uinfo = _parse_udp_info(f)
+                assert uinfo is not None
+                _, pay = uinfo
+                seq = decode_datagram_seq(pay)
+                assert seq is not None
+                received_seqs.add(seq)
+                rx_hasher.update(struct.pack(">HH", seq, len(pay)) + pay)
+
+        rthr = threading.Thread(target=_rx_worker, daemon=True)
+        rthr.start()
+        send_frame(ca, arp_req)
+        assert recv_frame(ca) == arp_rep
+        for seq in range(TOTAL_DATAGRAMS):
+            pay = encode_datagram_payload(seq)
+            tx_hasher.update(struct.pack(">HH", seq, len(pay)) + pay)
+            send_frame(ca, _build_eth_ipv4_udp(mac_a, mac_b, ip_a, ip_b, 40000, port, pay))
+
+        expected_rx = TOTAL_DATAGRAMS - (50 if loss_pct == 5 else 0)
+        deadline = time.monotonic() + 8.0
+        while len(received_seqs) < expected_rx and time.monotonic() < deadline:
+            time.sleep(0.01)
+        rx_done.set()
+        ca.close()
+        cb.close()
+        rthr.join(timeout=3.0)
+        stdout, stderr = proc.communicate(timeout=5.0)
+        assert proc.returncode == 0, f"TCP bridge exit={proc.returncode} stderr={stderr}"
+        stats = json.loads(stdout)
+        gaps = sorted(set(range(TOTAL_DATAGRAMS)) - received_seqs)
+        return stats, tx_hasher.hexdigest(), rx_hasher.hexdigest(), gaps
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def _accept_pair_concurrent(sa: socket.socket, sb: socket.socket) -> tuple[socket.socket, socket.socket]:
+    res: dict[str, socket.socket] = {}
+    errs: list[Exception] = []
+
+    def _acc(key: str, srv: socket.socket) -> None:
+        try:
+            conn, _ = srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) if srv.family == socket.AF_INET else None
+            res[key] = conn
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errs.append(exc)
+
+    ta = threading.Thread(target=_acc, args=("a", sa), daemon=True)
+    tb = threading.Thread(target=_acc, args=("b", sb), daemon=True)
+    ta.start()
+    tb.start()
+    ta.join()
+    tb.join()
+    if errs:
+        for c in res.values():
+            try:
+                c.close()
+            except OSError:
+                pass
+        raise errs[0]
+    return res["a"], res["b"]
+
+
 def run_self_test() -> int:
     # Verify payload lengths strictly span 1..1472 bytes and every seq round-trips
     lengths = [len(encode_datagram_payload(s)) for s in range(TOTAL_DATAGRAMS)]
@@ -418,23 +567,23 @@ def run_self_test() -> int:
 
         _run_split_frame_and_disconnect_checks(tmp)
 
+        tcp_clean_stats, tcp_tx_sha, tcp_rx_sha, tcp_clean_gaps = _run_tcp_cli_scenario(0, tmp / "tcp_clean.json")
+        assert tcp_clean_stats["arp_requests"] == 1 and tcp_clean_stats["arp_replies"] == 1, tcp_clean_stats
+        assert tcp_clean_stats["dropped_count"] == 0 and not tcp_clean_gaps, (tcp_clean_stats, tcp_clean_gaps)
+        assert tcp_tx_sha == tcp_rx_sha
+
+        tcp_loss_log = tmp / "tcp_loss5.json"
+        tcp_loss_stats, _, _, tcp_loss_gaps = _run_tcp_cli_scenario(5, tcp_loss_log)
+        tcp_disk_log = json.loads(tcp_loss_log.read_text(encoding="utf-8"))
+        assert tcp_loss_stats["dropped_count"] == 50, tcp_loss_stats
+        assert tcp_loss_gaps == tcp_disk_log["dropped_seqs"]
+
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
         f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
-        "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true"
+        "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true"
     )
     return 0
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Two-port L2 Ethernet switch for pl_vnet guest bridging.")
-    ap.add_argument("--sock-a", help="Unix domain socket path for guest A")
-    ap.add_argument("--sock-b", help="Unix domain socket path for guest B")
-    ap.add_argument("--loss-pct", type=int, default=0, choices=(0, 5), help="Deterministic planted A->B UDP loss percent")
-    ap.add_argument("--udp-port", type=int, default=19101, help="Target UDP destination port for loss accounting")
-    ap.add_argument("--drop-log", help="Write JSON drop log and bridge stats to this path")
-    ap.add_argument("--self-test", action="store_true", help="Run loopback L2 bridge self-test")
-    return ap
 
 
 def main() -> int:
@@ -444,25 +593,43 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if not args.sock_a or not args.sock_b:
-        ap.error("--sock-a and --sock-b are required unless --self-test is passed")
-    if not hasattr(socket, "AF_UNIX"):
+    use_unix = bool(args.sock_a or args.sock_b)
+    use_tcp = (args.tcp_port_a is not None) or (args.tcp_port_b is not None)
+    if use_unix and use_tcp:
+        ap.error("--sock-a/--sock-b and --tcp-port-a/--tcp-port-b are mutually exclusive")
+    if use_tcp:
+        if args.tcp_port_a is None or args.tcp_port_b is None:
+            ap.error("Both --tcp-port-a and --tcp-port-b are required in TCP mode")
+        if not (1 <= args.tcp_port_a <= 65535 and 1 <= args.tcp_port_b <= 65535) or args.tcp_port_a == args.tcp_port_b:
+            ap.error("--tcp-port-a and --tcp-port-b must be distinct ports in 1..65535")
+    elif not args.sock_a or not args.sock_b:
+        ap.error("Specify --sock-a/--sock-b, --tcp-port-a/--tcp-port-b, or --self-test")
+    elif not hasattr(socket, "AF_UNIX"):
         print("ERROR: Unix domain socket mode requires POSIX/Linux", file=sys.stderr)
         return 2
 
-    for sp in (args.sock_a, args.sock_b):
-        if os.path.exists(sp):
-            os.unlink(sp)
-    sa = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sb = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sa.bind(args.sock_a)
-    sb.bind(args.sock_b)
-    sa.listen(1)
-    sb.listen(1)
-    ca = cb = None
+    sa = sb = ca = cb = None
     try:
-        ca, _ = sa.accept()
-        cb, _ = sb.accept()
+        if use_tcp:
+            sa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sa.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sb.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sa.bind(("127.0.0.1", args.tcp_port_a))
+            sb.bind(("127.0.0.1", args.tcp_port_b))
+            sa.listen(1)
+            sb.listen(1)
+        else:
+            for sp in (args.sock_a, args.sock_b):
+                if os.path.exists(sp):
+                    os.unlink(sp)
+            sa = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sb = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sa.bind(args.sock_a)
+            sb.bind(args.sock_b)
+            sa.listen(1)
+            sb.listen(1)
+        ca, cb = _accept_pair_concurrent(sa, sb)
         stop_ev = threading.Event()
         bridge = L2Bridge(
             loss_pct=args.loss_pct,
@@ -478,12 +645,13 @@ def main() -> int:
                     s.close()
                 except OSError:
                     pass
-        for sp in (args.sock_a, args.sock_b):
-            try:
-                if os.path.exists(sp):
-                    os.unlink(sp)
-            except OSError:
-                pass
+        if not use_tcp:
+            for sp in (args.sock_a, args.sock_b):
+                try:
+                    if sp and os.path.exists(sp):
+                        os.unlink(sp)
+                except OSError:
+                    pass
     return 0
 
 
