@@ -373,7 +373,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+        with:
+          fetch-depth: 0
         with:
           pattern: virt-pkg-*
           path: staged-dl
@@ -438,11 +439,22 @@ jobs:
             echo "::error::plant_package_fault must never be enabled on a tag release"
             exit 1
           fi
-          TODAY_UTC="$(date -u +%Y-%m-%d)"
           if [ "$IS_TAG" = "true" ]; then
             TARGET_VER="${GITHUB_REF_NAME#v}"
             ENFORCE_PUBLISH_DATE="true"
+            git fetch --tags --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" >/dev/null 2>&1 || true
+            TODAY_UTC="$(python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import datetime, subprocess, sys
+          tag = sys.argv[1]
+          out = subprocess.check_output(["git", "for-each-ref", "--format=%(objecttype) %(taggerdate:unix) %(creatordate:unix)", f"refs/tags/{tag}"], text=True).strip()
+          parts = out.split()
+          ts = parts[1] if len(parts) >= 2 and parts[0] == "tag" and parts[1].isdigit() else (parts[-1] if parts and parts[-1].isdigit() else "")
+          assert ts, f"Could not resolve UTC date for tag {tag}: {out!r}"
+          print(datetime.datetime.fromtimestamp(int(ts), tz=datetime.timezone.utc).strftime("%Y-%m-%d"))
+          PY
+          )"
           else
+            TODAY_UTC="$(date -u +%Y-%m-%d)"
             TARGET_VER="$(python3 -c 'import re; txt=open("CMakeLists.txt", encoding="utf-8").read(); print(re.search(r"project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt).group(1))')"
             if gh api "repos/${{ github.repository }}/releases/tags/v${TARGET_VER}" --jq '.draft' 2>/dev/null | grep -qx 'false'; then
               ENFORCE_PUBLISH_DATE="false"
@@ -540,7 +552,7 @@ jobs:
               f"{dv_lines['pl_vhid']}\n"
               f"{dv_lines['pl_vnet']} SDK UDP **V3** verified across `pl_vnet` (`pl_vnet_sdk_udp_ok=true`, `SDK_PL_VNET_UDP_V3_OK`, `VNET_ADAPTER_STATS_OK`) on both hosted ({win_hosted_rig_url}) and KVM guest ({win_guest_rig_url}) rigs.\n"
               f"{dv_lines['pl_vusb']} All 5 in-box class drivers bound, `comp_fail=0` (zero `vusb:comp_fail` trace hits, `--self-test-comp-fail` gate verified in both Windows rigs), and pinned SDK `{sdk_sha}` (`{sdk_tag}`) `test_windows_winusb_v4` passed `1..4096` B loopback, injected-tree `unverified` assertion (`other_native_injected_checked={injected_checked}`, `planted_v4_rejected={str(injected_rejected).lower()}`), and `SDK_WINDOWS_WINUSB_V4_OK` on both rigs; the live non-`pl_vusb` WinUSB check (`other_native_live_checked={live_checked}`, `live_other_planted_v4_rejected={str(live_rejected).lower()}`) ran in the Windows KVM guest rig ({win_guest_rig_url}) only.\n"
-              f"- **`pl_vserial.dll` (UMDF 2.33, V3, user-mode driver):** test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI run {win_guest_rig_url} (kernel Driver Verifier does not apply to UMDF; UMDF framework verifier `VerifierOn=1` read back before the COM port suite and pinned-SDK `{sdk_sha}` `pl-cli.exe` parity in both {win_hosted_rig_url} and {win_guest_rig_url}; BOTH hosted and KVM rigs pass the SDK null-modem pair modem-line test `SDK_PL_VSERIAL_NULLMODEM_V3_OK` for DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data, while `--single` fails as expected over a single unpaired COM port). Known UMDF 2 limit: `IOCTL_SERIAL_WAIT_ON_MASK` followed immediately by `IOCTL_SERIAL_SET_WAIT_MASK(0)` can return `ERROR_INVALID_PARAMETER` (`87`) because Windows UMDF 2 (`WUDFRd` -> `WUDFHost.exe`) reorders the two IOCTLs `18-20 us` before `pl_vserial`'s sequential default queue (1,000-trial KVM rate: `22/1,000` `2.2%` sequential in PR #48 vs `30/1,000` `3.0%` parallel in PR #47, Fisher `p = 0.32`; 3-layer trace `3/300` `1.00%` on commit `f24eb7a` in https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50980015895, archived in `docs/evidence/vserial-order-trace-50980015895.txt`; per-push 200-trial KVM gate in {win_guest_rig_url}: `{wm_trials_str}` passed, `{wm_fail_str}/200` `{wm_pct_str}%` failed, threshold `<= 6.0%`). COM-port users should cancel overlapped `WaitCommEvent` with `CancelIoEx(hCom, &ov)` rather than immediate `SetCommMask(hCom, 0)`, or treat `ERROR_INVALID_PARAMETER` (`87`) after an immediate `SetCommMask(hCom, 0)` as an already-cleared mask (`PeripheralLink` SDK serial code does not call `WaitCommEvent` or `SetCommMask`).\n"
+              f"- **`pl_vserial.dll` (UMDF 2.33, V3, user-mode driver):** test-signed with a throwaway certificate and loaded in a disposable virtual machine, in CI run {win_guest_rig_url} (kernel Driver Verifier does not apply to UMDF; UMDF framework verifier `VerifierOn=1` read back before the COM port suite and pinned-SDK `{sdk_sha}` `pl-cli.exe` parity in both {win_hosted_rig_url} and {win_guest_rig_url}; BOTH hosted and KVM rigs pass the SDK null-modem pair modem-line test `SDK_PL_VSERIAL_NULLMODEM_V3_OK` for DTR/DSR/DCD, RTS/CTS, ring RI, break `EV_BREAK`+`CE_BREAK`, and data, while `--single` fails as expected over a single unpaired COM port). Known UMDF 2 limit: `IOCTL_SERIAL_WAIT_ON_MASK` followed immediately by `IOCTL_SERIAL_SET_WAIT_MASK(0)` can return `ERROR_INVALID_PARAMETER` (`87`) because Windows UMDF 2 (`WUDFRd` -> `WUDFHost.exe`) reorders the two IOCTLs `18-20 us` before `pl_vserial`'s sequential default queue (1,000-trial KVM rate: `22/1,000` `2.2%` sequential in PR #48 vs `30/1,000` `3.0%` parallel in PR #47, Fisher `p = 0.32`; 2-layer trace (caller and driver; where between them the order changes is an inference) `3/300` `1.00%` on commit `f24eb7a` in https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/50980015895, archived in `docs/evidence/vserial-order-trace-50980015895.txt`; per-push 200-trial KVM gate in {win_guest_rig_url}: `{wm_trials_str}` passed, `{wm_fail_str}/200` `{wm_pct_str}%` failed, threshold `<= 6.0%`). COM-port users should cancel overlapped `WaitCommEvent` with `CancelIoEx(hCom, &ov)` rather than immediate `SetCommMask(hCom, 0)`, or treat `ERROR_INVALID_PARAMETER` (`87`) after an immediate `SetCommMask(hCom, 0)` as an already-cleared mask (`PeripheralLink` SDK serial code does not call `WaitCommEvent` or `SetCommMask`).\n"
               f"- **Forced-Bugcheck In-Guest Crash-Dump Self-Test (`pl_vhid`, zero `.dmp` uploaded):** gated on every push to `main` (passed inside {win_guest_rig_url}) and in `release.yml` `workflow_dispatch` dry-runs (`FORCED_BUGCHECK_CDB_ANALYSIS_OK`, `dmps=0`).\n"
               f"- **`pl_vtty` (Linux out-of-tree TTY module, `linux/kmod/pl_vtty/`, `GPL-2.0-only`, V3):** verified on pinned Linux `6.6.165` LTS and `6.12.123` LTS (`KASAN`+`UBSAN`+`lockdep`) with pinned SDK `{sdk_sha}` (Ubuntu `6.8` ran the module C runtime test only, not the SDK test), including clean `dmesg` and logged module unload (`PL_VTTY_UNLOAD_OK`) in {linux_rig_url}.\n"
               f"- **Linux `dummy_hcd` / ConfigFS USB (V4), `mac80211_hwsim` Wi-Fi (V4), `/dev/uhid` and `hci_vhci` (V3), PTY and `netns`/`veth` (V3):** verified in {linux_rig_url} and {ci_url}.\n"
