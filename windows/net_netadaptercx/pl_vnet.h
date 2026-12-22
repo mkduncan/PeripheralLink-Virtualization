@@ -68,7 +68,7 @@ extern "C" {
 #define PL_VNET_MAX_MTU           9000u
 #define PL_VNET_MIN_ETH_FRAME     14u
 #define PL_VNET_MAX_FRAME_BYTES   PL_CONTRACT_MAX_ETH_FRAME
-#define PL_VNET_RING_SLOTS        16u
+#define PL_VNET_RING_SLOTS        64u
 #define PL_VNET_MAX_EVENTS        32u
 #define PL_VNET_MAX_EVENT_PAYLOAD 16u
 #define PL_VNET_MAX_PING_BYTES    256u
@@ -134,6 +134,7 @@ typedef struct PlVNetCoreState {
 } PlVNetCoreState;
 
 void pl_vnet_core_init(_Out_ PlVNetCoreState* st, uint64_t device_id, uint8_t mac_last_octet);
+bool pl_vnet_mac_is_valid_local_unicast(_In_reads_bytes_(6) const uint8_t mac[6]);
 void pl_vnet_core_attach_datapath(_Inout_ PlVNetCoreState* st, _In_opt_ PlVNetDatapath* dp);
 void pl_vnet_core_surprise_remove(_Inout_ PlVNetCoreState* st);
 void pl_vnet_core_session_cleanup(_Inout_ PlVNetCoreState* st, uint64_t session_id);

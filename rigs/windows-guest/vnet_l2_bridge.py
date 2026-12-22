@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""
+Two-port L2 Ethernet frame switch for bridging two Windows Server 2025 Eval
+guests running pl_vnet + packaged PeripheralLink SDK pl-cli.exe.
+
+Wire framing on each port:
+  uint32_be frame_length (14..1518) + raw Ethernet frame bytes
+
+Preserves all Ethernet frames verbatim (including real ARP 0x0806 Request/Reply).
+Optionally plants deterministic loss (--loss-pct 5 drops seq % 20 == 7 on A->B
+IPv4/UDP frames matching --udp-port) and writes exact dropped sequence numbers
+to --drop-log <json>.
+
+Stdlib-only and Python 3.9+ compatible.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+FRAME_HDR = struct.Struct(">I")
+MAX_FRAME_BYTES = 1518
+MIN_FRAME_BYTES = 14
+UDP_MAGIC = 0x504C  # 'PL'
+TOTAL_DATAGRAMS = 1000
+
+
+def encode_datagram_payload(seq: int) -> bytes:
+    """
+    Canonical 1,000-datagram payload encoder (seq 0..999):
+      seq=0 -> 1 byte  ([0])
+      seq=1 -> 2 bytes ([1, 1])
+      seq=2 -> 3 bytes ([2, 2, 2])
+      seq=3..999 -> 4..1472 bytes starting with >HH (0x504C, seq), seq=999 has len 1472.
+    Every sequence number is uniquely recoverable from payload bytes alone.
+    """
+    if seq < 0 or seq >= TOTAL_DATAGRAMS:
+        raise ValueError(f"seq out of range 0..{TOTAL_DATAGRAMS - 1}: {seq}")
+    if seq == 0:
+        return b"\x00"
+    if seq == 1:
+        return b"\x01\x01"
+    if seq == 2:
+        return b"\x02\x02\x02"
+    target_len = 4 + ((seq - 3) * (1472 - 4)) // (TOTAL_DATAGRAMS - 4)
+    if seq == TOTAL_DATAGRAMS - 1:
+        target_len = 1472
+    hdr = struct.pack(">HH", UDP_MAGIC, seq)
+    pad_len = target_len - 4
+    if pad_len <= 0:
+        return hdr
+    pad = bytes(((seq * 31 + i * 17 + 7) & 0xFF) for i in range(pad_len))
+    return hdr + pad
+
+
+def decode_datagram_seq(payload: bytes) -> int | None:
+    n = len(payload)
+    if n == 1 and payload == b"\x00":
+        return 0
+    if n == 2 and payload == b"\x01\x01":
+        return 1
+    if n == 3 and payload == b"\x02\x02\x02":
+        return 2
+    if n >= 4:
+        magic, seq = struct.unpack_from(">HH", payload, 0)
+        if magic == UDP_MAGIC and 3 <= seq < TOTAL_DATAGRAMS:
+            return seq
+    return None
+
+
+def _parse_udp_info(frame: bytes) -> tuple[int, bytes] | None:
+    if len(frame) < 14 + 20 + 8:
+        return None
+    ethertype = (frame[12] << 8) | frame[13]
+    if ethertype != 0x0800:
+        return None
+    ip = frame[14:]
+    if (ip[0] >> 4) != 4:
+        return None
+    ihl = (ip[0] & 0x0F) * 4
+    if ihl < 20 or ip[9] != 17 or len(ip) < ihl + 8:
+        return None
+    udp = ip[ihl:]
+    dst_port = (udp[2] << 8) | udp[3]
+    udp_len = (udp[4] << 8) | udp[5]
+    if udp_len < 8 or len(udp) < udp_len:
+        return None
+    return dst_port, udp[8:udp_len]
+
+
+def _parse_arp_op(frame: bytes) -> int | None:
+    if len(frame) < 14 + 28:
+        return None
+    if frame[12] == 0x08 and frame[13] == 0x06:
+        return (frame[14 + 6] << 8) | frame[14 + 7]
+    return None
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def send_frame(sock: socket.socket, frame: bytes) -> None:
+    sock.sendall(FRAME_HDR.pack(len(frame)) + frame)
+
+
+def recv_frame(sock: socket.socket) -> bytes | None:
+    hdr = recv_exact(sock, FRAME_HDR.size)
+    if hdr is None:
+        return None
+    (flen,) = FRAME_HDR.unpack(hdr)
+    if flen < MIN_FRAME_BYTES or flen > MAX_FRAME_BYTES:
+        raise ValueError(f"invalid Ethernet frame length: {flen}")
+    return recv_exact(sock, flen)
+
+
+class L2Bridge:
+    def __init__(self, loss_pct: int = 0, udp_port: int = 19101, drop_log_path: Path | None = None) -> None:
+        self.loss_pct = loss_pct
+        self.udp_port = udp_port
+        self.drop_log_path = drop_log_path
+        self.lock = threading.Lock()
+        self.stats: dict = {
+            "loss_pct": loss_pct,
+            "udp_port": udp_port,
+            "frames_a_to_b": 0,
+            "frames_b_to_a": 0,
+            "arp_requests": 0,
+            "arp_replies": 0,
+            "udp_frames_a_to_b": 0,
+            "udp_frames_b_to_a": 0,
+            "dropped_seqs": [],
+        }
+
+    def _should_drop(self, direction: str, frame: bytes) -> tuple[bool, int | None]:
+        arp_op = _parse_arp_op(frame)
+        if arp_op == 1:
+            with self.lock:
+                self.stats["arp_requests"] += 1
+        elif arp_op == 2:
+            with self.lock:
+                self.stats["arp_replies"] += 1
+
+        uinfo = _parse_udp_info(frame)
+        if uinfo is not None:
+            dst_port, payload = uinfo
+            if direction == "a_to_b":
+                with self.lock:
+                    self.stats["udp_frames_a_to_b"] += 1
+                if dst_port == self.udp_port:
+                    seq = decode_datagram_seq(payload)
+                    if seq is not None and self.loss_pct == 5 and (seq % 20 == 7):
+                        return True, seq
+            else:
+                with self.lock:
+                    self.stats["udp_frames_b_to_a"] += 1
+        return False, None
+
+    def _pump(self, src: socket.socket, dst: socket.socket, direction: str, stop_ev: threading.Event) -> None:
+        stat_key = "frames_a_to_b" if direction == "a_to_b" else "frames_b_to_a"
+        src.settimeout(0.2)
+        while not stop_ev.is_set():
+            try:
+                frame = recv_frame(src)
+            except socket.timeout:
+                continue
+            except (OSError, ValueError):
+                break
+            if frame is None:
+                break
+            drop, seq = self._should_drop(direction, frame)
+            if drop:
+                with self.lock:
+                    self.stats["dropped_seqs"].append(seq)
+                continue
+            try:
+                send_frame(dst, frame)
+            except OSError:
+                break
+            with self.lock:
+                self.stats[stat_key] += 1
+
+    def bridge_sockets(self, sock_a: socket.socket, sock_b: socket.socket, stop_ev: threading.Event) -> dict:
+        ta = threading.Thread(target=self._pump, args=(sock_a, sock_b, "a_to_b", stop_ev), daemon=True)
+        tb = threading.Thread(target=self._pump, args=(sock_b, sock_a, "b_to_a", stop_ev), daemon=True)
+        ta.start()
+        tb.start()
+        ta.join()
+        tb.join()
+        with self.lock:
+            snap = dict(self.stats)
+            snap["dropped_seqs"] = sorted(self.stats["dropped_seqs"])
+            snap["dropped_count"] = len(snap["dropped_seqs"])
+        if self.drop_log_path is not None:
+            self.drop_log_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+        return snap
+
+
+def _build_eth_ipv4_udp(src_mac: bytes, dst_mac: bytes, src_ip: bytes, dst_ip: bytes, src_port: int, dst_port: int, payload: bytes) -> bytes:
+    eth = dst_mac + src_mac + b"\x08\x00"
+    udp_len = 8 + len(payload)
+    ip_len = 20 + udp_len
+    ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, ip_len, 0, 0, 64, 17, 0, src_ip, dst_ip)
+    udp = struct.pack(">HHHH", src_port, dst_port, udp_len, 0)
+    return eth + ip + udp + payload
+
+
+def _build_arp_frame(src_mac: bytes, dst_mac: bytes, op: int, sha: bytes, spa: bytes, tha: bytes, tpa: bytes) -> bytes:
+    eth = dst_mac + src_mac + b"\x08\x06"
+    arp = struct.pack(">HHBBH6s4s6s4s", 1, 0x0800, 6, 4, op, sha, spa, tha, tpa)
+    return eth + arp
+
+
+def _run_bridge_scenario(loss_pct: int, drop_log: Path) -> tuple[dict, str, str, list[int]]:
+    mac_a = bytes.fromhex("02504c000001")
+    mac_b = bytes.fromhex("02504c000002")
+    ip_a = socket.inet_aton("192.0.2.2")
+    ip_b = socket.inet_aton("192.0.2.3")
+    bcast = b"\xff\xff\xff\xff\xff\xff"
+    port = 19101
+
+    srv_a = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_b = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_a.bind(("127.0.0.1", 0))
+    srv_b.bind(("127.0.0.1", 0))
+    srv_a.listen(1)
+    srv_b.listen(1)
+    pa = srv_a.getsockname()[1]
+    pb = srv_b.getsockname()[1]
+
+    stop_ev = threading.Event()
+    bridge = L2Bridge(loss_pct=loss_pct, udp_port=port, drop_log_path=drop_log)
+    result_box: list[dict] = []
+
+    def _run_switch() -> None:
+        ca, _ = srv_a.accept()
+        cb, _ = srv_b.accept()
+        try:
+            result_box.append(bridge.bridge_sockets(ca, cb, stop_ev))
+        finally:
+            ca.close()
+            cb.close()
+            srv_a.close()
+            srv_b.close()
+
+    sw_thr = threading.Thread(target=_run_switch, daemon=True)
+    sw_thr.start()
+
+    ca = socket.create_connection(("127.0.0.1", pa), timeout=5.0)
+    cb = socket.create_connection(("127.0.0.1", pb), timeout=5.0)
+    cb.settimeout(3.0)
+    ca.settimeout(3.0)
+
+    received_seqs: set[int] = set()
+    rx_hasher = hashlib.sha256()
+    tx_hasher = hashlib.sha256()
+    arp_req = _build_arp_frame(mac_a, bcast, 1, mac_a, ip_a, b"\x00" * 6, ip_b)
+    arp_rep = _build_arp_frame(mac_b, mac_a, 2, mac_b, ip_b, mac_a, ip_a)
+    rx_done = threading.Event()
+
+    def _rx_worker() -> None:
+        got_arp = recv_frame(cb)
+        assert got_arp == arp_req, "ARP request modified in transit"
+        send_frame(cb, arp_rep)
+        while not rx_done.is_set():
+            try:
+                f = recv_frame(cb)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if f is None:
+                break
+            uinfo = _parse_udp_info(f)
+            assert uinfo is not None
+            _, pay = uinfo
+            seq = decode_datagram_seq(pay)
+            assert seq is not None, f"Failed to decode seq from len={len(pay)}"
+            received_seqs.add(seq)
+            rx_hasher.update(struct.pack(">HH", seq, len(pay)) + pay)
+
+    rthr = threading.Thread(target=_rx_worker, daemon=True)
+    rthr.start()
+
+    send_frame(ca, arp_req)
+    got_rep = recv_frame(ca)
+    assert got_rep == arp_rep, "ARP reply modified in transit"
+
+    for seq in range(TOTAL_DATAGRAMS):
+        pay = encode_datagram_payload(seq)
+        assert decode_datagram_seq(pay) == seq
+        tx_hasher.update(struct.pack(">HH", seq, len(pay)) + pay)
+        send_frame(ca, _build_eth_ipv4_udp(mac_a, mac_b, ip_a, ip_b, 40000, port, pay))
+
+    expected_rx = TOTAL_DATAGRAMS - (50 if loss_pct == 5 else 0)
+    deadline = time.monotonic() + 5.0
+    while len(received_seqs) < expected_rx and time.monotonic() < deadline:
+        time.sleep(0.01)
+    rx_done.set()
+    stop_ev.set()
+    ca.close()
+    cb.close()
+    rthr.join(timeout=3.0)
+    sw_thr.join(timeout=3.0)
+
+    gaps = sorted(set(range(TOTAL_DATAGRAMS)) - received_seqs)
+    return result_box[0], tx_hasher.hexdigest(), rx_hasher.hexdigest(), gaps
+
+
+def run_self_test() -> int:
+    # Verify payload lengths strictly span 1..1472 bytes and every seq round-trips
+    lengths = [len(encode_datagram_payload(s)) for s in range(TOTAL_DATAGRAMS)]
+    assert min(lengths) == 1 and max(lengths) == 1472
+    assert lengths[0] == 1 and lengths[1] == 2 and lengths[2] == 3 and lengths[-1] == 1472
+    assert all(decode_datagram_seq(encode_datagram_payload(s)) == s for s in range(TOTAL_DATAGRAMS))
+
+    with tempfile.TemporaryDirectory(prefix="pl_vnet_l2_") as td:
+        tmp = Path(td)
+        clean_stats, tx_sha, rx_sha, clean_gaps = _run_bridge_scenario(0, tmp / "clean.json")
+        assert clean_stats["arp_requests"] == 1 and clean_stats["arp_replies"] == 1, clean_stats
+        assert clean_stats["udp_frames_a_to_b"] == TOTAL_DATAGRAMS, clean_stats
+        assert clean_stats["dropped_count"] == 0 and not clean_gaps, (clean_stats, clean_gaps)
+        assert tx_sha == rx_sha, f"digest mismatch clean: {tx_sha} != {rx_sha}"
+
+        loss_log = tmp / "loss5.json"
+        loss_stats, _, _, loss_gaps = _run_bridge_scenario(5, loss_log)
+        disk_log = json.loads(loss_log.read_text(encoding="utf-8"))
+        assert loss_stats["arp_requests"] == 1 and loss_stats["arp_replies"] == 1, loss_stats
+        assert loss_stats["dropped_count"] == 50, loss_stats
+        assert disk_log["dropped_seqs"] == loss_stats["dropped_seqs"]
+        assert loss_gaps == disk_log["dropped_seqs"], f"gaps != drop_log: {loss_gaps} vs {disk_log['dropped_seqs']}"
+
+    print(
+        f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
+        f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} gaps_equal_drop_log=true"
+    )
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Two-port L2 Ethernet switch for pl_vnet guest bridging.")
+    ap.add_argument("--sock-a", help="Unix domain socket path for guest A")
+    ap.add_argument("--sock-b", help="Unix domain socket path for guest B")
+    ap.add_argument("--loss-pct", type=int, default=0, choices=(0, 5), help="Deterministic planted A->B UDP loss %")
+    ap.add_argument("--udp-port", type=int, default=19101, help="Target UDP destination port for loss accounting")
+    ap.add_argument("--drop-log", help="Write JSON drop log and bridge stats to this path")
+    ap.add_argument("--self-test", action="store_true", help="Run loopback L2 bridge self-test")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.sock_a or not args.sock_b:
+        ap.error("--sock-a and --sock-b are required unless --self-test is passed")
+    if not hasattr(socket, "AF_UNIX"):
+        print("ERROR: Unix domain socket mode requires POSIX/Linux", file=sys.stderr)
+        return 2
+
+    for sp in (args.sock_a, args.sock_b):
+        if os.path.exists(sp):
+            os.unlink(sp)
+    sa = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sb = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sa.bind(args.sock_a)
+    sb.bind(args.sock_b)
+    sa.listen(1)
+    sb.listen(1)
+    ca = cb = None
+    try:
+        ca, _ = sa.accept()
+        cb, _ = sb.accept()
+        stop_ev = threading.Event()
+        bridge = L2Bridge(
+            loss_pct=args.loss_pct,
+            udp_port=args.udp_port,
+            drop_log_path=Path(args.drop_log) if args.drop_log else None,
+        )
+        stats = bridge.bridge_sockets(ca, cb, stop_ev)
+        print(json.dumps(stats, indent=2))
+    finally:
+        for s in (ca, cb, sa, sb):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        for sp in (args.sock_a, args.sock_b):
+            try:
+                if os.path.exists(sp):
+                    os.unlink(sp)
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

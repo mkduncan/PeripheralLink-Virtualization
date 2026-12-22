@@ -3282,6 +3282,398 @@ static int cmd_vnet_bridge(const DriverSpec& spec, DWORD durationMs, const wchar
     return 0;
 }
 
+static bool parse_ipv4_w(const wchar_t* s, uint8_t out[4]) {
+    if (!s || !*s) return false;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    wchar_t tail = 0;
+    if (swscanf_s(s, L"%u.%u.%u.%u%lc", &a, &b, &c, &d, &tail, 1u) != 4) return false;
+    if (a > 255u || b > 255u || c > 255u || d > 255u) return false;
+    out[0] = static_cast<uint8_t>(a);
+    out[1] = static_cast<uint8_t>(b);
+    out[2] = static_cast<uint8_t>(c);
+    out[3] = static_cast<uint8_t>(d);
+    return true;
+}
+
+static bool parse_mac_w(const wchar_t* s, uint8_t out[6]) {
+    if (!s || !*s) return false;
+    unsigned v[6]{};
+    wchar_t tail = 0;
+    if (swscanf_s(s, L"%x:%x:%x:%x:%x:%x%lc", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &tail, 1u) != 6 &&
+        swscanf_s(s, L"%x-%x-%x-%x-%x-%x%lc", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &tail, 1u) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (v[i] > 0xFFu) return false;
+        out[i] = static_cast<uint8_t>(v[i]);
+    }
+    return true;
+}
+
+static bool mac_is_local_unicast(const uint8_t mac[6]) {
+    if ((mac[0] & 0x01u) != 0u) return false;
+    if ((mac[0] & 0x02u) == 0u) return false;
+    if (mac[0] == 0x02u && mac[1] == 0u && mac[2] == 0u &&
+        mac[3] == 0u && mac[4] == 0u && mac[5] == 0u) {
+        return false;
+    }
+    return true;
+}
+
+static bool tcp_send_all(SOCKET s, const uint8_t* data, size_t len) {
+    size_t sentTotal = 0u;
+    while (sentTotal < len) {
+        int n = ::send(s, reinterpret_cast<const char*>(data + sentTotal),
+                       static_cast<int>(len - sentTotal), 0);
+        if (n <= 0) return false;
+        sentTotal += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool tcp_recv_exact(SOCKET s, uint8_t* dst, size_t len, const std::atomic<bool>& stopFlag) {
+    size_t gotTotal = 0u;
+    while (gotTotal < len) {
+        if (stopFlag.load()) return false;
+        fd_set rfds{};
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000; /* 100 ms */
+        int sr = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (sr == 0) continue;
+        if (sr < 0) return false;
+        int n = ::recv(s, reinterpret_cast<char*>(dst + gotTotal),
+                       static_cast<int>(len - gotTotal), 0);
+        if (n <= 0) return false;
+        gotTotal += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static int cmd_vnet_wire_bridge(const DriverSpec& spec,
+                                const wchar_t* guestIpW,
+                                const wchar_t* macW,
+                                const wchar_t* wireHostW,
+                                uint16_t wirePort,
+                                DWORD durationMs,
+                                const wchar_t* stopFile) {
+    uint8_t guestIp[4]{};
+    uint8_t mac[6]{};
+    if (!parse_ipv4_w(guestIpW, guestIp) || guestIp[0] != 192u || guestIp[1] != 0u || guestIp[2] != 2u ||
+        guestIp[3] == 0u || guestIp[3] == 255u) {
+        std::fwprintf(stderr, L"vnet-wire-bridge: --guest-ip must be RFC 5737 192.0.2.1..254\n");
+        return 2;
+    }
+    if (!parse_mac_w(macW, mac) || !mac_is_local_unicast(mac)) {
+        std::fwprintf(stderr, L"vnet-wire-bridge: --mac must be a valid locally administered unicast MAC\n");
+        return 2;
+    }
+    if (!wireHostW || !*wireHostW || wirePort == 0u) {
+        std::fwprintf(stderr, L"vnet-wire-bridge: --wire-host and --wire-port (1..65535) are required\n");
+        return 2;
+    }
+
+    HDEVINFO hInfo = INVALID_HANDLE_VALUE;
+    SP_DEVINFO_DATA did{};
+    std::wstring instIdW;
+    if (!find_existing_devnode(spec.hwId, &hInfo, &did, &instIdW)) {
+        std::fwprintf(stderr, L"vnet-wire-bridge: devnode not found\n");
+        return 1;
+    }
+    SetupDiDestroyDeviceInfoList(hInfo);
+
+    std::wstring ctlPath = spec.ctlSymlink ? std::wstring(spec.ctlSymlink) : std::wstring();
+    if (ctlPath.empty() && spec.ctlIfaceGuid) {
+        ctlPath = find_interface_for_instance(*spec.ctlIfaceGuid, instIdW.c_str());
+    }
+    if (ctlPath.empty()) {
+        std::fwprintf(stderr, L"vnet-wire-bridge: control path not found\n");
+        return 1;
+    }
+
+    HANDLE hCtl = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 40 && hCtl == INVALID_HANDLE_VALUE; ++i) {
+        hCtl = CreateFileW(ctlPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, nullptr);
+        if (hCtl == INVALID_HANDLE_VALUE) Sleep(200);
+    }
+    if (hCtl == INVALID_HANDLE_VALUE) {
+        std::fwprintf(stderr, L"vnet-wire-bridge: open failed err=%lu\n", GetLastError());
+        return 1;
+    }
+
+    std::atomic<uint64_t> nextReq{1u};
+    PlHelloPayload hp{PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MAJOR, PL_CONTRACT_VERSION_MINOR, 0u,
+                      PL_CONTRACT_MAX_PAYLOAD, spec.expectedFidelity,
+                      PL_CCAP_NETWORK | PL_CCAP_FAULT_INJECT | PL_CCAP_CANCEL | PL_CCAP_EVENTS};
+    uint8_t hBody[PL_HELLO_PAYLOAD_SIZE]{};
+    pl_hello_encode(&hp, hBody, sizeof(hBody));
+    PlContractHeader hResp{};
+    DWORD err = 0;
+    if (!send_contract_frame_ex(hCtl, true, 10u, PL_FAMILY_CONTROL, PL_OP_HELLO, nextReq.fetch_add(1u),
+                                hBody, sizeof(hBody), &hResp, nullptr, &err)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-wire-bridge: HELLO failed err=%lu\n", err);
+        return 1;
+    }
+
+    uint8_t linkUp[12]{};
+    linkUp[0] = 1u;
+    pl_le32_write(linkUp + 4u, 1500u);
+    pl_le32_write(linkUp + 8u, 1000u);
+    if (!send_contract_frame_ex(hCtl, true, 10u, PL_FAMILY_NETWORK, PL_NET_OP_SET_LINK_STATE, nextReq.fetch_add(1u),
+                                linkUp, sizeof(linkUp), &hResp, nullptr, &err)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-wire-bridge: SET_LINK_STATE up failed err=%lu\n", err);
+        return 1;
+    }
+
+    NET_LUID luid{};
+    NET_IFINDEX ifIdx = 0;
+    if (!vnet_find_luid_by_mac(mac, &luid, &ifIdx, 20000)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-wire-bridge: adapter LUID not found for MAC %ls\n", macW);
+        return 1;
+    }
+
+    bool ipIfReady = false;
+    const ULONGLONG ipIfDeadline = GetTickCount64() + 15000u;
+    do {
+        MIB_IPINTERFACE_ROW ipIf{};
+        InitializeIpInterfaceEntry(&ipIf);
+        ipIf.Family = AF_INET;
+        ipIf.InterfaceLuid = luid;
+        if (GetIpInterfaceEntry(&ipIf) == NO_ERROR) {
+            ipIfReady = true;
+            break;
+        }
+        Sleep(200);
+    } while (GetTickCount64() < ipIfDeadline);
+    if (!ipIfReady) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-wire-bridge: IPv4 interface not bound\n");
+        return 1;
+    }
+
+    std::string isoErr;
+    if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
+        CloseHandle(hCtl);
+        std::fwprintf(stderr, L"vnet-wire-bridge: pre-IP isolation check failed: %hs\n", isoErr.c_str());
+        return 1;
+    }
+
+    bool ipAdded = false;
+    bool wsaStarted = false;
+    SOCKET wireSock = INVALID_SOCKET;
+    MIB_UNICASTIPADDRESS_ROW ipRow{};
+    auto cleanup = [&]() {
+        if (wireSock != INVALID_SOCKET) {
+            shutdown(wireSock, SD_BOTH);
+            closesocket(wireSock);
+            wireSock = INVALID_SOCKET;
+        }
+        if (wsaStarted) {
+            WSACleanup();
+            wsaStarted = false;
+        }
+        if (ipAdded) {
+            (void)DeleteUnicastIpAddressEntry(&ipRow);
+            ipAdded = false;
+        }
+        CloseHandle(hCtl);
+    };
+
+    /* Isolated RFC 5737 /24 address with NO default gateway and NO static ARP entry. */
+    InitializeUnicastIpAddressEntry(&ipRow);
+    ipRow.InterfaceLuid = luid;
+    ipRow.Address.Ipv4.sin_family = AF_INET;
+    std::memcpy(&ipRow.Address.Ipv4.sin_addr, guestIp, 4u);
+    ipRow.OnLinkPrefixLength = 24u;
+    ipRow.DadState = IpDadStatePreferred;
+    ipRow.SkipAsSource = TRUE;
+    (void)DeleteUnicastIpAddressEntry(&ipRow);
+    DWORD ipRc = ERROR_NOT_FOUND;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        ipRc = CreateUnicastIpAddressEntry(&ipRow);
+        if (ipRc != ERROR_NOT_FOUND) break;
+        Sleep(200);
+    }
+    if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-wire-bridge: CreateUnicastIpAddressEntry failed err=%lu\n", ipRc);
+        return 1;
+    }
+    ipAdded = true;
+
+    for (int i = 0; i < 30; ++i) {
+        MIB_UNICASTIPADDRESS_ROW q = ipRow;
+        if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
+            break;
+        }
+        Sleep(100);
+    }
+
+    if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-wire-bridge: post-IP isolation check failed: %hs\n", isoErr.c_str());
+        return 1;
+    }
+
+    /* Drain stale background OS TX frames before attaching the wire. */
+    for (int d = 0; d < 64; ++d) {
+        PlContractHeader dr{};
+        std::vector<uint8_t> dp;
+        DWORD derr = 0;
+        if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq.fetch_add(1u),
+                                     nullptr, 0u, &dr, &dp, &derr) || dp.empty()) {
+            break;
+        }
+    }
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-wire-bridge: WSAStartup failed\n");
+        return 1;
+    }
+    wsaStarted = true;
+
+    std::string wireHost = utf8_from_wide(wireHostW);
+    std::string wirePortStr = std::to_string(wirePort);
+    const ULONGLONG connDeadline = GetTickCount64() + 30000u;
+    while (GetTickCount64() < connDeadline && wireSock == INVALID_SOCKET) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (getaddrinfo(wireHost.c_str(), wirePortStr.c_str(), &hints, &res) == 0 && res) {
+            SOCKET cand = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+            if (cand != INVALID_SOCKET) {
+                if (::connect(cand, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0) {
+                    int one = 1;
+                    (void)setsockopt(cand, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+                    wireSock = cand;
+                } else {
+                    closesocket(cand);
+                }
+            }
+            freeaddrinfo(res);
+        }
+        if (wireSock == INVALID_SOCKET) Sleep(250);
+    }
+    if (wireSock == INVALID_SOCKET) {
+        cleanup();
+        std::fwprintf(stderr, L"vnet-wire-bridge: failed to connect to wire %ls:%u\n", wireHostW, static_cast<unsigned>(wirePort));
+        return 1;
+    }
+
+    std::printf("VNET_WIRE_BRIDGE_READY IFINDEX=%lu GUEST_IP=%ls MAC=%ls WIRE=%ls:%u\n",
+                static_cast<unsigned long>(ifIdx), guestIpW, macW, wireHostW, static_cast<unsigned>(wirePort));
+    std::fflush(stdout);
+
+    std::mutex ctlMtx;
+    std::atomic<bool> stopFlag{false};
+    std::atomic<uint64_t> txForwarded{0u};
+    std::atomic<uint64_t> rxInjected{0u};
+
+    std::thread rxThread([&]() {
+        std::vector<uint8_t> frameBuf(1518u, 0u);
+        while (!stopFlag.load()) {
+            uint8_t hdr[4]{};
+            if (!tcp_recv_exact(wireSock, hdr, 4u, stopFlag)) {
+                stopFlag.store(true);
+                break;
+            }
+            uint32_t flen = (static_cast<uint32_t>(hdr[0]) << 24) |
+                            (static_cast<uint32_t>(hdr[1]) << 16) |
+                            (static_cast<uint32_t>(hdr[2]) << 8) |
+                            static_cast<uint32_t>(hdr[3]);
+            if (flen < 14u || flen > 1518u) {
+                stopFlag.store(true);
+                break;
+            }
+            if (!tcp_recv_exact(wireSock, frameBuf.data(), flen, stopFlag)) {
+                stopFlag.store(true);
+                break;
+            }
+            PlContractHeader rr{};
+            DWORD rerr = 0;
+            bool injected = false;
+            {
+                std::lock_guard<std::mutex> lk(ctlMtx);
+                injected = send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_RX,
+                                                   nextReq.fetch_add(1u), frameBuf.data(), flen,
+                                                   &rr, nullptr, &rerr);
+            }
+            if (injected) {
+                rxInjected.fetch_add(1u);
+            }
+        }
+    });
+
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationMs);
+    while (!stopFlag.load() && GetTickCount64() < deadline) {
+        if (stopFile && *stopFile && GetFileAttributesW(stopFile) != INVALID_FILE_ATTRIBUTES) {
+            break;
+        }
+        std::vector<std::vector<uint8_t>> batch;
+        batch.reserve(32u);
+        {
+            std::lock_guard<std::mutex> lk(ctlMtx);
+            for (int burst = 0; burst < 32; ++burst) {
+                PlContractHeader tr{};
+                std::vector<uint8_t> frame;
+                DWORD terr = 0;
+                if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX,
+                                             nextReq.fetch_add(1u), nullptr, 0u, &tr, &frame, &terr) ||
+                    frame.empty()) {
+                    break;
+                }
+                if (frame.size() >= 14u && frame.size() <= 1518u) {
+                    batch.push_back(std::move(frame));
+                }
+            }
+        }
+        if (batch.empty()) {
+            Sleep(1);
+            continue;
+        }
+        for (const auto& f : batch) {
+            uint32_t flen = static_cast<uint32_t>(f.size());
+            uint8_t hdr[4] = {
+                static_cast<uint8_t>((flen >> 24) & 0xFFu),
+                static_cast<uint8_t>((flen >> 16) & 0xFFu),
+                static_cast<uint8_t>((flen >> 8) & 0xFFu),
+                static_cast<uint8_t>(flen & 0xFFu)
+            };
+            if (!tcp_send_all(wireSock, hdr, 4u) || !tcp_send_all(wireSock, f.data(), f.size())) {
+                stopFlag.store(true);
+                break;
+            }
+            txForwarded.fetch_add(1u);
+        }
+    }
+
+    stopFlag.store(true);
+    if (wireSock != INVALID_SOCKET) {
+        shutdown(wireSock, SD_BOTH);
+    }
+    if (rxThread.joinable()) {
+        rxThread.join();
+    }
+    const uint64_t finalTx = txForwarded.load();
+    const uint64_t finalRx = rxInjected.load();
+    cleanup();
+    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu\n",
+                static_cast<unsigned long long>(finalTx),
+                static_cast<unsigned long long>(finalRx));
+    std::fflush(stdout);
+    return 0;
+}
+
 static bool send_contract_frame_dev(HANDLE h,
                                     uint64_t sessionId,
                                     uint64_t deviceId,
@@ -4890,6 +5282,10 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* compatId = nullptr;
     const wchar_t* riTriggerFile = nullptr;
     const wchar_t* stopFile = nullptr;
+    const wchar_t* guestIpW = nullptr;
+    const wchar_t* macW = nullptr;
+    const wchar_t* wireHostW = nullptr;
+    uint16_t wirePort = 0u;
     DWORD durationMs = 20000u;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
@@ -4908,7 +5304,8 @@ int wmain(int argc, wchar_t** argv) {
             iequals_w(argv[i], L"--remove") ||
             iequals_w(argv[i], L"--vserial-bridge") ||
             iequals_w(argv[i], L"--vserial-nullmodem") ||
-            iequals_w(argv[i], L"--vnet-bridge")) {
+            iequals_w(argv[i], L"--vnet-bridge") ||
+            iequals_w(argv[i], L"--vnet-wire-bridge")) {
             mode = argv[i];
         } else if (iequals_w(argv[i], L"--driver") && i + 1 < argc) {
             driverName = argv[++i];
@@ -4932,9 +5329,18 @@ int wmain(int argc, wchar_t** argv) {
             riTriggerFile = argv[++i];
         } else if (iequals_w(argv[i], L"--stop-file") && i + 1 < argc) {
             stopFile = argv[++i];
+        } else if (iequals_w(argv[i], L"--guest-ip") && i + 1 < argc) {
+            guestIpW = argv[++i];
+        } else if (iequals_w(argv[i], L"--mac") && i + 1 < argc) {
+            macW = argv[++i];
+        } else if (iequals_w(argv[i], L"--wire-host") && i + 1 < argc) {
+            wireHostW = argv[++i];
+        } else if (iequals_w(argv[i], L"--wire-port") && i + 1 < argc) {
+            unsigned long vp = std::wcstoul(argv[++i], nullptr, 10);
+            if (vp >= 1u && vp <= 65535u) wirePort = static_cast<uint16_t>(vp);
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
             unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
-            if (v > 0u && v <= 120000u) durationMs = static_cast<DWORD>(v);
+            if (v > 0u && v <= 600000u) durationMs = static_cast<DWORD>(v);
         }
     }
     if (mode && iequals_w(mode, L"--bind-winusb-compat")) {
@@ -4970,6 +5376,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (iequals_w(mode, L"--vnet-bridge")) {
         return cmd_vnet_bridge(*spec, durationMs, stopFile);
+    }
+    if (iequals_w(mode, L"--vnet-wire-bridge")) {
+        return cmd_vnet_wire_bridge(*spec, guestIpW, macW, wireHostW, wirePort, durationMs, stopFile);
     }
     return 2;
 }

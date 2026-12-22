@@ -61,6 +61,7 @@ jobs:
           cmake --build PeripheralLink-Virtualization/build/msvc-x64 --parallel 4
           ctest --test-dir PeripheralLink-Virtualization/build/msvc-x64 --output-on-failure
           python PeripheralLink-Virtualization/scripts/verify_packaged_lab.py --self-test --platform windows-x64 --qemu-cli PeripheralLink-Virtualization/build/msvc-x64/pl_qemu_cli.exe
+          python PeripheralLink-Virtualization/rigs/windows-guest/vnet_l2_bridge.py --self-test
       - name: Compile All 5 WDK Files (/W4 /WX) & Attempt Driver Link via NuGet WDK 10.0.26100
         shell: pwsh
         run: |
