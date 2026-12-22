@@ -231,6 +231,16 @@ jobs:
             "$env:RUNNER_TEMP\pl_vusb_hosted_ser.obj" `
             /Fe:"$env:RUNNER_TEMP\hosted_driver_load_ser.exe" `
             /link setupapi.lib newdev.lib cfgmgr32.lib hid.lib advapi32.lib
+      - name: Self-Test hosted_driver_load pl_vserial Wait-Mask Rate Gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = (& "$env:RUNNER_TEMP\hosted_driver_load_ser.exe" --self-test-wait-mask-gate | Out-String)
+          Write-Host $out
+          if ($out -notmatch 'VSERIAL_WAIT_MASK_GATE_SELF_TEST_OK') {
+            throw "Expected VSERIAL_WAIT_MASK_GATE_SELF_TEST_OK"
+          }
       - name: Load pl_vserial on Hosted windows-2025
         shell: pwsh
         run: |

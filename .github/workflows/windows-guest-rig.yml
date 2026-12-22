@@ -194,6 +194,12 @@ jobs:
           }
           Write-Host "VUSB_COMP_FAIL_SELF_TEST_OK (rc=$selfTestRc)"
           $global:LASTEXITCODE = 0
+          $wmSelfOut = (& "$stageRoot\tools\hosted_driver_load.exe" --self-test-wait-mask-gate | Out-String)
+          Write-Host $wmSelfOut
+          if ($LASTEXITCODE -ne 0 -or $wmSelfOut -notmatch 'VSERIAL_WAIT_MASK_GATE_SELF_TEST_OK') {
+            throw "Expected hosted_driver_load.exe --self-test-wait-mask-gate to exit 0 with VSERIAL_WAIT_MASK_GATE_SELF_TEST_OK"
+          }
+          $global:LASTEXITCODE = 0
           foreach ($exe in @('hosted_driver_load.exe', 'pl-cli.exe', 'test_windows_winusb_v4.exe', 'test_pl_vserial_modem_sdk.exe', 'test_winusb_live_planted_v4.exe', 'test_pl_vnet_udp_sdk.exe')) {
             $deps = (dumpbin /DEPENDENTS "$stageRoot\tools\$exe" | Out-String)
             Write-Host "=== DLL dependents of $exe ==="
