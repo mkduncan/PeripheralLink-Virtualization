@@ -140,6 +140,7 @@ class L2Bridge:
         self.udp_port = udp_port
         self.drop_log_path = drop_log_path
         self.lock = threading.Lock()
+        self._seen_data_seqs: set[int] = set()
         self.stats: dict = {
             "loss_pct": loss_pct,
             "udp_port": udp_port,
@@ -169,8 +170,11 @@ class L2Bridge:
                     self.stats["udp_frames_a_to_b"] += 1
                 if dst_port == self.udp_port:
                     seq = decode_datagram_seq(payload)
-                    if seq is not None and self.loss_pct == 5 and (seq % 20 == 7):
-                        return True, seq
+                    if seq is not None:
+                        with self.lock:
+                            self._seen_data_seqs.add(seq)
+                        if self.loss_pct == 5 and (seq % 20 == 7):
+                            return True, seq
             else:
                 with self.lock:
                     self.stats["udp_frames_b_to_a"] += 1
@@ -212,6 +216,12 @@ class L2Bridge:
             snap = dict(self.stats)
             snap["dropped_seqs"] = sorted(self.stats["dropped_seqs"])
             snap["dropped_count"] = len(snap["dropped_seqs"])
+            snap["data_udp_seen_a_to_b"] = len(self._seen_data_seqs)
+            snap["data_udp_missing_at_bridge"] = (
+                sorted(set(range(TOTAL_DATAGRAMS)) - self._seen_data_seqs)
+                if self._seen_data_seqs
+                else []
+            )
         if self.drop_log_path is not None:
             self.drop_log_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
         return snap
@@ -554,6 +564,8 @@ def run_self_test() -> int:
         clean_stats, tx_sha, rx_sha, clean_gaps = _run_bridge_scenario(0, tmp / "clean.json")
         assert clean_stats["arp_requests"] == 1 and clean_stats["arp_replies"] == 1, clean_stats
         assert clean_stats["udp_frames_a_to_b"] == TOTAL_DATAGRAMS, clean_stats
+        assert clean_stats["data_udp_seen_a_to_b"] == TOTAL_DATAGRAMS, clean_stats
+        assert clean_stats["data_udp_missing_at_bridge"] == [], clean_stats
         assert clean_stats["dropped_count"] == 0 and not clean_gaps, (clean_stats, clean_gaps)
         assert tx_sha == rx_sha, f"digest mismatch clean: {tx_sha} != {rx_sha}"
 
@@ -561,6 +573,8 @@ def run_self_test() -> int:
         loss_stats, _, _, loss_gaps = _run_bridge_scenario(5, loss_log)
         disk_log = json.loads(loss_log.read_text(encoding="utf-8"))
         assert loss_stats["arp_requests"] == 1 and loss_stats["arp_replies"] == 1, loss_stats
+        assert loss_stats["data_udp_seen_a_to_b"] == TOTAL_DATAGRAMS, loss_stats
+        assert loss_stats["data_udp_missing_at_bridge"] == [], loss_stats
         assert loss_stats["dropped_count"] == 50, loss_stats
         assert disk_log["dropped_seqs"] == loss_stats["dropped_seqs"]
         assert loss_gaps == disk_log["dropped_seqs"], f"gaps != drop_log: {loss_gaps} vs {disk_log['dropped_seqs']}"

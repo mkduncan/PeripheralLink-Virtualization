@@ -3570,6 +3570,7 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
         return 1;
     }
 
+    (void)SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     std::printf("VNET_WIRE_BRIDGE_READY IFINDEX=%lu GUEST_IP=%ls MAC=%ls WIRE=%ls:%u\n",
                 static_cast<unsigned long>(ifIdx), guestIpW, macW, wireHostW, static_cast<unsigned>(wirePort));
     std::fflush(stdout);
@@ -3578,6 +3579,8 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     std::atomic<bool> stopFlag{false};
     std::atomic<uint64_t> txForwarded{0u};
     std::atomic<uint64_t> rxInjected{0u};
+    std::atomic<uint64_t> rxBusyRetries{0u};
+    std::atomic<uint64_t> rxDropped{0u};
 
     std::thread rxThread([&]() {
         std::vector<uint8_t> frameBuf(1518u, 0u);
@@ -3602,14 +3605,23 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             PlContractHeader rr{};
             DWORD rerr = 0;
             bool injected = false;
-            {
-                std::lock_guard<std::mutex> lk(ctlMtx);
-                injected = send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_RX,
-                                                   nextReq.fetch_add(1u), frameBuf.data(), flen,
-                                                   &rr, nullptr, &rerr);
+            for (int attempt = 0; attempt < 200; ++attempt) {
+                {
+                    std::lock_guard<std::mutex> lk(ctlMtx);
+                    injected = send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_RX,
+                                                       nextReq.fetch_add(1u), frameBuf.data(), flen,
+                                                       &rr, nullptr, &rerr);
+                }
+                if (injected || rerr != static_cast<DWORD>(PL_CSTATUS_BUSY) || stopFlag.load()) {
+                    break;
+                }
+                rxBusyRetries.fetch_add(1u);
+                Sleep(1);
             }
             if (injected) {
                 rxInjected.fetch_add(1u);
+            } else {
+                rxDropped.fetch_add(1u);
             }
         }
     });
@@ -3620,10 +3632,10 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             break;
         }
         std::vector<std::vector<uint8_t>> batch;
-        batch.reserve(32u);
+        batch.reserve(64u);
         {
             std::lock_guard<std::mutex> lk(ctlMtx);
-            for (int burst = 0; burst < 32; ++burst) {
+            for (int burst = 0; burst < 64; ++burst) {
                 PlContractHeader tr{};
                 std::vector<uint8_t> frame;
                 DWORD terr = 0;
@@ -3666,10 +3678,14 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     }
     const uint64_t finalTx = txForwarded.load();
     const uint64_t finalRx = rxInjected.load();
+    const uint64_t finalRxBusyRetries = rxBusyRetries.load();
+    const uint64_t finalRxDropped = rxDropped.load();
     cleanup();
-    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu\n",
+    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu rx_busy_retries=%llu rx_dropped=%llu\n",
                 static_cast<unsigned long long>(finalTx),
-                static_cast<unsigned long long>(finalRx));
+                static_cast<unsigned long long>(finalRx),
+                static_cast<unsigned long long>(finalRxBusyRetries),
+                static_cast<unsigned long long>(finalRxDropped));
     std::fflush(stdout);
     return 0;
 }

@@ -227,18 +227,18 @@ void test_windows_vnet_driver_core() {
         CHECK(!pl_vnet_mac_is_valid_local_unicast(bad_null));
         CHECK(!pl_vnet_mac_is_valid_local_unicast(nullptr));
     }
-    /* Verify 64-slot ring capacity queues 64 TX frames without dropping */
-    CHECK(PL_VNET_RING_SLOTS == 64u);
+    /* Verify 256-slot ring capacity queues 256 TX frames without dropping */
+    CHECK(PL_VNET_RING_SLOTS == 256u);
     {
         static PlVNetDatapath ring_dp;
         PlVNetCoreState rst;
         pl_vnet_core_init(&rst, 299u, 0x09u);
         pl_vnet_core_attach_datapath(&rst, &ring_dp);
         uint8_t dummy_eth[60] = {};
-        for (size_t i = 0; i < 64u; ++i) {
+        for (size_t i = 0; i < PL_VNET_RING_SLOTS; ++i) {
             CHECK(pl_vnet_core_enqueue_tx(&rst, dummy_eth, sizeof(dummy_eth)) == PL_CSTATUS_OK);
         }
-        CHECK(ring_dp.tx_count == 64u && rst.tx_dropped_full == 0u);
+        CHECK(ring_dp.tx_count == PL_VNET_RING_SLOTS && rst.tx_dropped_full == 0u);
     }
 
     uint8_t in_frame[256], out_frame[256];

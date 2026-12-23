@@ -68,7 +68,7 @@ extern "C" {
 #define PL_VNET_MAX_MTU           9000u
 #define PL_VNET_MIN_ETH_FRAME     14u
 #define PL_VNET_MAX_FRAME_BYTES   PL_CONTRACT_MAX_ETH_FRAME
-#define PL_VNET_RING_SLOTS        64u
+#define PL_VNET_RING_SLOTS        256u
 #define PL_VNET_MAX_EVENTS        32u
 #define PL_VNET_MAX_EVENT_PAYLOAD 16u
 #define PL_VNET_MAX_PING_BYTES    256u
