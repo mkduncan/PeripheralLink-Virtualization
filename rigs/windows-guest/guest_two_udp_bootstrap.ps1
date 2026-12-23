@@ -452,7 +452,7 @@ function Invoke-BridgePass([string]$Tag, [int]$WirePort, [string]$LocalIp, [stri
             }
             if (-not $ready) { throw "Guest A timed out waiting for Guest B READY! ($Tag)" }
             Start-Sleep -Milliseconds 300
-            $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19101?local_bind=${LocalIp}&local_port=19102", "--batch-hex", $batchPath, "--pace-us", "2500", "--no-reply", "--timeout", "60000")
+            $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19101?local_bind=${LocalIp}&local_port=19102", "--batch-hex", $batchPath, "--pace-us", "4000", "--no-reply", "--timeout", "60000")
             if ($tx.ExitCode -ne 0) { throw "Guest A batch send failed ($Tag): $($tx.Output)" }
             # Wait for B's DONE! ack so we do not close the L2 bridge while datagrams are still in flight
             $doneWait = Invoke-Native $plCli @("--json", "receive", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "--count", "1", "--idle-timeout-ms", "45000", "--timeout", "60000")
