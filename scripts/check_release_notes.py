@@ -220,16 +220,96 @@ def check_changelog_dates(
     return errs
 
 
+def parse_paginated_json_list(raw_text: str) -> list[dict]:
+    """Parse single array, concatenated multi-page arrays, or --slurp nested arrays."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(raw_text)
+    items: list[dict] = []
+    while idx < n:
+        while idx < n and raw_text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = decoder.raw_decode(raw_text, idx)
+        idx = end
+        if not isinstance(obj, list):
+            raise json.JSONDecodeError("expected JSON array page", raw_text, idx)
+        for entry in obj:
+            if isinstance(entry, list):
+                for inner in entry:
+                    if not isinstance(inner, dict):
+                        raise json.JSONDecodeError("expected object inside nested array", raw_text, idx)
+                    items.append(inner)
+            elif isinstance(entry, dict):
+                items.append(entry)
+            else:
+                raise json.JSONDecodeError("expected object or array page", raw_text, idx)
+    return items
+
+
+def parse_iso_to_utc_date(raw_iso: str) -> str:
+    txt = raw_iso.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    dt = datetime.datetime.fromisoformat(txt)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def resolve_release_reference_date(
+    rel: dict,
+    tag_date_fetcher: Callable[[str], str | None] | None = None,
+) -> str:
+    tag = str(rel.get("tag_name") or "").strip()
+    if tag and tag_date_fetcher is not None:
+        tdate = tag_date_fetcher(tag)
+        if tdate:
+            return parse_iso_to_utc_date(tdate)
+    pub = str(rel.get("published_at") or "").strip()
+    return parse_iso_to_utc_date(pub) if pub else ""
+
+
+def _fetch_annotated_tag_date(release_repo: str, tag: str) -> str | None:
+    p_ref = subprocess.run(
+        ["gh", "api", f"repos/{release_repo}/git/ref/tags/{tag}"],
+        capture_output=True,
+        text=True,
+    )
+    if p_ref.returncode != 0:
+        return None
+    try:
+        ref_obj = json.loads(p_ref.stdout).get("object") or {}
+    except json.JSONDecodeError:
+        return None
+    if ref_obj.get("type") != "tag" or not ref_obj.get("sha"):
+        return None
+    p_tag = subprocess.run(
+        ["gh", "api", f"repos/{release_repo}/git/tags/{ref_obj['sha']}"],
+        capture_output=True,
+        text=True,
+    )
+    if p_tag.returncode != 0:
+        return None
+    try:
+        tagger = json.loads(p_tag.stdout).get("tagger") or {}
+    except json.JSONDecodeError:
+        return None
+    raw_date = str(tagger.get("date") or "").strip()
+    return raw_date or None
+
+
 def fetch_published_release_dates(release_repo: str) -> tuple[dict[str, str], str | None]:
     p = subprocess.run(
-        ["gh", "api", f"repos/{release_repo}/releases", "--paginate"],
+        ["gh", "api", f"repos/{release_repo}/releases", "--paginate", "--slurp"],
         capture_output=True,
         text=True,
     )
     if p.returncode != 0:
         return {}, f"failed to list releases for {release_repo}: {p.stderr.strip()}"
     try:
-        items = json.loads(p.stdout)
+        items = parse_paginated_json_list(p.stdout)
     except json.JSONDecodeError as exc:
         return {}, f"invalid JSON listing releases for {release_repo}: {exc}"
     out: dict[str, str] = {}
@@ -237,9 +317,14 @@ def fetch_published_release_dates(release_repo: str) -> tuple[dict[str, str], st
         if rel.get("draft"):
             continue
         tag = str(rel.get("tag_name") or "").strip()
-        pub = str(rel.get("published_at") or "").strip()
-        if tag and pub:
-            out[tag.lstrip("v")] = pub[:10]
+        if not tag:
+            continue
+        ref_date = resolve_release_reference_date(
+            rel,
+            tag_date_fetcher=lambda t: _fetch_annotated_tag_date(release_repo, t),
+        )
+        if ref_date:
+            out[tag.lstrip("v")] = ref_date
     return out, None
 
 
@@ -501,6 +586,31 @@ def run_self_test() -> int:
         expected_version="v0.5.1",
         expected_publish_date="2026-12-21",
     ), "matching expected publication date must pass"
+
+    # 9. Paginated release list parsing: concatenated pages and --slurp nested pages.
+    p_concat = parse_paginated_json_list('[{"tag_name":"v0.5.0"}]\n[{"tag_name":"v0.6.1"}]')
+    p_slurp = parse_paginated_json_list('[[{"tag_name":"v0.5.0"}],[{"tag_name":"v0.6.1"}]]')
+    assert [x["tag_name"] for x in p_concat] == ["v0.5.0", "v0.6.1"], p_concat
+    assert [x["tag_name"] for x in p_slurp] == ["v0.5.0", "v0.6.1"], p_slurp
+
+    # 10. Annotated tag UTC date wins when release finishes the next day.
+    next_day_rel = {"tag_name": "v0.7.1", "published_at": "2026-12-23T00:40:00Z"}
+    ref_day = resolve_release_reference_date(
+        next_day_rel,
+        tag_date_fetcher=lambda _t: "2026-12-22T23:55:00Z",
+    )
+    assert ref_day == "2026-12-22", f"expected tag UTC day 2026-12-22, got {ref_day}"
+    assert not check_changelog_dates(
+        parse_changelog_dates("## [0.7.1] - 2026-12-22\n"),
+        {"0.7.1": ref_day},
+    ), "tag day must pass even when published next UTC day"
+    nd_errs = check_changelog_dates(
+        parse_changelog_dates("## [0.7.1] - 2026-12-23\n"),
+        {"0.7.1": ref_day},
+    )
+    assert len(nd_errs) == 1 and "2026-12-22" in nd_errs[0], nd_errs
+    # Non-UTC tagger offset converts accurately to UTC day.
+    assert parse_iso_to_utc_date("2026-12-22T20:30:00-05:00") == "2026-12-23"
 
     print("CHECK_RELEASE_NOTES_SELF_TEST_OK")
     return 0

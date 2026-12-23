@@ -14,7 +14,7 @@ Class       = USB
 ClassGuid   = {36FC9E60-C465-11CF-8056-444553540000}
 Provider    = %ManufacturerName%
 CatalogFile = pl_vusb.cat
-DriverVer   = 12/21/2026,0.5.2.0
+DriverVer   = 12/23/2026,0.6.0.0
 PnpLockdown = 1
 
 [Manufacturer]
