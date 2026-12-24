@@ -157,7 +157,7 @@ jobs:
     name: Measure 64-Frame Queue (${{ inputs.pace_us || '2500' }} us)
     runs-on: ubuntu-24.04
     needs: [plan-shards, build-both-rings]
-    timeout-minutes: 55
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -201,7 +201,7 @@ jobs:
     name: Measure 256-Frame Queue Shard ${{ matrix.shard }} (${{ inputs.pace_us || '2500' }} us)
     runs-on: ubuntu-24.04
     needs: [plan-shards, build-both-rings]
-    timeout-minutes: 55
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

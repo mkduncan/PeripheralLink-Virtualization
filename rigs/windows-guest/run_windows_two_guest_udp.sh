@@ -457,7 +457,7 @@ if [[ "${MEASURE_MODE}" == "1" ]]; then
   wait_listen_ports 19501 19502
   NETDEV_A="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501"
   NETDEV_B="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502"
-  PHASE2_TIMEOUT=2400
+  PHASE2_TIMEOUT=3600
 else
   python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19501 --tcp-port-b 19502 --loss-pct 0 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-clean.json" >"${RESULTS_DIR}/bridge-clean.log" 2>&1 &
   BRIDGE_CLEAN_PID=$!

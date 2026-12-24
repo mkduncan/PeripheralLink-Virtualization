@@ -21,6 +21,7 @@
 #include <hidpi.h>
 #include <initguid.h>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -5355,8 +5356,15 @@ int wmain(int argc, wchar_t** argv) {
             unsigned long vp = std::wcstoul(argv[++i], nullptr, 10);
             if (vp >= 1u && vp <= 65535u) wirePort = static_cast<uint16_t>(vp);
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
-            unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
-            if (v > 0u && v <= 600000u) durationMs = static_cast<DWORD>(v);
+            const wchar_t* raw = argv[++i];
+            wchar_t* endp = nullptr;
+            errno = 0;
+            unsigned long v = std::wcstoul(raw, &endp, 10);
+            if (!raw[0] || !endp || *endp != L'\0' || errno == ERANGE || v == 0u || v > 3600000u) {
+                std::fwprintf(stderr, L"Invalid --duration-ms '%ls' (expected 1..3600000)\n", raw);
+                return 2;
+            }
+            durationMs = static_cast<DWORD>(v);
         }
     }
     if (mode && iequals_w(mode, L"--bind-winusb-compat")) {

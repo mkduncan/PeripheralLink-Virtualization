@@ -577,7 +577,7 @@ function Invoke-MeasureQueueLoop(
     Remove-Item -Force -ErrorAction SilentlyContinue $stopFile, $bOut, $bErr
 
     $bp = Start-Process -FilePath $testExe `
-        -ArgumentList "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 2400000 --stop-file `"$stopFile`"" `
+        -ArgumentList "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 3600000 --stop-file `"$stopFile`"" `
         -NoNewWindow -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
     [void]$bp.Handle
     try {
@@ -611,6 +611,7 @@ function Invoke-MeasureQueueLoop(
         $failCount = 0
         for ($t = 1; $t -le $MaxTrials; $t++) {
             $tag = ("trial_{0:D3}" -f $t)
+            if ($bp.HasExited) { throw "wire-bridge (measure) exited prematurely before $tag (rc=$($bp.ExitCode))" }
             Remove-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -Confirm:$false -ErrorAction SilentlyContinue
             $preNb = Get-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -ErrorAction SilentlyContinue
             if ($preNb -and $preNb.State -eq "Permanent") {
@@ -630,8 +631,9 @@ function Invoke-MeasureQueueLoop(
                 $bound = $false
                 for ($w = 0; $w -lt 100; $w++) {
                     if ($rxProc.HasExited) {
+                        $o = if (Test-Path $rxOut) { Get-Content -Raw $rxOut -ErrorAction SilentlyContinue } else { "" }
                         $e = if (Test-Path $rxErr) { Get-Content -Raw $rxErr -ErrorAction SilentlyContinue } else { "" }
-                        throw "Guest B data receiver exited early ($tag, rc=$($rxProc.ExitCode)): $e"
+                        throw "Guest B data receiver exited early ($tag, rc=$($rxProc.ExitCode)): stdout=$o stderr=$e"
                     }
                     $ep = Get-NetUDPEndpoint -LocalAddress $LocalIp -LocalPort 19101 -ErrorAction SilentlyContinue
                     if ($ep) { $bound = $true; break }
@@ -733,7 +735,9 @@ function Invoke-MeasureQueueLoop(
                 }
                 if (-not $ready) { throw "Guest A timed out waiting for Guest B READY! ($tag)" }
                 Start-Sleep -Milliseconds 300
-                $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19101?local_bind=${LocalIp}&local_port=19102", "--batch-hex", $batchPath, "--pace-us", "$PaceUs", "--no-reply", "--timeout", "60000")
+                $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19101?local_bind=${LocalIp}&local_port=19102", "--batch-hex", $batchPath, "--pace-us", "$PaceUs", "--no-reply", "--timeout", "90000")
+                if ($bp.HasExited) { throw "wire-bridge (measure) exited during $tag send (rc=$($bp.ExitCode))" }
+                if ($tx.ExitCode -ne 0) { Write-RigLog "Guest A send non-zero ($tag, rc=$($tx.ExitCode)): $($tx.Output.Trim())" }
                 $doneWait = Invoke-Native $plCli @("--json", "receive", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "--count", "1", "--idle-timeout-ms", "45000", "--timeout", "60000")
                 if ($doneWait.ExitCode -ne 0) { throw "Guest A timed out waiting for Guest B DONE! ($tag): $($doneWait.Output)" }
                 $stopNow = ($doneWait.Output -match '444f4e455f53544f5021|DONE_STOP!')
@@ -758,7 +762,7 @@ function Invoke-MeasureQueueLoop(
                     Write-RigLog "Stopping measure_queue loop early at trial $t (stop_on_failures=$StopOnFailures)"
                     break
                 }
-                Start-Sleep -Milliseconds 1000
+                Start-Sleep -Milliseconds 3500
             }
         }
         return @($trials)

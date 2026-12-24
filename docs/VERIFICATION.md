@@ -328,6 +328,7 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 | `main` `windows-driver-rig.yml` skip | `c9cf6cb` | Same-tree skip matching `51535678760` | `ubuntu-24.04` | 2026-12-24 | 1/0/5 | Same-tree | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51540638704 |
 | `main` `windows-guest-rig.yml` skip | `c9cf6cb` | Same-tree skip matching `51535678173` | `ubuntu-24.04` | 2026-12-24 | 1/0/4 | Same-tree | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51540638852 |
 | `measure-vnet-queue.yml` - FAIL | `7bd1982` | `build` OK (`DISTINCT_RING_BINARIES_OK`); both jobs failed QEMU startup (`guestfwd` `19521/19522` unbound) | `ubuntu-24.04`, Win2025 | 2026-12-24 | 2/2/0 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51540730174 |
+| `measure-vnet-queue.yml` - FAIL | `688c491` | `hosted_driver_load.cpp` ignored `--duration-ms 2400000` (>600000) and exited at 20s | `ubuntu-24.04`, Win2025 | 2026-12-24 | 2/2/0 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51543959029 |
 
 ### Hosted Runner Volatile Driver Verifier & Framework Verifier Finding
 
