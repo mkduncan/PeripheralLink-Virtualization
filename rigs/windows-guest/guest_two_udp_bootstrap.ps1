@@ -630,7 +630,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
             $go = $false
             for ($r = 0; $r -lt 40 -and -not $go; $r++) {
                 $hs = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "BIDI_READY?", "--timeout", "1500")
-                if ($hs.ExitCode -eq 0 -and $hs.Output -match 'BIDI_GO!') { $go = $true; break }
+                if ($hs.ExitCode -eq 0 -and $hs.Output -match '424944495f474f21|BIDI_GO!') { $go = $true; break }
                 Start-Sleep -Milliseconds 400
             }
             if (-not $go) {
@@ -647,6 +647,10 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
             if ($ack.ExitCode -ne 0) {
                 Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
                 throw "Guest B failed sending BIDI_GO! ($Tag): $($ack.Output)"
+            }
+            for ($g = 0; $g -lt 3; $g++) {
+                Start-Sleep -Milliseconds 100
+                $null = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", "BIDI_GO!", "--no-reply", "--timeout", "5000")
             }
         }
         Write-RigLog "Guest $role bidi start synchronized ($Tag)"
@@ -676,7 +680,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
             $acked = $false
             for ($d = 0; $d -lt 20 -and -not $acked; $d++) {
                 $dw = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "BIDI_DONE?", "--timeout", "2000")
-                if ($dw.ExitCode -eq 0 -and $dw.Output -match 'BIDI_DONE_ACK!') { $acked = $true; break }
+                if ($dw.ExitCode -eq 0 -and $dw.Output -match '424944495f444f4e455f41434b21|BIDI_DONE_ACK!') { $acked = $true; break }
                 Start-Sleep -Milliseconds 300
             }
             if (-not $acked) { throw "Guest A timed out waiting for BIDI_DONE_ACK! ($Tag)" }
