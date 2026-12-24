@@ -14,10 +14,17 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 STAGE_DIR="${1:-}"
 RESULTS_DIR="${2:-${REPO_ROOT}/build/windows-two-guest-results}"
-SDK_TAG="${SDK_TAG:-v0.7.0}"
+SDK_TAG="${SDK_TAG:-v0.8.0}"
 PL_RUN_ID="${PL_RUN_ID:-unset}"
 PL_LAB_COMMIT="${PL_LAB_COMMIT:-unset}"
 PL_SDK_COMMIT="${PL_SDK_COMMIT:-unset}"
+MEASURE_MODE="${MEASURE_MODE:-0}"
+PACE_US="${PACE_US:-2500}"
+MAX_TRIALS="${MAX_TRIALS:-1}"
+STOP_ON_FAILURES="${STOP_ON_FAILURES:-0}"
+RING_SLOTS_LABEL="${RING_SLOTS_LABEL:-256}"
+BIDI_PAIRS_AB="${BIDI_PAIRS_AB:-20,60,100,140,180,220,260,300,340,380,420,460,500,540,580,620,660,700,740,780}"
+BIDI_PAIRS_BA="${BIDI_PAIRS_BA:-30,70,110,150,190,230,270,310,350,390,430,470,510,550,590,630,670,710,750,790}"
 
 if [[ -z "${STAGE_DIR}" || ! -f "${STAGE_DIR}/drivers/pl_vnet/pl_vnet.inf" || ! -f "${STAGE_DIR}/drivers/pl_vnet/pl_vnet.sys" || ! -f "${STAGE_DIR}/drivers/pl_vnet/pl_vnet.cat" || ! -f "${STAGE_DIR}/tools/hosted_driver_load.exe" ]]; then
   echo "Usage: $0 <unsigned-stage-dir> [results-dir]" >&2
@@ -58,16 +65,17 @@ QEMU_A_PID=""
 QEMU_B_PID=""
 BRIDGE_CLEAN_PID=""
 BRIDGE_LOSS_PID=""
+BRIDGE_BIDI_PID=""
 
 cleanup() {
   set +e
-  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}"; do
+  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
       kill "${pid}" 2>/dev/null || true
     fi
   done
   sleep 2
-  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}"; do
+  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
       kill -9 "${pid}" 2>/dev/null || true
     fi
@@ -316,17 +324,23 @@ make_plio_img() {
   rm -f "${tmp_role}"
   local tmp_meta
   tmp_meta="$(mktemp)"
-  python3 - "${tmp_meta}" "${PL_RUN_ID}" "${PL_LAB_COMMIT}" "${PL_SDK_COMMIT}" "${SDK_TAG}" "${role}" <<'PY'
+  python3 - "${tmp_meta}" "${PL_RUN_ID}" "${PL_LAB_COMMIT}" "${PL_SDK_COMMIT}" "${SDK_TAG}" "${role}" "${MEASURE_MODE}" "${PACE_US}" "${MAX_TRIALS}" "${STOP_ON_FAILURES}" "${RING_SLOTS_LABEL}" <<'PY'
 import json, sys
-out_p, rid, lsha, ssha, stag, role = sys.argv[1:7]
+out_p, rid, lsha, ssha, stag, role, mmode, pace_us, max_trials, stop_on_fail, ring_lbl = sys.argv[1:12]
 json.dump({
     "run_id": rid,
     "lab_commit": lsha,
     "sdk_commit": ssha,
     "sdk_tag": stag,
     "role": role,
+    "mode": "measure_queue" if mmode == "1" else "standard",
+    "pace_us": int(pace_us),
+    "max_trials": int(max_trials),
+    "stop_on_failures": int(stop_on_fail),
+    "ring_slots": int(ring_lbl),
     "clean_port": 19501 if role == "A" else 19502,
     "loss_port": 19511 if role == "A" else 19512,
+    "bidi_port": 19521 if role == "A" else 19522,
 }, open(out_p, "w", encoding="utf-8", newline="\n"), indent=2)
 PY
   mcopy -i "${part}" "${tmp_meta}" ::/scripts/run_meta.json
@@ -406,13 +420,64 @@ IO_B="${WORKDIR}/io_B.img"
 make_plio_img "${IO_A}" "A"
 make_plio_img "${IO_B}" "B"
 
-python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19501 --tcp-port-b 19502 --loss-pct 0 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-clean.json" >"${RESULTS_DIR}/bridge-clean.log" 2>&1 &
-BRIDGE_CLEAN_PID=$!
-python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19511 --tcp-port-b 19512 --loss-pct 5 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-loss5.json" >"${RESULTS_DIR}/bridge-loss5.log" 2>&1 &
-BRIDGE_LOSS_PID=$!
-sleep 1
+wait_listen_ports() {
+  local ports=("$@")
+  local i p missing
+  for i in $(seq 1 50); do
+    missing=0
+    local snap
+    snap="$(ss -ltn 2>/dev/null || true)"
+    for p in "${ports[@]}"; do
+      if ! printf '%s\n' "${snap}" | grep -qE "[:.]${p}[[:space:]]"; then
+        missing=1
+        break
+      fi
+    done
+    if [[ "${missing}" -eq 0 ]]; then
+      echo "L2 bridge ports listening: ${ports[*]}"
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: Timed out waiting for L2 bridge TCP ports: ${ports[*]}" >&2
+  exit 1
+}
 
-timeout 900 qemu-system-x86_64 \
+if [[ "${MEASURE_MODE}" == "1" ]]; then
+  echo "=== MEASURE_MODE=1 ring_slots=${RING_SLOTS_LABEL} pace_us=${PACE_US} max_trials=${MAX_TRIALS} stop_on_failures=${STOP_ON_FAILURES} ==="
+  mkdir -p "${RESULTS_DIR}/bridge-trials"
+  python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" \
+    --tcp-port-a 19501 --tcp-port-b 19502 \
+    --loss-pct 0 --udp-port 19101 \
+    --sessions 1 --measure-trials \
+    --session-log-dir "${RESULTS_DIR}/bridge-trials" \
+    --drop-log "${RESULTS_DIR}/bridge-sessions.json" \
+    >"${RESULTS_DIR}/bridge-sessions.log" 2>&1 &
+  BRIDGE_CLEAN_PID=$!
+  wait_listen_ports 19501 19502
+  NETDEV_A="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501"
+  NETDEV_B="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502"
+  PHASE2_TIMEOUT=3600
+else
+  python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19501 --tcp-port-b 19502 --loss-pct 0 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-clean.json" >"${RESULTS_DIR}/bridge-clean.log" 2>&1 &
+  BRIDGE_CLEAN_PID=$!
+  python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19511 --tcp-port-b 19512 --loss-pct 5 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-loss5.json" >"${RESULTS_DIR}/bridge-loss5.log" 2>&1 &
+  BRIDGE_LOSS_PID=$!
+  python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" \
+    --tcp-port-a 19521 --tcp-port-b 19522 \
+    --loss-pct 0 --udp-port 19101 --udp-port-ba 19201 \
+    --reorder-pairs-ab "${BIDI_PAIRS_AB}" \
+    --reorder-pairs-ba "${BIDI_PAIRS_BA}" \
+    --drop-log "${RESULTS_DIR}/bridge-bidi-reorder.json" \
+    >"${RESULTS_DIR}/bridge-bidi-reorder.log" 2>&1 &
+  BRIDGE_BIDI_PID=$!
+  wait_listen_ports 19501 19502 19511 19512 19521 19522
+  NETDEV_A="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501,guestfwd=tcp:10.0.2.100:19511-tcp:127.0.0.1:19511,guestfwd=tcp:10.0.2.100:19521-tcp:127.0.0.1:19521"
+  NETDEV_B="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502,guestfwd=tcp:10.0.2.100:19512-tcp:127.0.0.1:19512,guestfwd=tcp:10.0.2.100:19522-tcp:127.0.0.1:19522"
+  PHASE2_TIMEOUT=1200
+fi
+
+timeout "${PHASE2_TIMEOUT}" qemu-system-x86_64 \
   -machine q35,accel=kvm \
   -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
   -smp 2 -m 5120 \
@@ -422,13 +487,13 @@ timeout 900 qemu-system-x86_64 \
   -device ide-hd,drive=hd0,bus=ide.0,bootindex=1 \
   -drive "file=${IO_A},format=raw,if=none,id=hd1" \
   -device ide-hd,drive=hd1,bus=ide.1 \
-  -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501,guestfwd=tcp:10.0.2.100:19511-tcp:127.0.0.1:19511" \
+  -netdev "${NETDEV_A}" \
   -device e1000e,netdev=net0 \
   -serial "file:${RESULTS_DIR}/guestA-serial.log" \
   -display none -vga std -device qemu-xhci -device usb-kbd &
 QEMU_A_PID=$!
 
-timeout 900 qemu-system-x86_64 \
+timeout "${PHASE2_TIMEOUT}" qemu-system-x86_64 \
   -machine q35,accel=kvm \
   -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
   -smp 2 -m 5120 \
@@ -438,7 +503,7 @@ timeout 900 qemu-system-x86_64 \
   -device ide-hd,drive=hd0,bus=ide.0,bootindex=1 \
   -drive "file=${IO_B},format=raw,if=none,id=hd1" \
   -device ide-hd,drive=hd1,bus=ide.1 \
-  -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502,guestfwd=tcp:10.0.2.100:19512-tcp:127.0.0.1:19512" \
+  -netdev "${NETDEV_B}" \
   -device e1000e,netdev=net0 \
   -serial "file:${RESULTS_DIR}/guestB-serial.log" \
   -display none -vga std -device qemu-xhci -device usb-kbd &
@@ -450,10 +515,15 @@ QEMU_A_PID=""
 wait "${QEMU_B_PID}" || RC_B=$?
 QEMU_B_PID=""
 sleep 2
-kill "${BRIDGE_CLEAN_PID}" 2>/dev/null || true
-kill "${BRIDGE_LOSS_PID}" 2>/dev/null || true
-wait "${BRIDGE_CLEAN_PID}" 2>/dev/null || true; BRIDGE_CLEAN_PID=""
-wait "${BRIDGE_LOSS_PID}" 2>/dev/null || true; BRIDGE_LOSS_PID=""
+for bpid in "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}"; do
+  if [[ -n "${bpid}" ]]; then
+    kill "${bpid}" 2>/dev/null || true
+    wait "${bpid}" 2>/dev/null || true
+  fi
+done
+BRIDGE_CLEAN_PID=""
+BRIDGE_LOSS_PID=""
+BRIDGE_BIDI_PID=""
 
 mkdir -p "${RESULTS_DIR}/guestA" "${RESULTS_DIR}/guestB"
 mcopy -s -i "${IO_A}@@1M" ::/results/* "${RESULTS_DIR}/guestA/" 2>/dev/null || true
@@ -465,8 +535,120 @@ if [[ "${RC_A}" -ne 0 || "${RC_B}" -ne 0 ]]; then
   exit 1
 fi
 
-python3 - "${RESULTS_DIR}" <<'PY'
+if [[ "${MEASURE_MODE}" == "1" ]]; then
+  python3 - "${RESULTS_DIR}" "${RING_SLOTS_LABEL}" "${PACE_US}" "${PL_RUN_ID}" "${PL_LAB_COMMIT}" "${PL_SDK_COMMIT}" <<'PY'
 import json, sys
+from pathlib import Path
+
+rd = Path(sys.argv[1])
+ring_slots = int(sys.argv[2])
+pace_us = int(sys.argv[3])
+run_id, lab_sha, sdk_sha = sys.argv[4:7]
+
+ga = json.loads((rd / "guestA" / "summary.json").read_text(encoding="utf-8-sig"))
+gb = json.loads((rd / "guestB" / "summary.json").read_text(encoding="utf-8-sig"))
+assert ga["status"] == "pass" and gb["status"] == "pass", (ga, gb)
+assert ga["verifier_active"] is True and gb["verifier_active"] is True, (ga, gb)
+assert ga["verifier_summary_nonzero"] is True and gb["verifier_summary_nonzero"] is True, (ga, gb)
+assert ga["minidump_count"] == 0 and gb["minidump_count"] == 0, (ga, gb)
+
+ta_list = ga.get("trials") or []
+tb_list = gb.get("trials") or []
+assert len(ta_list) > 0 and len(tb_list) > 0, "Zero trials completed"
+n = min(len(ta_list), len(tb_list))
+
+print(f"=== QUEUE MEASUREMENT SUMMARY ring_slots={ring_slots} pace_us={pace_us} run={run_id} lab={lab_sha} sdk={sdk_sha} trials={n} ===")
+print(f"Guest A verifier: flags={ga['verifier_flags_hex']} load={ga['verifier_load_count']} counters={json.dumps(ga.get('verifier_counters', {}), sort_keys=True)}")
+print(f"Guest B verifier: flags={gb['verifier_flags_hex']} load={gb['verifier_load_count']} counters={json.dumps(gb.get('verifier_counters', {}), sort_keys=True)}")
+
+records = []
+passed_cnt = 0
+failed_cnt = 0
+for idx in range(n):
+    ta = ta_list[idx]
+    tb = tb_list[idx]
+    tnum = int(tb["trial"])
+    br_path = rd / "bridge-trials" / f"trial-{tnum:03d}.json"
+    br = json.loads(br_path.read_text(encoding="utf-8")) if br_path.is_file() else {}
+    ok = (
+        int(ta.get("tx_exit_code", 1)) == 0
+        and int(tb.get("rx_exit_code", 1)) == 0
+        and int(tb.get("trial_exit_code", 1)) == 0
+        and int(ta.get("sent_count", 0)) == 1000
+        and int(tb.get("received_count", 0)) == 1000
+        and ta.get("sha256") == tb.get("sha256")
+        and ta.get("framed_sha256") == tb.get("framed_sha256")
+        and not (tb.get("missing_seqs") or [])
+        and bool(ta.get("arp_dynamic"))
+        and bool(tb.get("arp_dynamic"))
+        and int(br.get("arp_requests", 0)) >= 1
+        and int(br.get("arp_replies", 0)) >= 1
+    )
+    if ok:
+        passed_cnt += 1
+    else:
+        failed_cnt += 1
+    rec = {
+        "trial": tnum,
+        "exit_code": 0 if ok else 1,
+        "tx_exit_code": ta.get("tx_exit_code"),
+        "rx_exit_code": tb.get("rx_exit_code"),
+        "sent_count": ta.get("sent_count"),
+        "received_count": tb.get("received_count"),
+        "missing_count": len(tb.get("missing_seqs") or []),
+        "missing_seqs": tb.get("missing_seqs") or [],
+        "bridge_seen_a_to_b": br.get("data_udp_seen_a_to_b"),
+        "bridge_missing_a_to_b": br.get("data_udp_missing_at_bridge") or [],
+        "arp_requests": br.get("arp_requests"),
+        "arp_replies": br.get("arp_replies"),
+        "arp_dynamic_a": ta.get("arp_dynamic"),
+        "arp_dynamic_b": tb.get("arp_dynamic"),
+        "sha256_a": ta.get("sha256"),
+        "sha256_b": tb.get("sha256"),
+        "framed_sha256_a": ta.get("framed_sha256"),
+        "framed_sha256_b": tb.get("framed_sha256"),
+    }
+    records.append(rec)
+    print(
+        f"TRIAL {tnum:03d} exit={rec['exit_code']} sent={rec['sent_count']} recv={rec['received_count']} "
+        f"missing={rec['missing_count']} br_seen={rec['bridge_seen_a_to_b']} "
+        f"arp=({rec['arp_requests']},{rec['arp_replies']}) dyn=({rec['arp_dynamic_a']},{rec['arp_dynamic_b']}) "
+        f"sha={str(rec['sha256_b'])[:12]} fsha={str(rec['framed_sha256_b'])[:12]}"
+    )
+
+out = {
+    "run_id": run_id,
+    "lab_commit": lab_sha,
+    "sdk_commit": sdk_sha,
+    "ring_slots": ring_slots,
+    "pace_us": pace_us,
+    "trials_completed": n,
+    "passed": passed_cnt,
+    "failed": failed_cnt,
+    "guest_a_verifier": {
+        "active": ga["verifier_active"],
+        "flags_hex": ga["verifier_flags_hex"],
+        "summary_nonzero": ga["verifier_summary_nonzero"],
+        "load_count": ga["verifier_load_count"],
+        "counters": ga.get("verifier_counters", {}),
+    },
+    "guest_b_verifier": {
+        "active": gb["verifier_active"],
+        "flags_hex": gb["verifier_flags_hex"],
+        "summary_nonzero": gb["verifier_summary_nonzero"],
+        "load_count": gb["verifier_load_count"],
+        "counters": gb.get("verifier_counters", {}),
+    },
+    "minidump_count_a": ga["minidump_count"],
+    "minidump_count_b": gb["minidump_count"],
+    "trials": records,
+}
+(rd / "queue-measurement-summary.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+print(f"VNET_QUEUE_MEASURE_DONE ring_slots={ring_slots} pace_us={pace_us} trials={n} passed={passed_cnt} failed={failed_cnt}")
+PY
+else
+  python3 - "${RESULTS_DIR}" <<'PY'
+import datetime, hashlib, json, struct, sys
 from pathlib import Path
 
 rd = Path(sys.argv[1])
@@ -474,6 +656,51 @@ ga = json.loads((rd / "guestA" / "summary.json").read_text(encoding="utf-8-sig")
 gb = json.loads((rd / "guestB" / "summary.json").read_text(encoding="utf-8-sig"))
 bc = json.loads((rd / "bridge-clean.json").read_text(encoding="utf-8"))
 bl = json.loads((rd / "bridge-loss5.json").read_text(encoding="utf-8"))
+bb = json.loads((rd / "bridge-bidi-reorder.json").read_text(encoding="utf-8"))
+
+def decode_seq(payload: bytes):
+    n = len(payload)
+    if n == 1 and payload == b"\x00": return 0
+    if n == 2 and payload == b"\x01\x01": return 1
+    if n == 3 and payload == b"\x02\x02\x02": return 2
+    if n >= 4:
+        magic, seq = struct.unpack_from(">HH", payload, 0)
+        if magic == 0x504C and 3 <= seq < 1000:
+            return seq
+    return None
+
+def find_inversions(seqs):
+    out = []
+    n = len(seqs)
+    for i in range(n):
+        si = seqs[i]
+        for j in range(i + 1, n):
+            sj = seqs[j]
+            if si > sj:
+                out.append([sj, si])
+    out.sort()
+    return out
+
+def check_jsonl(path: Path):
+    seqs = []
+    by_seq = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip(): continue
+        row = json.loads(line)
+        pay = bytes.fromhex(row["payload_hex"])
+        sq = decode_seq(pay)
+        assert sq is not None, f"bad seq in {path}"
+        seqs.append(sq)
+        by_seq[sq] = pay
+    h = hashlib.sha256()
+    for sq in sorted(by_seq):
+        p = by_seq[sq]
+        h.update(struct.pack(">I", len(p)))
+        h.update(p)
+    return len(seqs), h.hexdigest(), find_inversions(seqs)
+
+def parse_iso(s: str) -> float:
+    return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
 assert ga["status"] == "pass" and gb["status"] == "pass", (ga, gb)
 assert ga["clean"]["sent_count"] == 1000 and gb["clean"]["received_count"] == 1000, (ga["clean"], gb["clean"])
@@ -487,8 +714,75 @@ assert ga["loss5"]["sent_count"] == 1000, ga["loss5"]
 assert gb["loss5"]["received_count"] == 950, gb["loss5"]
 assert bl["dropped_count"] == 50, bl
 assert sorted(gb["loss5"]["missing_seqs"]) == sorted(bl["dropped_seqs"]), (gb["loss5"]["missing_seqs"], bl["dropped_seqs"])
+
+# Bidirectional concurrent reordering checks
+ba = ga["bidi_reorder"]
+brb = gb["bidi_reorder"]
+
+def _wire_done_line(guest_dir: str) -> str:
+    p = rd / guest_dir / "wire-bidi_reorder-stdout.txt"
+    if not p.is_file():
+        return "(missing)"
+    for ln in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if ln.startswith("VNET_WIRE_BRIDGE_DONE"):
+            return ln.strip()
+    return "(no VNET_WIRE_BRIDGE_DONE)"
+
+print(
+    "BIDI_DIAG bridge "
+    f"missing_ab={bb.get('data_udp_missing_at_bridge')} "
+    f"missing_ba={bb.get('data_udp_missing_at_bridge_b_to_a')} "
+    f"gaps_ab={bb.get('gap_events_a_to_b')} "
+    f"gaps_ba={bb.get('gap_events_b_to_a')} "
+    f"max_ia_ms_ab={bb.get('max_interarrival_ms_a_to_b')} "
+    f"max_ia_ms_ba={bb.get('max_interarrival_ms_b_to_a')} "
+    f"arp=({bb.get('arp_requests')},{bb.get('arp_replies')}) "
+    f"arp_events_count={len(bb.get('arp_events') or [])}"
+)
+print(f"BIDI_DIAG guestA_net_stats={json.dumps(ba.get('net_stats_delta'), sort_keys=True)}")
+print(f"BIDI_DIAG guestB_net_stats={json.dumps(brb.get('net_stats_delta'), sort_keys=True)}")
+print(f"BIDI_DIAG guestA_wire={_wire_done_line('guestA')}")
+print(f"BIDI_DIAG guestB_wire={_wire_done_line('guestB')}")
+
+assert ba["tx"]["sent_count"] == 1000 and brb["rx"]["received_count"] == 1000
+assert brb["tx"]["sent_count"] == 1000 and ba["rx"]["received_count"] == 1000
+assert brb["rx"]["min_len"] == 1 and brb["rx"]["max_len"] == 1472
+assert ba["rx"]["min_len"] == 1 and ba["rx"]["max_len"] == 1472
+assert brb["rx"]["sorted_framed_sha256"] == ba["tx"]["framed_sha256"]
+assert ba["rx"]["sorted_framed_sha256"] == brb["tx"]["framed_sha256"]
+assert brb["rx"]["arrival_framed_sha256"] != ba["tx"]["framed_sha256"]
+assert ba["rx"]["arrival_framed_sha256"] != brb["tx"]["framed_sha256"]
+assert ba["arp_dynamic"] is True and brb["arp_dynamic"] is True
+assert bb["arp_requests"] >= 1 and bb["arp_replies"] >= 1, bb
+
+# Verify send windows overlapped concurrently
+a0, a1 = parse_iso(ba["tx"]["send_start_utc"]), parse_iso(ba["tx"]["send_end_utc"])
+b0, b1 = parse_iso(brb["tx"]["send_start_utc"]), parse_iso(brb["tx"]["send_end_utc"])
+assert max(a0, b0) < min(a1, b1), f"Bidirectional send windows did not overlap: A=[{a0},{a1}] B=[{b0},{b1}]"
+
+# Reconcile host JSONL files directly against guest summaries and bridge swap logs
+cnt_b, sfsha_b, inv_b = check_jsonl(rd / "guestB" / "recv-bidi_reorder.jsonl")
+cnt_a, sfsha_a, inv_a = check_jsonl(rd / "guestA" / "recv-bidi_reorder.jsonl")
+assert cnt_b == 1000 and sfsha_b == ba["tx"]["framed_sha256"]
+assert cnt_a == 1000 and sfsha_a == brb["tx"]["framed_sha256"]
+assert len(bb["swapped_pairs_a_to_b"]) == 20 and len(bb["swapped_pairs_b_to_a"]) == 20
+assert inv_b == bb["swapped_pairs_a_to_b"], (inv_b, bb["swapped_pairs_a_to_b"])
+assert inv_a == bb["swapped_pairs_b_to_a"], (inv_a, bb["swapped_pairs_b_to_a"])
+assert brb["rx"]["observed_swapped_pairs"] == bb["swapped_pairs_a_to_b"]
+assert ba["rx"]["observed_swapped_pairs"] == bb["swapped_pairs_b_to_a"]
+
 assert ga["verifier_active"] is True and gb["verifier_active"] is True, (ga, gb)
 assert ga["verifier_summary_nonzero"] is True and gb["verifier_summary_nonzero"] is True, (ga, gb)
 assert ga["minidump_count"] == 0 and gb["minidump_count"] == 0, (ga, gb)
-print("TWO_WINDOWS_GUEST_UDP_OK clean=1000/1000 loss5_gaps_eq_drop_log=50/50 arp_dynamic=true")
+
+print(f"DIGESTS clean sha256={gb['clean']['sha256']} framed_sha256={gb['clean']['framed_sha256']}")
+print(f"DIGESTS bidi_ab tx_framed={ba['tx']['framed_sha256']} rx_sorted_framed={sfsha_b} rx_arrival_framed={brb['rx']['arrival_framed_sha256']}")
+print(f"DIGESTS bidi_ba tx_framed={brb['tx']['framed_sha256']} rx_sorted_framed={sfsha_a} rx_arrival_framed={ba['rx']['arrival_framed_sha256']}")
+print(f"ARP clean=({bc['arp_requests']},{bc['arp_replies']}) loss5=({bl['arp_requests']},{bl['arp_replies']}) bidi=({bb['arp_requests']},{bb['arp_replies']})")
+print(f"SWAPPED_AB {bb['swapped_pairs_a_to_b']}")
+print(f"SWAPPED_BA {bb['swapped_pairs_b_to_a']}")
+print(f"VERIFIER_A flags={ga['verifier_flags_hex']} load={ga['verifier_load_count']} counters={json.dumps(ga.get('verifier_counters', {}), sort_keys=True)}")
+print(f"VERIFIER_B flags={gb['verifier_flags_hex']} load={gb['verifier_load_count']} counters={json.dumps(gb.get('verifier_counters', {}), sort_keys=True)}")
+print("TWO_WINDOWS_GUEST_UDP_OK clean=1000/1000 loss5_gaps_eq_drop_log=50/50 bidi_reorder_ab=20/20 bidi_reorder_ba=20/20 arp_dynamic=true")
 PY
+fi

@@ -21,6 +21,7 @@
 #include <hidpi.h>
 #include <initguid.h>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -386,6 +387,8 @@ static bool send_ioctl_sync_ov(HANDLE h,
             delete st;
             return false;
         }
+    } else if (localBytes == 0u) {
+        (void)GetOverlappedResult(h, &st->ov, &localBytes, FALSE);
     }
     if (localBytes > 0u && outBuf && localBytes <= outSize) {
         std::memcpy(outBuf, st->outCopy.data(), localBytes);
@@ -3358,7 +3361,8 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
                                 const wchar_t* wireHostW,
                                 uint16_t wirePort,
                                 DWORD durationMs,
-                                const wchar_t* stopFile) {
+                                const wchar_t* stopFile,
+                                bool keepIp) {
     uint8_t guestIp[4]{};
     uint8_t mac[6]{};
     if (!parse_ipv4_w(guestIpW, guestIp) || guestIp[0] != 192u || guestIp[1] != 0u || guestIp[2] != 2u ||
@@ -3479,7 +3483,7 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             WSACleanup();
             wsaStarted = false;
         }
-        if (ipAdded) {
+        if (ipAdded && !keepIp) {
             (void)DeleteUnicastIpAddressEntry(&ipRow);
             ipAdded = false;
         }
@@ -3492,28 +3496,61 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     ipRow.Address.Ipv4.sin_family = AF_INET;
     std::memcpy(&ipRow.Address.Ipv4.sin_addr, guestIp, 4u);
     ipRow.OnLinkPrefixLength = 24u;
-    ipRow.DadState = IpDadStatePreferred;
     ipRow.SkipAsSource = TRUE;
-    (void)DeleteUnicastIpAddressEntry(&ipRow);
-    DWORD ipRc = ERROR_NOT_FOUND;
-    for (int attempt = 0; attempt < 50; ++attempt) {
-        ipRc = CreateUnicastIpAddressEntry(&ipRow);
-        if (ipRc != ERROR_NOT_FOUND) break;
-        Sleep(200);
-    }
-    if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
-        cleanup();
-        std::fwprintf(stderr, L"vnet-wire-bridge: CreateUnicastIpAddressEntry failed err=%lu\n", ipRc);
-        return 1;
-    }
-    ipAdded = true;
 
-    for (int i = 0; i < 30; ++i) {
-        MIB_UNICASTIPADDRESS_ROW q = ipRow;
-        if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
-            break;
+    MIB_UNICASTIPADDRESS_ROW existing = ipRow;
+    const bool alreadyPreferred =
+        (GetUnicastIpAddressEntry(&existing) == NO_ERROR && existing.DadState == IpDadStatePreferred);
+    if (alreadyPreferred) {
+        ipAdded = true;
+    } else {
+        (void)DeleteUnicastIpAddressEntry(&ipRow);
+        DWORD ipRc = ERROR_NOT_FOUND;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            ipRc = CreateUnicastIpAddressEntry(&ipRow);
+            if (ipRc != ERROR_NOT_FOUND) break;
+            Sleep(200);
         }
-        Sleep(100);
+        if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
+            cleanup();
+            std::fwprintf(stderr, L"vnet-wire-bridge: CreateUnicastIpAddressEntry failed err=%lu\n", ipRc);
+            return 1;
+        }
+        ipAdded = true;
+
+        for (int i = 0; i < 80; ++i) {
+            MIB_UNICASTIPADDRESS_ROW q = ipRow;
+            if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
+                break;
+            }
+            Sleep(100);
+        }
+
+        /* Let RFC 5227 ACD probes / gratuitous ARP announcements settle before attaching the wire. */
+        const ULONGLONG acdStart = GetTickCount64();
+        ULONGLONG lastArpTick = acdStart;
+        while ((GetTickCount64() - lastArpTick) < 2500u && (GetTickCount64() - acdStart) < 8000u) {
+            if (stopFile && *stopFile && GetFileAttributesW(stopFile) != INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+            bool gotAny = false;
+            for (int d = 0; d < 64; ++d) {
+                PlContractHeader dr{};
+                std::vector<uint8_t> dp;
+                DWORD derr = 0;
+                if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq.fetch_add(1u),
+                                             nullptr, 0u, &dr, &dp, &derr) || dp.empty()) {
+                    break;
+                }
+                gotAny = true;
+                if (dp.size() >= 14u && dp[12] == 0x08u && dp[13] == 0x06u) {
+                    lastArpTick = GetTickCount64();
+                }
+            }
+            if (!gotAny) {
+                Sleep(50);
+            }
+        }
     }
 
     if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
@@ -3581,6 +3618,13 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     std::atomic<uint64_t> rxInjected{0u};
     std::atomic<uint64_t> rxBusyRetries{0u};
     std::atomic<uint64_t> rxDropped{0u};
+    std::atomic<DWORD> rxLastErr{0u};
+    uint64_t txIoctlErrors = 0u;
+    DWORD txLastErr = 0u;
+    uint64_t txSizeDropped = 0u;
+    uint64_t txMaxBatch = 0u;
+    uint64_t txMaxLoopGapMs = 0u;
+    uint64_t tcpSendMaxMs = 0u;
 
     std::thread rxThread([&]() {
         std::vector<uint8_t> frameBuf(1518u, 0u);
@@ -3621,13 +3665,22 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             if (injected) {
                 rxInjected.fetch_add(1u);
             } else {
+                rxLastErr.store(rerr);
                 rxDropped.fetch_add(1u);
             }
         }
     });
 
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationMs);
+    ULONGLONG lastLoopTick = GetTickCount64();
+    std::vector<uint8_t> wirePkt;
+    wirePkt.reserve(4u + 1518u);
     while (!stopFlag.load() && GetTickCount64() < deadline) {
+        const ULONGLONG nowTick = GetTickCount64();
+        const uint64_t loopGapMs = static_cast<uint64_t>(nowTick - lastLoopTick);
+        if (loopGapMs > txMaxLoopGapMs) txMaxLoopGapMs = loopGapMs;
+        lastLoopTick = nowTick;
+
         if (stopFile && *stopFile && GetFileAttributesW(stopFile) != INVALID_FILE_ATTRIBUTES) {
             break;
         }
@@ -3640,12 +3693,20 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
                 std::vector<uint8_t> frame;
                 DWORD terr = 0;
                 if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX,
-                                             nextReq.fetch_add(1u), nullptr, 0u, &tr, &frame, &terr) ||
-                    frame.empty()) {
+                                             nextReq.fetch_add(1u), nullptr, 0u, &tr, &frame, &terr)) {
+                    if (terr != 0u) {
+                        ++txIoctlErrors;
+                        txLastErr = terr;
+                    }
+                    break;
+                }
+                if (frame.empty()) {
                     break;
                 }
                 if (frame.size() >= 14u && frame.size() <= 1518u) {
                     batch.push_back(std::move(frame));
+                } else {
+                    ++txSizeDropped;
                 }
             }
         }
@@ -3653,15 +3714,22 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             Sleep(1);
             continue;
         }
+        if (static_cast<uint64_t>(batch.size()) > txMaxBatch) {
+            txMaxBatch = static_cast<uint64_t>(batch.size());
+        }
         for (const auto& f : batch) {
             uint32_t flen = static_cast<uint32_t>(f.size());
-            uint8_t hdr[4] = {
-                static_cast<uint8_t>((flen >> 24) & 0xFFu),
-                static_cast<uint8_t>((flen >> 16) & 0xFFu),
-                static_cast<uint8_t>((flen >> 8) & 0xFFu),
-                static_cast<uint8_t>(flen & 0xFFu)
-            };
-            if (!tcp_send_all(wireSock, hdr, 4u) || !tcp_send_all(wireSock, f.data(), f.size())) {
+            wirePkt.resize(4u + f.size());
+            wirePkt[0] = static_cast<uint8_t>((flen >> 24) & 0xFFu);
+            wirePkt[1] = static_cast<uint8_t>((flen >> 16) & 0xFFu);
+            wirePkt[2] = static_cast<uint8_t>((flen >> 8) & 0xFFu);
+            wirePkt[3] = static_cast<uint8_t>(flen & 0xFFu);
+            std::memcpy(wirePkt.data() + 4u, f.data(), f.size());
+            const ULONGLONG sendStart = GetTickCount64();
+            const bool sentOk = tcp_send_all(wireSock, wirePkt.data(), wirePkt.size());
+            const uint64_t sendMs = static_cast<uint64_t>(GetTickCount64() - sendStart);
+            if (sendMs > tcpSendMaxMs) tcpSendMaxMs = sendMs;
+            if (!sentOk) {
                 stopFlag.store(true);
                 break;
             }
@@ -3680,12 +3748,20 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     const uint64_t finalRx = rxInjected.load();
     const uint64_t finalRxBusyRetries = rxBusyRetries.load();
     const uint64_t finalRxDropped = rxDropped.load();
+    const DWORD finalRxLastErr = rxLastErr.load();
     cleanup();
-    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu rx_busy_retries=%llu rx_dropped=%llu\n",
+    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu rx_busy_retries=%llu rx_dropped=%llu tx_ioctl_errors=%llu tx_last_err=%lu tx_size_dropped=%llu tx_max_batch=%llu tx_max_loop_gap_ms=%llu tcp_send_max_ms=%llu rx_last_err=%lu\n",
                 static_cast<unsigned long long>(finalTx),
                 static_cast<unsigned long long>(finalRx),
                 static_cast<unsigned long long>(finalRxBusyRetries),
-                static_cast<unsigned long long>(finalRxDropped));
+                static_cast<unsigned long long>(finalRxDropped),
+                static_cast<unsigned long long>(txIoctlErrors),
+                static_cast<unsigned long>(txLastErr),
+                static_cast<unsigned long long>(txSizeDropped),
+                static_cast<unsigned long long>(txMaxBatch),
+                static_cast<unsigned long long>(txMaxLoopGapMs),
+                static_cast<unsigned long long>(tcpSendMaxMs),
+                static_cast<unsigned long>(finalRxLastErr));
     std::fflush(stdout);
     return 0;
 }
@@ -5303,6 +5379,7 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* wireHostW = nullptr;
     uint16_t wirePort = 0u;
     DWORD durationMs = 20000u;
+    bool keepIp = false;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
             return cmd_self_test_comp_fail();
@@ -5345,6 +5422,8 @@ int wmain(int argc, wchar_t** argv) {
             riTriggerFile = argv[++i];
         } else if (iequals_w(argv[i], L"--stop-file") && i + 1 < argc) {
             stopFile = argv[++i];
+        } else if (iequals_w(argv[i], L"--keep-ip")) {
+            keepIp = true;
         } else if (iequals_w(argv[i], L"--guest-ip") && i + 1 < argc) {
             guestIpW = argv[++i];
         } else if (iequals_w(argv[i], L"--mac") && i + 1 < argc) {
@@ -5355,8 +5434,15 @@ int wmain(int argc, wchar_t** argv) {
             unsigned long vp = std::wcstoul(argv[++i], nullptr, 10);
             if (vp >= 1u && vp <= 65535u) wirePort = static_cast<uint16_t>(vp);
         } else if (iequals_w(argv[i], L"--duration-ms") && i + 1 < argc) {
-            unsigned long v = std::wcstoul(argv[++i], nullptr, 10);
-            if (v > 0u && v <= 600000u) durationMs = static_cast<DWORD>(v);
+            const wchar_t* raw = argv[++i];
+            wchar_t* endp = nullptr;
+            errno = 0;
+            unsigned long v = std::wcstoul(raw, &endp, 10);
+            if (!raw[0] || !endp || *endp != L'\0' || errno == ERANGE || v == 0u || v > 3600000u) {
+                std::fwprintf(stderr, L"Invalid --duration-ms '%ls' (expected 1..3600000)\n", raw);
+                return 2;
+            }
+            durationMs = static_cast<DWORD>(v);
         }
     }
     if (mode && iequals_w(mode, L"--bind-winusb-compat")) {
@@ -5394,7 +5480,7 @@ int wmain(int argc, wchar_t** argv) {
         return cmd_vnet_bridge(*spec, durationMs, stopFile);
     }
     if (iequals_w(mode, L"--vnet-wire-bridge")) {
-        return cmd_vnet_wire_bridge(*spec, guestIpW, macW, wireHostW, wirePort, durationMs, stopFile);
+        return cmd_vnet_wire_bridge(*spec, guestIpW, macW, wireHostW, wirePort, durationMs, stopFile, keepIp);
     }
     return 2;
 }

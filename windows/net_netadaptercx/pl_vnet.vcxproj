@@ -33,6 +33,7 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
+    <PlVnetRingSlots Condition="'$(PlVnetRingSlots)'==''">256</PlVnetRingSlots>
     <TargetName>pl_vnet</TargetName>
     <TargetExt>.sys</TargetExt>
     <LinkIncremental>false</LinkIncremental>
@@ -50,7 +51,7 @@
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
-      <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);NET_VERSION_MAJOR=$(PlNetCxMajor);NET_VERSION_MINOR=$(PlNetCxMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PL_VNET_RING_SLOTS=$(PlVnetRingSlots)u;_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);NET_VERSION_MAJOR=$(PlNetCxMajor);NET_VERSION_MINOR=$(PlNetCxMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;DBG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
       <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
       <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
@@ -77,7 +78,7 @@
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(PlKmIncludeDirs);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
-      <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);NET_VERSION_MAJOR=$(PlNetCxMajor);NET_VERSION_MINOR=$(PlNetCxMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PL_VNET_RING_SLOTS=$(PlVnetRingSlots)u;_AMD64_;AMD64;_WIN64;KMDF_VERSION_MAJOR=$(PlKmdfMajor);KMDF_VERSION_MINOR=$(PlKmdfMinor);NET_VERSION_MAJOR=$(PlNetCxMajor);NET_VERSION_MINOR=$(PlNetCxMinor);POOL_NX_OPTIN=1;PL_BUILD_WDK_KMDF=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions Condition="'$(PlEnableAnalyze)'!='true'">/kernel /external:anglebrackets %(AdditionalOptions)</AdditionalOptions>
       <AdditionalOptions Condition="'$(PlEnableAnalyze)'=='true'">/kernel /external:anglebrackets /analyze /analyze:external- %(AdditionalOptions)</AdditionalOptions>
       <EnablePREfast Condition="'$(PlEnableAnalyze)'=='true'">true</EnablePREfast>
