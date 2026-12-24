@@ -81,50 +81,84 @@ def find_same_tree_run(
     required_substrings: tuple[str, ...] = (),
     min_jobs: int = 1,
     allow_skipped_substrings: tuple[str, ...] = (),
+    max_pages: int = 5,
     tree_fetcher: Callable[[str, str], str] = _resolve_tree_sha,
+    exact_runs_fetcher: Callable[[str, str, str], list[dict]] | None = None,
     runs_fetcher: Callable[[str, str], list[dict]] | None = None,
+    page_fetcher: Callable[[str, str, int], list[dict]] | None = None,
     jobs_fetcher: Callable[[str, int], list[dict]] | None = None,
 ) -> tuple[dict | None, str]:
     target_tree = tree_fetcher(repo, target_commit)
     if not target_tree:
         return None, ""
 
-    if runs_fetcher is None:
-        runs_fetcher = lambda r, wf: list(
-            _gh_api_json(f"repos/{r}/actions/workflows/{wf}/runs?status=success&per_page=30").get(
-                "workflow_runs", []
-            )
+    use_default_exact = exact_runs_fetcher is None and runs_fetcher is None
+    if exact_runs_fetcher is None and use_default_exact:
+        exact_runs_fetcher = lambda r, wf, sha: list(
+            _gh_api_json(
+                f"repos/{r}/actions/workflows/{wf}/runs?head_sha={sha}&status=success&per_page=30"
+            ).get("workflow_runs", [])
+        )
+    if page_fetcher is None and runs_fetcher is None:
+        page_fetcher = lambda r, wf, page: list(
+            _gh_api_json(
+                f"repos/{r}/actions/workflows/{wf}/runs?status=success&per_page=100&page={page}"
+            ).get("workflow_runs", [])
         )
     if jobs_fetcher is None:
         jobs_fetcher = lambda r, rid: list(
             _gh_api_json(f"repos/{r}/actions/runs/{rid}/jobs?per_page=50").get("jobs", [])
         )
 
-    runs = runs_fetcher(repo, workflow)
     tree_cache: dict[str, str] = {target_commit: target_tree}
-    for run in runs:
-        rid = str(run.get("id") or "")
-        if not rid or (current_run_id and rid == str(current_run_id)):
-            continue
-        if run.get("conclusion") != "success":
-            continue
-        head_sha = str(run.get("head_sha") or "")
-        if not head_sha:
-            continue
-        if head_sha not in tree_cache:
-            tree_cache[head_sha] = tree_fetcher(repo, head_sha)
-        if tree_cache[head_sha] != target_tree:
-            continue
-        jobs = jobs_fetcher(repo, int(rid))
-        if not _jobs_satisfy_full_suite(jobs, required_substrings, min_jobs, allow_skipped_substrings):
-            continue
-        return {
-            "id": rid,
-            "head_sha": head_sha,
-            "html_url": str(run.get("html_url") or ""),
-            "tree_sha": target_tree,
-            "job_count": len(jobs),
-        }, target_tree
+    seen_ids: set[str] = set()
+
+    def _check_runs(batch: list[dict]) -> dict | None:
+        for run in batch:
+            rid = str(run.get("id") or "")
+            if not rid or rid in seen_ids or (current_run_id and rid == str(current_run_id)):
+                continue
+            seen_ids.add(rid)
+            if run.get("conclusion") != "success":
+                continue
+            head_sha = str(run.get("head_sha") or "")
+            if not head_sha:
+                continue
+            if head_sha not in tree_cache:
+                tree_cache[head_sha] = tree_fetcher(repo, head_sha)
+            if tree_cache[head_sha] != target_tree:
+                continue
+            jobs = jobs_fetcher(repo, int(rid))
+            if not _jobs_satisfy_full_suite(jobs, required_substrings, min_jobs, allow_skipped_substrings):
+                continue
+            return {
+                "id": rid,
+                "head_sha": head_sha,
+                "html_url": str(run.get("html_url") or ""),
+                "tree_sha": target_tree,
+                "job_count": len(jobs),
+            }
+        return None
+
+    if exact_runs_fetcher is not None:
+        found = _check_runs(exact_runs_fetcher(repo, workflow, target_commit))
+        if found is not None:
+            return found, target_tree
+
+    if runs_fetcher is not None:
+        found = _check_runs(runs_fetcher(repo, workflow))
+        return found, target_tree
+
+    if page_fetcher is not None:
+        for page in range(1, max_pages + 1):
+            batch = page_fetcher(repo, workflow, page)
+            if not batch:
+                break
+            found = _check_runs(batch)
+            if found is not None:
+                return found, target_tree
+            if len(batch) < 100:
+                break
 
     return None, target_tree
 
@@ -207,6 +241,49 @@ def run_self_test() -> int:
         jobs_fetcher=lambda _r, _id: full_jobs,
     )
     assert m5 is None, f"expected current_run_id skipped, got {m5}"
+
+    # 6. Exact-commit run found even when unrelated runs crowd out the first page
+    noisy_runs = [
+        {"id": 100 + i, "conclusion": "success", "head_sha": "other_tree", "html_url": f"https://example/{100 + i}"}
+        for i in range(40)
+    ]
+    m6, _ = find_same_tree_run(
+        "o/r", "main_sha",
+        required_substrings=reqs, min_jobs=3, tree_fetcher=tf,
+        exact_runs_fetcher=lambda _r, _w, sha: (
+            [{"id": 200, "conclusion": "success", "head_sha": sha, "html_url": "https://example/200"}]
+            if sha == "main_sha" else []
+        ),
+        runs_fetcher=lambda _r, _w: noisy_runs,
+        jobs_fetcher=lambda _r, _id: full_jobs,
+    )
+    assert m6 is not None and m6["id"] == "200", f"expected exact-commit run 200, got {m6}"
+
+    # 7. Same-tree run on page 2 is found and page 3 is never fetched
+    pages_fetched: list[int] = []
+    page1 = [
+        {"id": 300 + i, "conclusion": "success", "head_sha": "other_tree", "html_url": f"https://example/{300 + i}"}
+        for i in range(100)
+    ]
+    page2 = [
+        {"id": 500, "conclusion": "success", "head_sha": "pr_full", "html_url": "https://example/500"}
+    ]
+    def _fake_page(_r: str, _w: str, page: int) -> list[dict]:
+        pages_fetched.append(page)
+        if page == 1:
+            return page1
+        if page == 2:
+            return page2
+        raise AssertionError(f"Unexpected fetch of page {page} after match on page 2")
+
+    m7, _ = find_same_tree_run(
+        "o/r", "main_sha", max_pages=5,
+        required_substrings=reqs, min_jobs=3, tree_fetcher=tf,
+        exact_runs_fetcher=lambda _r, _w, _s: [],
+        page_fetcher=_fake_page,
+        jobs_fetcher=lambda _r, _id: full_jobs,
+    )
+    assert m7 is not None and m7["id"] == "500" and pages_fetched == [1, 2], (m7, pages_fetched)
 
     print("FIND_SAME_TREE_CI_RUN_SELF_TEST_OK")
     return 0
