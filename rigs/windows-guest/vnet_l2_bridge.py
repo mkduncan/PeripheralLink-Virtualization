@@ -990,6 +990,104 @@ def _run_measure_trials_scenario(tmp_dir: Path) -> None:
         assert rec["arp_requests"] == 1 and rec["arp_replies"] == 1, rec
 
 
+def _run_shutdown_signal_test(tmp_dir: Path) -> None:
+    # 1. All OSes: setting stop_ev interrupts an idle active session promptly and writes drop_log
+    sa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sa.bind(("127.0.0.1", 0))
+    sb.bind(("127.0.0.1", 0))
+    sa.listen(1)
+    sb.listen(1)
+    pa, pb = sa.getsockname()[1], sb.getsockname()[1]
+    stop_log = tmp_dir / "shutdown_stop.json"
+    stop_ev = threading.Event()
+    bridge = L2Bridge(loss_pct=0, udp_port=19101, drop_log_path=stop_log)
+
+    def _sw() -> None:
+        ca_s, cb_s = _accept_pair_concurrent(sa, sb)
+        assert ca_s is not None and cb_s is not None
+        try:
+            bridge.bridge_sockets(ca_s, cb_s, stop_ev)
+        finally:
+            ca_s.close()
+            cb_s.close()
+            sa.close()
+            sb.close()
+
+    sw = threading.Thread(target=_sw, daemon=True)
+    sw.start()
+    ca = socket.create_connection(("127.0.0.1", pa), timeout=5.0)
+    cb = socket.create_connection(("127.0.0.1", pb), timeout=5.0)
+    try:
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        stop_ev.set()
+        sw.join(timeout=2.0)
+        assert not sw.is_alive(), "bridge_sockets() hung after stop_ev.set()"
+        assert (time.monotonic() - t0) < 2.0
+        assert stop_log.is_file(), "drop_log not written on stop_ev.set()"
+        assert isinstance(json.loads(stop_log.read_text(encoding="utf-8")), dict)
+    finally:
+        ca.close()
+        cb.close()
+
+    # 2. POSIX: real SIGTERM interrupts an idle CLI session promptly and writes drop_log
+    if os.name == "posix":
+        import subprocess
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        p_a = _free_port()
+        p_b = _free_port()
+        while p_b == p_a:
+            p_b = _free_port()
+        sig_log = tmp_dir / "sigterm_idle.json"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                __file__,
+                "--tcp-port-a", str(p_a),
+                "--tcp-port-b", str(p_b),
+                "--drop-log", str(sig_log),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        c_a = c_b = None
+        try:
+            def _conn(port: int) -> socket.socket:
+                dl = time.monotonic() + 5.0
+                last: Exception | None = None
+                while time.monotonic() < dl:
+                    try:
+                        return socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                    except OSError as exc:
+                        last = exc
+                        time.sleep(0.05)
+                raise RuntimeError(f"failed connecting port {port}: {last}")
+
+            c_a = _conn(p_a)
+            c_b = _conn(p_b)
+            time.sleep(0.15)
+            proc.send_signal(signal.SIGTERM)
+            _out, err = proc.communicate(timeout=3.0)
+            assert proc.returncode == 0, f"SIGTERM exit={proc.returncode} stderr={err}"
+            assert sig_log.is_file(), "drop_log not written on SIGTERM"
+            assert isinstance(json.loads(sig_log.read_text(encoding="utf-8")), dict)
+        finally:
+            if c_a is not None:
+                c_a.close()
+            if c_b is not None:
+                c_b.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+
 def run_self_test() -> int:
     # Verify payload lengths strictly span 1..1472 bytes and every seq round-trips
     lengths = [len(encode_datagram_payload(s)) for s in range(TOTAL_DATAGRAMS)]
@@ -1033,12 +1131,13 @@ def run_self_test() -> int:
         _run_bidi_reorder_scenario(tmp / "bidi_reorder.json")
         _run_tcp_multisession_cli_test(tmp)
         _run_measure_trials_scenario(tmp)
+        _run_shutdown_signal_test(tmp)
 
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
         f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
         "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true "
-        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2"
+        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2 shutdown_signal_ok=true"
     )
     return 0
 
@@ -1081,9 +1180,13 @@ def main() -> int:
         return 2
 
     shutdown_ev = threading.Event()
+    active_stop: list[threading.Event | None] = [None]
 
     def _on_sig(_signum, _frame) -> None:
         shutdown_ev.set()
+        ev = active_stop[0]
+        if ev is not None:
+            ev.set()
 
     for sig_name in ("SIGTERM", "SIGINT"):
         sig = getattr(signal, sig_name, None)
@@ -1130,7 +1233,13 @@ def main() -> int:
                 measure_trials=args.measure_trials,
                 trial_log_dir=Path(args.session_log_dir) if args.session_log_dir else None,
             )
-            stats = bridge.bridge_sockets(ca, cb, stop_ev)
+            active_stop[0] = stop_ev
+            if shutdown_ev.is_set():
+                stop_ev.set()
+            try:
+                stats = bridge.bridge_sockets(ca, cb, stop_ev)
+            finally:
+                active_stop[0] = None
             print(json.dumps(stats, indent=2))
         else:
             sess_dir = Path(args.session_log_dir) if args.session_log_dir else None
@@ -1152,7 +1261,13 @@ def main() -> int:
                         reorder_pairs_ba=swaps_ba,
                         drop_log_path=tlog,
                     )
-                    snap = bridge.bridge_sockets(ca, cb, stop_ev)
+                    active_stop[0] = stop_ev
+                    if shutdown_ev.is_set():
+                        stop_ev.set()
+                    try:
+                        snap = bridge.bridge_sockets(ca, cb, stop_ev)
+                    finally:
+                        active_stop[0] = None
                     snap["trial"] = sess_idx
                     trials.append(snap)
                 finally:
