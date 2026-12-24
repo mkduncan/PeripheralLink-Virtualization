@@ -26,6 +26,7 @@ jobs:
       skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
       same_tree_run_id: ${{ steps.mode.outputs.same_tree_run_id }}
       same_tree_run_url: ${{ steps.mode.outputs.same_tree_run_url }}
+      checked_out_tree: ${{ steps.mode.outputs.checked_out_tree }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +37,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"
+            exit 1
+          fi
           python3 scripts/find_same_tree_ci_run.py --self-test
           SKIP_HEAVY="false"
           SAME_ID=""
@@ -89,6 +95,7 @@ jobs:
             echo "skip_heavy=${SKIP_HEAVY}"
             echo "same_tree_run_id=${SAME_ID}"
             echo "same_tree_run_url=${SAME_URL}"
+            echo "checked_out_tree=${CHECKED_OUT_TREE}"
           } >> "$GITHUB_OUTPUT"
 
   windows-driver-cores-and-qmp:
@@ -299,7 +306,7 @@ jobs:
           Write-Host "ALL 4 WDK DRIVERS LINKED CLEANLY (UNSIGNED, NEVER LOADED)"
 
   linux-cores-scripts-and-qmp:
-    name: Linux GCC Driver Cores, QMP, V3 PTY/veth & Shell Validation
+    name: "Linux GCC Driver Cores & QMP [tree=${{ needs.gate.outputs.checked_out_tree }}]"
     runs-on: ubuntu-24.04
     needs: gate
     if: needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
