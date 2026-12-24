@@ -185,6 +185,9 @@ class L2Bridge:
         reorder_pairs_ab: frozenset[int] = frozenset(),
         reorder_pairs_ba: frozenset[int] = frozenset(),
         drop_log_path: Path | None = None,
+        measure_trials: bool = False,
+        trial_log_dir: Path | None = None,
+        trial_mark_port: int = 19105,
     ) -> None:
         self.loss_pct = loss_pct
         self.udp_port = udp_port
@@ -192,9 +195,19 @@ class L2Bridge:
         self.reorder_pairs_ab = reorder_pairs_ab
         self.reorder_pairs_ba = reorder_pairs_ba
         self.drop_log_path = drop_log_path
+        self.measure_trials = measure_trials
+        self.trial_log_dir = trial_log_dir
+        self.trial_mark_port = trial_mark_port
         self.lock = threading.Lock()
         self._seen_data_seqs_ab: set[int] = set()
         self._seen_data_seqs_ba: set[int] = set()
+        self._trial_arp_requests = 0
+        self._trial_arp_replies = 0
+        self._trial_frames_a_to_b = 0
+        self._trial_frames_b_to_a = 0
+        self._trial_seen_data_seqs_ab: set[int] = set()
+        self._completed_trials: set[int] = set()
+        self.trial_records: list[dict] = []
         self.stats: dict = {
             "loss_pct": loss_pct,
             "udp_port": udp_port,
@@ -210,14 +223,45 @@ class L2Bridge:
             "swapped_pairs_b_to_a": [],
         }
 
+    def _finalize_trial_locked(self, trial_num: int) -> None:
+        if trial_num < 1 or trial_num in self._completed_trials:
+            return
+        self._completed_trials.add(trial_num)
+        seen = self._trial_seen_data_seqs_ab
+        rec = {
+            "trial": trial_num,
+            "arp_requests": self._trial_arp_requests,
+            "arp_replies": self._trial_arp_replies,
+            "frames_a_to_b": self._trial_frames_a_to_b,
+            "frames_b_to_a": self._trial_frames_b_to_a,
+            "data_udp_seen_a_to_b": len(seen),
+            "data_udp_missing_at_bridge": (
+                sorted(set(range(TOTAL_DATAGRAMS)) - seen) if seen else []
+            ),
+        }
+        self.trial_records.append(rec)
+        if self.trial_log_dir is not None:
+            self.trial_log_dir.mkdir(parents=True, exist_ok=True)
+            tpath = self.trial_log_dir / f"trial-{trial_num:03d}.json"
+            tpath.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        self._trial_arp_requests = 0
+        self._trial_arp_replies = 0
+        self._trial_frames_a_to_b = 0
+        self._trial_frames_b_to_a = 0
+        self._trial_seen_data_seqs_ab = set()
+
     def _record_frame_meta(self, direction: str, frame: bytes) -> tuple[int | None, int | None]:
         arp_op = _parse_arp_op(frame)
         if arp_op == 1:
             with self.lock:
                 self.stats["arp_requests"] += 1
+                if self.measure_trials:
+                    self._trial_arp_requests += 1
         elif arp_op == 2:
             with self.lock:
                 self.stats["arp_replies"] += 1
+                if self.measure_trials:
+                    self._trial_arp_replies += 1
 
         uinfo = _parse_udp_info(frame)
         if uinfo is None:
@@ -226,6 +270,17 @@ class L2Bridge:
         udp_stat = "udp_frames_a_to_b" if direction == "a_to_b" else "udp_frames_b_to_a"
         with self.lock:
             self.stats[udp_stat] += 1
+        if self.measure_trials and dst_port == self.trial_mark_port:
+            try:
+                txt = payload.decode("ascii").strip()
+            except UnicodeDecodeError:
+                txt = ""
+            if txt.startswith("TRIAL_END:"):
+                num_s = txt.split(":", 1)[1].strip()
+                if num_s.isdigit():
+                    with self.lock:
+                        self._finalize_trial_locked(int(num_s))
+            return dst_port, None
         target_port = self.udp_port if direction == "a_to_b" else self.udp_port_ba
         if dst_port != target_port:
             return dst_port, None
@@ -234,6 +289,8 @@ class L2Bridge:
             with self.lock:
                 if direction == "a_to_b":
                     self._seen_data_seqs_ab.add(seq)
+                    if self.measure_trials:
+                        self._trial_seen_data_seqs_ab.add(seq)
                 else:
                     self._seen_data_seqs_ba.add(seq)
         return dst_port, seq
@@ -245,6 +302,11 @@ class L2Bridge:
             return False
         with self.lock:
             self.stats[stat_key] += 1
+            if self.measure_trials:
+                if stat_key == "frames_a_to_b":
+                    self._trial_frames_a_to_b += 1
+                else:
+                    self._trial_frames_b_to_a += 1
         return True
 
     def _pump(self, src: socket.socket, dst: socket.socket, direction: str, stop_ev: threading.Event) -> None:
@@ -322,6 +384,9 @@ class L2Bridge:
                 if self._seen_data_seqs_ba
                 else []
             )
+            if self.measure_trials:
+                snap["trials_recorded"] = len(self.trial_records)
+                snap["trials"] = list(self.trial_records)
         if self.drop_log_path is not None:
             self.drop_log_path.parent.mkdir(parents=True, exist_ok=True)
             self.drop_log_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
@@ -516,7 +581,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reorder-pairs-ab", default="", help="Comma-separated adjacent swap start seqs for A->B (swaps s and s+1)")
     ap.add_argument("--reorder-pairs-ba", default="", help="Comma-separated adjacent swap start seqs for B->A (swaps s and s+1)")
     ap.add_argument("--sessions", type=int, default=1, help="Number of sequential accept/bridge/close sessions (TCP mode)")
-    ap.add_argument("--session-log-dir", help="Optional directory to write trial-001.json.. logs in multi-session mode")
+    ap.add_argument("--measure-trials", action="store_true", help="Delimit multiple trials over one persistent connection via UDP TRIAL_END:<n> on port 19105")
+    ap.add_argument("--session-log-dir", help="Optional directory to write trial-001.json.. logs in multi-session or --measure-trials mode")
     ap.add_argument("--drop-log", help="Write JSON drop/reorder log and bridge stats (or aggregate summary) to this path")
     ap.add_argument("--self-test", action="store_true", help="Run loopback L2 bridge self-test")
     return ap
@@ -873,6 +939,57 @@ def _run_tcp_multisession_cli_test(tmp: Path) -> None:
             proc.wait(timeout=5.0)
 
 
+def _run_measure_trials_scenario(tmp_dir: Path) -> None:
+    mac_a = bytes.fromhex("02504c000001")
+    mac_b = bytes.fromhex("02504c000002")
+    ip_a = socket.inet_aton("192.0.2.2")
+    ip_b = socket.inet_aton("192.0.2.3")
+    bcast = b"\xff\xff\xff\xff\xff\xff"
+    trial_dir = tmp_dir / "measure_trials"
+    sa, ba = socket.socketpair()
+    sb, bb = socket.socketpair()
+    stop_ev = threading.Event()
+    bridge = L2Bridge(
+        loss_pct=0,
+        udp_port=19101,
+        measure_trials=True,
+        trial_log_dir=trial_dir,
+        trial_mark_port=19105,
+        drop_log_path=tmp_dir / "measure_summary.json",
+    )
+    bt = threading.Thread(target=bridge.bridge_sockets, args=(ba, bb, stop_ev), daemon=True)
+    bt.start()
+    try:
+        for t in (1, 2):
+            send_frame(sa, _build_arp_frame(mac_a, bcast, 1, mac_a, ip_a, b"\x00" * 6, ip_b))
+            assert recv_frame(sb) is not None
+            send_frame(sb, _build_arp_frame(mac_b, mac_a, 2, mac_b, ip_b, mac_a, ip_a))
+            assert recv_frame(sa) is not None
+            for seq in range(TOTAL_DATAGRAMS):
+                send_frame(sa, _build_eth_ipv4_udp(mac_a, mac_b, ip_a, ip_b, 19102, 19101, encode_datagram_payload(seq)))
+                assert recv_frame(sb) is not None
+            marker = _build_eth_ipv4_udp(mac_b, mac_a, ip_b, ip_a, 19103, 19105, f"TRIAL_END:{t}".encode("ascii"))
+            send_frame(sb, marker)
+            assert recv_frame(sa) is not None
+            # Duplicate TRIAL_END must be ignored and forwarded without resetting next trial
+            send_frame(sb, marker)
+            assert recv_frame(sa) is not None
+    finally:
+        sa.close()
+        sb.close()
+        bt.join(timeout=5.0)
+        ba.close()
+        bb.close()
+    agg = json.loads((tmp_dir / "measure_summary.json").read_text(encoding="utf-8"))
+    assert agg["trials_recorded"] == 2 and len(agg["trials"]) == 2, agg
+    for t in (1, 2):
+        rec = json.loads((trial_dir / f"trial-{t:03d}.json").read_text(encoding="utf-8"))
+        assert rec["trial"] == t, rec
+        assert rec["data_udp_seen_a_to_b"] == TOTAL_DATAGRAMS, rec
+        assert rec["data_udp_missing_at_bridge"] == [], rec
+        assert rec["arp_requests"] == 1 and rec["arp_replies"] == 1, rec
+
+
 def run_self_test() -> int:
     # Verify payload lengths strictly span 1..1472 bytes and every seq round-trips
     lengths = [len(encode_datagram_payload(s)) for s in range(TOTAL_DATAGRAMS)]
@@ -915,12 +1032,13 @@ def run_self_test() -> int:
 
         _run_bidi_reorder_scenario(tmp / "bidi_reorder.json")
         _run_tcp_multisession_cli_test(tmp)
+        _run_measure_trials_scenario(tmp)
 
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
         f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
         "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true "
-        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3"
+        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2"
     )
     return 0
 
@@ -946,6 +1064,11 @@ def main() -> int:
         ap.error("--sock-a/--sock-b and --tcp-port-a/--tcp-port-b are mutually exclusive")
     if args.sessions > 1 and not use_tcp:
         ap.error("--sessions > 1 requires TCP mode (--tcp-port-a/--tcp-port-b)")
+    if args.measure_trials:
+        if args.sessions != 1:
+            ap.error("--measure-trials requires --sessions 1 (one persistent TCP connection)")
+        if not args.session_log_dir:
+            ap.error("--measure-trials requires --session-log-dir")
     if use_tcp:
         if args.tcp_port_a is None or args.tcp_port_b is None:
             ap.error("Both --tcp-port-a and --tcp-port-b are required in TCP mode")
@@ -1004,6 +1127,8 @@ def main() -> int:
                 reorder_pairs_ab=swaps_ab,
                 reorder_pairs_ba=swaps_ba,
                 drop_log_path=Path(args.drop_log) if args.drop_log else None,
+                measure_trials=args.measure_trials,
+                trial_log_dir=Path(args.session_log_dir) if args.session_log_dir else None,
             )
             stats = bridge.bridge_sockets(ca, cb, stop_ev)
             print(json.dumps(stats, indent=2))

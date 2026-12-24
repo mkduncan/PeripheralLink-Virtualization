@@ -560,6 +560,217 @@ function Invoke-BridgePass(
     }
 }
 
+function Invoke-MeasureQueueLoop(
+    [int]$WirePort,
+    [string]$LocalIp,
+    [string]$PeerIp,
+    [string]$MacDash,
+    [int]$PaceUs = 2500,
+    [int]$MaxTrials = 40,
+    [int]$StopOnFailures = 5
+) {
+    $testExe = "C:\pl_tools\hosted_driver_load.exe"
+    $plCli = "C:\pl_sdk\bin\pl-cli.exe"
+    $stopFile = Join-Path $env:TEMP "pl_vnet_wire_stop_measure.flag"
+    $bOut = Join-Path $resDir "wire-measure-stdout.txt"
+    $bErr = Join-Path $resDir "wire-measure-stderr.txt"
+    Remove-Item -Force -ErrorAction SilentlyContinue $stopFile, $bOut, $bErr
+
+    $bp = Start-Process -FilePath $testExe `
+        -ArgumentList "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 2400000 --stop-file `"$stopFile`"" `
+        -NoNewWindow -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
+    [void]$bp.Handle
+    try {
+        $ifIdx = ""
+        for ($i = 0; $i -lt 200; $i++) {
+            if (Test-Path $bOut) {
+                $txt = Get-Content -Raw $bOut -ErrorAction SilentlyContinue
+                if ($txt -match 'VNET_WIRE_BRIDGE_READY IFINDEX=(\d+)') { $ifIdx = $Matches[1]; break }
+            }
+            if ($bp.HasExited) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $ifIdx) {
+            $err = if (Test-Path $bErr) { Get-Content -Raw $bErr -ErrorAction SilentlyContinue } else { "" }
+            throw "wire-bridge (measure) not ready: $err"
+        }
+        Write-RigLog "wire-bridge (measure) READY ifIndex=$ifIdx port=$WirePort pace_us=$PaceUs max_trials=$MaxTrials stop_on_failures=$StopOnFailures"
+
+        foreach ($p in @(19101, 19103, 19104, 19105)) {
+            $ruleName = "PLVNetUdp_measure_$p"
+            Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Out-Null
+            New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol UDP -LocalPort $p -Action Allow | Out-Null
+        }
+
+        $batchPath = Join-Path $env:TEMP "batch_1000_measure.hex"
+        if ($role -eq "A") {
+            New-BatchHex1000 $batchPath
+        }
+
+        $trials = New-Object System.Collections.Generic.List[object]
+        $failCount = 0
+        for ($t = 1; $t -le $MaxTrials; $t++) {
+            $tag = ("trial_{0:D3}" -f $t)
+            Remove-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -Confirm:$false -ErrorAction SilentlyContinue
+            $preNb = Get-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -ErrorAction SilentlyContinue
+            if ($preNb -and $preNb.State -eq "Permanent") {
+                throw "Unexpected Permanent ARP entry before trial $t for $PeerIp"
+            }
+
+            if ($role -eq "B") {
+                $jsonl = Join-Path $resDir "recv-$tag.jsonl"
+                $rxOut = Join-Path $resDir "recv-$tag-stdout.txt"
+                $rxErr = Join-Path $resDir "recv-$tag-stderr.txt"
+                Remove-Item -Force -ErrorAction SilentlyContinue $jsonl, $rxOut, $rxErr
+
+                $rxArgStr = "--json receive `"udp:${PeerIp}:19102?local_bind=${LocalIp}&local_port=19101`" --count 1000 --idle-timeout-ms 8000 --timeout 90000 --out-jsonl `"$jsonl`""
+                $rxProc = Start-Process -FilePath $plCli -ArgumentList $rxArgStr -NoNewWindow -PassThru -RedirectStandardOutput $rxOut -RedirectStandardError $rxErr
+                [void]$rxProc.Handle
+
+                $bound = $false
+                for ($w = 0; $w -lt 100; $w++) {
+                    if ($rxProc.HasExited) {
+                        $e = if (Test-Path $rxErr) { Get-Content -Raw $rxErr -ErrorAction SilentlyContinue } else { "" }
+                        throw "Guest B data receiver exited early ($tag, rc=$($rxProc.ExitCode)): $e"
+                    }
+                    $ep = Get-NetUDPEndpoint -LocalAddress $LocalIp -LocalPort 19101 -ErrorAction SilentlyContinue
+                    if ($ep) { $bound = $true; break }
+                    Start-Sleep -Milliseconds 100
+                }
+                if (-not $bound) {
+                    Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
+                    throw "Guest B UDP 19101 endpoint was not bound within 10s ($tag)"
+                }
+
+                $hs = Invoke-Native $plCli @("--json", "receive", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", "--count", "1", "--idle-timeout-ms", "20000", "--timeout", "45000")
+                if ($hs.ExitCode -ne 0) {
+                    Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
+                    throw "Guest B control handshake recv failed ($tag): $($hs.Output)"
+                }
+                for ($a = 0; $a -lt 3; $a++) {
+                    $ack = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", "READY!", "--no-reply", "--timeout", "5000")
+                    if ($a -eq 0 -and $ack.ExitCode -ne 0) {
+                        Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
+                        throw "Guest B control handshake ack failed ($tag): $($ack.Output)"
+                    }
+                    if ($a -lt 2) { Start-Sleep -Milliseconds 100 }
+                }
+
+                if (-not $rxProc.WaitForExit(110000)) {
+                    Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
+                    throw "Guest B data receiver timed out ($tag)"
+                }
+                $rxProc.WaitForExit()
+                $rxRc = [int]$rxProc.ExitCode
+                $rxStdout = if (Test-Path $rxOut) { Get-Content -Raw $rxOut } else { "" }
+                $rj = $null
+                if ($rxStdout.Trim()) {
+                    try { $rj = $rxStdout | ConvertFrom-Json } catch {}
+                }
+                $seen = New-Object 'System.Collections.Generic.HashSet[int]'
+                $minLen = 99999; $maxLen = 0
+                if (Test-Path $jsonl) {
+                    foreach ($line in Get-Content -Path $jsonl) {
+                        if (-not $line.Trim()) { continue }
+                        $row = $line | ConvertFrom-Json
+                        $len = [int]$row.bytes
+                        if ($len -lt $minLen) { $minLen = $len }
+                        if ($len -gt $maxLen) { $maxLen = $len }
+                        $sq = Decode-SeqFromHex ([string]$row.payload_hex)
+                        if ($sq -ge 0) { [void]$seen.Add($sq) }
+                    }
+                }
+                $missing = New-Object System.Collections.Generic.List[int]
+                for ($s = 0; $s -lt 1000; $s++) { if (-not $seen.Contains($s)) { $missing.Add($s) } }
+
+                $postNb = Get-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -ErrorAction SilentlyContinue
+                $arpDyn = ($null -ne $postNb -and $postNb.State -ne "Permanent" -and $postNb.LinkLayerAddress -eq "02-50-4C-00-00-01")
+                $recvCnt = if ($rj) { [int]$rj.count } else { $seen.Count }
+                $trialPass = ($rxRc -eq 0 -and $recvCnt -eq 1000 -and $missing.Count -eq 0 -and $arpDyn)
+                if (-not $trialPass) { $failCount++ }
+                $stopNow = ($StopOnFailures -gt 0 -and $failCount -ge $StopOnFailures)
+                $doneToken = if ($stopNow) { "DONE_STOP!" } else { "DONE_NEXT!" }
+
+                # Send TRIAL_END:<t> strictly BEFORE DONE_NEXT!/DONE_STOP! so bridge snapshots this trial cleanly
+                for ($m = 0; $m -lt 2; $m++) {
+                    $null = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19105?local_bind=${LocalIp}&local_port=19103", "TRIAL_END:$t", "--no-reply", "--timeout", "5000")
+                    if ($m -eq 0) { Start-Sleep -Milliseconds 50 }
+                }
+                for ($d = 0; $d -lt 5; $d++) {
+                    $null = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", $doneToken, "--no-reply", "--timeout", "5000")
+                    Start-Sleep -Milliseconds 350
+                }
+                Start-Sleep -Milliseconds 1200
+                if ($trialPass -and (Test-Path $jsonl)) {
+                    Remove-Item -Force -ErrorAction SilentlyContinue $jsonl
+                }
+                $tRc = if ($trialPass) { 0 } elseif ($rxRc -ne 0) { $rxRc } else { 1 }
+                Write-RigLog "Guest B measure ($tag) done: recv=$recvCnt missing=$($missing.Count) arp_dyn=$arpDyn pass=$trialPass fails=$failCount stop=$stopNow"
+                $trials.Add([ordered]@{
+                    trial           = $t
+                    rx_exit_code    = $rxRc
+                    trial_exit_code = $tRc
+                    passed          = [bool]$trialPass
+                    stop_now        = [bool]$stopNow
+                    received_count  = $recvCnt
+                    min_len         = $minLen
+                    max_len         = $maxLen
+                    sha256          = if ($rj) { [string]$rj.sha256 } else { "" }
+                    framed_sha256   = if ($rj) { [string]$rj.framed_sha256 } else { "" }
+                    missing_seqs    = @($missing)
+                    arp_dynamic     = [bool]$arpDyn
+                })
+                if ($stopNow) {
+                    Write-RigLog "Stopping measure_queue loop early at trial $t (stop_on_failures=$StopOnFailures)"
+                    break
+                }
+            } else {
+                $ready = $false
+                for ($r = 0; $r -lt 30 -and -not $ready; $r++) {
+                    $hs = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "READY?", "--timeout", "1500")
+                    if ($hs.ExitCode -eq 0 -and $hs.Output -match '524541445921|READY!') { $ready = $true; break }
+                    Start-Sleep -Milliseconds 500
+                }
+                if (-not $ready) { throw "Guest A timed out waiting for Guest B READY! ($tag)" }
+                Start-Sleep -Milliseconds 300
+                $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19101?local_bind=${LocalIp}&local_port=19102", "--batch-hex", $batchPath, "--pace-us", "$PaceUs", "--no-reply", "--timeout", "60000")
+                $doneWait = Invoke-Native $plCli @("--json", "receive", "udp:${PeerIp}:19103?local_bind=${LocalIp}&local_port=19104", "--count", "1", "--idle-timeout-ms", "45000", "--timeout", "60000")
+                if ($doneWait.ExitCode -ne 0) { throw "Guest A timed out waiting for Guest B DONE! ($tag): $($doneWait.Output)" }
+                $stopNow = ($doneWait.Output -match '444f4e455f53544f5021|DONE_STOP!')
+                $tj = $null
+                if ($tx.Output.Trim()) {
+                    try { $tj = $tx.Output | ConvertFrom-Json } catch {}
+                }
+                $postNb = Get-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -ErrorAction SilentlyContinue
+                $arpDyn = ($null -ne $postNb -and $postNb.State -ne "Permanent" -and $postNb.LinkLayerAddress -eq "02-50-4C-00-00-02")
+                Write-RigLog "Guest A measure ($tag) done: tx_rc=$($tx.ExitCode) sent=$(if ($tj) { $tj.sent_count } else { 0 }) arp_dyn=$arpDyn stop=$stopNow"
+                $trials.Add([ordered]@{
+                    trial         = $t
+                    tx_exit_code  = [int]$tx.ExitCode
+                    stop_now      = [bool]$stopNow
+                    sent_count    = if ($tj) { [int]$tj.sent_count } else { 0 }
+                    total_bytes   = if ($tj) { [int64]$tj.total_bytes } else { 0 }
+                    sha256        = if ($tj) { [string]$tj.sha256 } else { "" }
+                    framed_sha256 = if ($tj) { [string]$tj.framed_sha256 } else { "" }
+                    arp_dynamic   = [bool]$arpDyn
+                })
+                if ($stopNow) {
+                    Write-RigLog "Stopping measure_queue loop early at trial $t (stop_on_failures=$StopOnFailures)"
+                    break
+                }
+                Start-Sleep -Milliseconds 1000
+            }
+        }
+        return @($trials)
+    } finally {
+        Set-Content -Path $stopFile -Value "stop" -Encoding ASCII -ErrorAction SilentlyContinue
+        if (-not $bp.WaitForExit(5000)) {
+            Stop-Process -Id $bp.Id -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -Force -ErrorAction SilentlyContinue $stopFile
+    }
+}
+
 function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, [string]$PeerIp, [string]$MacDash, [int]$PaceUs = 2500) {
     $testExe = "C:\pl_tools\hosted_driver_load.exe"
     $plCli = "C:\pl_sdk\bin\pl-cli.exe"
@@ -860,20 +1071,7 @@ try {
     $stopOnFailures = if ($null -ne $meta.stop_on_failures) { [int]$meta.stop_on_failures } else { 0 }
 
     if ($mode -eq "measure_queue") {
-        $trials = New-Object System.Collections.Generic.List[object]
-        $failCount = 0
-        for ($t = 1; $t -le $maxTrials; $t++) {
-            $tag = ("trial_{0:D3}" -f $t)
-            $tr = Invoke-BridgePass $tag ([int]$meta.clean_port) $localIp $peerIp $macDash -PaceUs $paceUs -IsMeasureTrial $true -PriorFailCount $failCount -StopOnFailures $stopOnFailures -DeleteJsonlOnPass $true
-            $tr["trial"] = $t
-            $trials.Add($tr)
-            if ($role -eq "B" -and -not $tr.passed) { $failCount++ }
-            if ($tr.stop_now) {
-                Write-RigLog "Stopping measure_queue loop early at trial $t (stop_on_failures=$stopOnFailures)"
-                break
-            }
-            Start-Sleep -Milliseconds 1000
-        }
+        $trials = Invoke-MeasureQueueLoop ([int]$meta.clean_port) $localIp $peerIp $macDash -PaceUs $paceUs -MaxTrials $maxTrials -StopOnFailures $stopOnFailures
 
         $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
         Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value $vqPost -Encoding UTF8

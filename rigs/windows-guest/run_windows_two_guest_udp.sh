@@ -420,17 +420,43 @@ IO_B="${WORKDIR}/io_B.img"
 make_plio_img "${IO_A}" "A"
 make_plio_img "${IO_B}" "B"
 
+wait_listen_ports() {
+  local ports=("$@")
+  local i p missing
+  for i in $(seq 1 50); do
+    missing=0
+    local snap
+    snap="$(ss -ltn 2>/dev/null || true)"
+    for p in "${ports[@]}"; do
+      if ! printf '%s\n' "${snap}" | grep -qE "[:.]${p}[[:space:]]"; then
+        missing=1
+        break
+      fi
+    done
+    if [[ "${missing}" -eq 0 ]]; then
+      echo "L2 bridge ports listening: ${ports[*]}"
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: Timed out waiting for L2 bridge TCP ports: ${ports[*]}" >&2
+  exit 1
+}
+
 if [[ "${MEASURE_MODE}" == "1" ]]; then
   echo "=== MEASURE_MODE=1 ring_slots=${RING_SLOTS_LABEL} pace_us=${PACE_US} max_trials=${MAX_TRIALS} stop_on_failures=${STOP_ON_FAILURES} ==="
   mkdir -p "${RESULTS_DIR}/bridge-trials"
   python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" \
     --tcp-port-a 19501 --tcp-port-b 19502 \
     --loss-pct 0 --udp-port 19101 \
-    --sessions "${MAX_TRIALS}" \
+    --sessions 1 --measure-trials \
     --session-log-dir "${RESULTS_DIR}/bridge-trials" \
     --drop-log "${RESULTS_DIR}/bridge-sessions.json" \
     >"${RESULTS_DIR}/bridge-sessions.log" 2>&1 &
   BRIDGE_CLEAN_PID=$!
+  wait_listen_ports 19501 19502
+  NETDEV_A="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501"
+  NETDEV_B="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502"
   PHASE2_TIMEOUT=2400
 else
   python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19501 --tcp-port-b 19502 --loss-pct 0 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-clean.json" >"${RESULTS_DIR}/bridge-clean.log" 2>&1 &
@@ -445,9 +471,11 @@ else
     --drop-log "${RESULTS_DIR}/bridge-bidi-reorder.json" \
     >"${RESULTS_DIR}/bridge-bidi-reorder.log" 2>&1 &
   BRIDGE_BIDI_PID=$!
+  wait_listen_ports 19501 19502 19511 19512 19521 19522
+  NETDEV_A="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501,guestfwd=tcp:10.0.2.100:19511-tcp:127.0.0.1:19511,guestfwd=tcp:10.0.2.100:19521-tcp:127.0.0.1:19521"
+  NETDEV_B="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502,guestfwd=tcp:10.0.2.100:19512-tcp:127.0.0.1:19512,guestfwd=tcp:10.0.2.100:19522-tcp:127.0.0.1:19522"
   PHASE2_TIMEOUT=1200
 fi
-sleep 1
 
 timeout "${PHASE2_TIMEOUT}" qemu-system-x86_64 \
   -machine q35,accel=kvm \
@@ -459,7 +487,7 @@ timeout "${PHASE2_TIMEOUT}" qemu-system-x86_64 \
   -device ide-hd,drive=hd0,bus=ide.0,bootindex=1 \
   -drive "file=${IO_A},format=raw,if=none,id=hd1" \
   -device ide-hd,drive=hd1,bus=ide.1 \
-  -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501,guestfwd=tcp:10.0.2.100:19511-tcp:127.0.0.1:19511,guestfwd=tcp:10.0.2.100:19521-tcp:127.0.0.1:19521" \
+  -netdev "${NETDEV_A}" \
   -device e1000e,netdev=net0 \
   -serial "file:${RESULTS_DIR}/guestA-serial.log" \
   -display none -vga std -device qemu-xhci -device usb-kbd &
@@ -475,7 +503,7 @@ timeout "${PHASE2_TIMEOUT}" qemu-system-x86_64 \
   -device ide-hd,drive=hd0,bus=ide.0,bootindex=1 \
   -drive "file=${IO_B},format=raw,if=none,id=hd1" \
   -device ide-hd,drive=hd1,bus=ide.1 \
-  -netdev "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502,guestfwd=tcp:10.0.2.100:19512-tcp:127.0.0.1:19512,guestfwd=tcp:10.0.2.100:19522-tcp:127.0.0.1:19522" \
+  -netdev "${NETDEV_B}" \
   -device e1000e,netdev=net0 \
   -serial "file:${RESULTS_DIR}/guestB-serial.log" \
   -display none -vga std -device qemu-xhci -device usb-kbd &
