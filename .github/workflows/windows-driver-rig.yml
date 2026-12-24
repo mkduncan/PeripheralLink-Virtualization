@@ -14,6 +14,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   gate:
@@ -23,6 +24,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.mode.outputs.docs_only }}
       skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
+      checked_out_tree: ${{ steps.mode.outputs.checked_out_tree }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +35,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"
+            exit 1
+          fi
           SKIP_HEAVY="false"
           DOCS_ONLY="false"
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
@@ -78,10 +85,11 @@ jobs:
           {
             echo "docs_only=${DOCS_ONLY}"
             echo "skip_heavy=${SKIP_HEAVY}"
+            echo "checked_out_tree=${CHECKED_OUT_TREE}"
           } >> "$GITHUB_OUTPUT"
 
   msbuild-package-and-static-analysis:
-    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat/signtool + CodeQL
+    name: "Windows MSBuild WDK + Analysis + CodeQL [tree=${{ needs.gate.outputs.checked_out_tree }}]"
     runs-on: windows-2025
     needs: gate
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
