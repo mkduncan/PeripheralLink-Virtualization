@@ -1,6 +1,8 @@
 name: "Measure pl_vnet Queue Size (64 vs 256 at 2.5 ms)"
 
 on:
+  push:
+    branches: [ 'measure/vnet-queue' ]
   workflow_dispatch:
     inputs:
       max_trials_64:
@@ -37,6 +39,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   plan-shards:
     name: Plan 256-Frame Measurement Shards
@@ -52,7 +58,7 @@ jobs:
       - id: lock
         run: |
           set -euo pipefail
-          python3 - "${{ inputs.sdk_tag }}" <<'PY' >> "$GITHUB_OUTPUT"
+          python3 - "${{ inputs.sdk_tag || '' }}" <<'PY' >> "$GITHUB_OUTPUT"
           import json, sys
           override = sys.argv[1].strip()
           with open("siblings.lock", "r", encoding="utf-8") as f:
@@ -64,7 +70,7 @@ jobs:
       - id: gen
         run: |
           set -euo pipefail
-          python3 - "${{ inputs.shards_256 }}" <<'PY' >> "$GITHUB_OUTPUT"
+          python3 - "${{ inputs.shards_256 || '1' }}" <<'PY' >> "$GITHUB_OUTPUT"
           import json, sys
           n = max(1, min(4, int(sys.argv[1])))
           print(f"shards_json={json.dumps(list(range(1, n + 1)))}")
@@ -132,6 +138,10 @@ jobs:
             $forbidden = @(Get-ChildItem -Path $stageRoot -Recurse -File | Where-Object { $_.Name -imatch 'signtool|\.(pfx|p12|cer|key)$' })
             if ($forbidden.Count -gt 0) { throw "Forbidden file staged: $($forbidden.FullName)" }
           }
+          $h64 = (Get-FileHash "$env:RUNNER_TEMP\vnet-stage-64\drivers\pl_vnet\pl_vnet.sys" -Algorithm SHA256).Hash
+          $h256 = (Get-FileHash "$env:RUNNER_TEMP\vnet-stage-256\drivers\pl_vnet\pl_vnet.sys" -Algorithm SHA256).Hash
+          if ($h64 -eq $h256) { throw "Expected distinct pl_vnet.sys binaries for 64 vs 256 slots, got identical hash $h64" }
+          Write-Host "DISTINCT_RING_BINARIES_OK h64=$h64 h256=$h256"
       - uses: actions/upload-artifact@v4
         with:
           name: vnet-stage-64
@@ -144,7 +154,7 @@ jobs:
           retention-days: 7
 
   measure-64:
-    name: Measure 64-Frame Queue (${{ inputs.pace_us }} us)
+    name: Measure 64-Frame Queue (${{ inputs.pace_us || '2500' }} us)
     runs-on: ubuntu-24.04
     needs: [plan-shards, build-both-rings]
     timeout-minutes: 55
@@ -164,9 +174,9 @@ jobs:
           PL_SDK_COMMIT: ${{ needs.plan-shards.outputs.sdk_sha }}
           MEASURE_MODE: "1"
           RING_SLOTS_LABEL: "64"
-          PACE_US: ${{ inputs.pace_us }}
-          MAX_TRIALS: ${{ inputs.max_trials_64 }}
-          STOP_ON_FAILURES: ${{ inputs.stop_on_failures_64 }}
+          PACE_US: ${{ inputs.pace_us || '2500' }}
+          MAX_TRIALS: ${{ inputs.max_trials_64 || '40' }}
+          STOP_ON_FAILURES: ${{ inputs.stop_on_failures_64 || '5' }}
         run: |
           chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh
           bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh \
@@ -188,7 +198,7 @@ jobs:
           retention-days: 14
 
   measure-256:
-    name: Measure 256-Frame Queue Shard ${{ matrix.shard }} (${{ inputs.pace_us }} us)
+    name: Measure 256-Frame Queue Shard ${{ matrix.shard }} (${{ inputs.pace_us || '2500' }} us)
     runs-on: ubuntu-24.04
     needs: [plan-shards, build-both-rings]
     timeout-minutes: 55
@@ -212,8 +222,8 @@ jobs:
           PL_SDK_COMMIT: ${{ needs.plan-shards.outputs.sdk_sha }}
           MEASURE_MODE: "1"
           RING_SLOTS_LABEL: "256"
-          PACE_US: ${{ inputs.pace_us }}
-          MAX_TRIALS: ${{ inputs.max_trials_256 }}
+          PACE_US: ${{ inputs.pace_us || '2500' }}
+          MAX_TRIALS: ${{ inputs.max_trials_256 || '40' }}
           STOP_ON_FAILURES: "0"
         run: |
           chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh
