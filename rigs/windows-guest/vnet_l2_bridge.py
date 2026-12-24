@@ -368,6 +368,17 @@ class L2Bridge:
                         break
                     continue
 
+                # Apply deterministic loss before buffering or pairing for reordering
+                if direction == "a_to_b" and self.loss_pct == 5 and (data_seq % 20 == 7):
+                    with self.lock:
+                        self.stats["dropped_seqs"].append(data_seq)
+                    if held is not None and data_seq == held[0] + 1:
+                        _, h_frame = held
+                        held = None
+                        if not self._send_counted(dst, h_frame, stat_key):
+                            break
+                    continue
+
                 if held is not None:
                     h_seq, h_frame = held
                     held = None
@@ -385,10 +396,6 @@ class L2Bridge:
 
                 if data_seq in swap_starts:
                     held = (data_seq, frame)
-                    continue
-                if direction == "a_to_b" and self.loss_pct == 5 and (data_seq % 20 == 7):
-                    with self.lock:
-                        self.stats["dropped_seqs"].append(data_seq)
                     continue
                 if not self._send_counted(dst, frame, stat_key):
                     break
@@ -1133,6 +1140,63 @@ def _run_shutdown_signal_test(tmp_dir: Path) -> None:
                 proc.wait(timeout=5.0)
 
 
+def _run_loss_reorder_precedence_test(tmp_dir: Path) -> None:
+    mac_a = bytes.fromhex("02504c000001")
+    mac_b = bytes.fromhex("02504c000002")
+    ip_a = socket.inet_aton("192.0.2.2")
+    ip_b = socket.inet_aton("192.0.2.3")
+    for label, swaps in (("swap6", frozenset({6, 20})), ("swap7", frozenset({7, 20}))):
+        sa, ba = socket.socketpair()
+        sb, bb = socket.socketpair()
+        stop_ev = threading.Event()
+        log_path = tmp_dir / f"loss_reorder_{label}.json"
+        bridge = L2Bridge(loss_pct=5, udp_port=19101, reorder_pairs_ab=swaps, drop_log_path=log_path)
+        bt = threading.Thread(target=bridge.bridge_sockets, args=(ba, bb, stop_ev), daemon=True)
+        bt.start()
+        recv_seqs: list[int] = []
+        done_rx = threading.Event()
+
+        def _rx() -> None:
+            sb.settimeout(0.2)
+            while not done_rx.is_set():
+                try:
+                    f = recv_frame(sb)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if f is None:
+                    break
+                uinfo = _parse_udp_info(f)
+                if uinfo is not None:
+                    sq = decode_datagram_seq(uinfo[1])
+                    if sq is not None:
+                        recv_seqs.append(sq)
+
+        rt = threading.Thread(target=_rx, daemon=True)
+        rt.start()
+        try:
+            for seq in range(26):
+                send_frame(sa, _build_eth_ipv4_udp(mac_a, mac_b, ip_a, ip_b, 19102, 19101, encode_datagram_payload(seq)))
+            dl = time.monotonic() + 3.0
+            while len(recv_seqs) < 25 and time.monotonic() < dl:
+                time.sleep(0.01)
+        finally:
+            done_rx.set()
+            sa.close()
+            sb.close()
+            rt.join(timeout=3.0)
+            bt.join(timeout=5.0)
+            ba.close()
+            bb.close()
+        snap = json.loads(log_path.read_text(encoding="utf-8"))
+        assert 7 not in recv_seqs, f"{label}: seq 7 leaked through: {recv_seqs}"
+        assert 6 in recv_seqs, f"{label}: seq 6 missing: {recv_seqs}"
+        assert len(recv_seqs) == 25, f"{label}: expected 25 datagrams, got {len(recv_seqs)}: {recv_seqs}"
+        assert snap["dropped_seqs"] == [7], f"{label}: dropped_seqs={snap['dropped_seqs']}"
+        assert snap["swapped_pairs_a_to_b"] == [[20, 21]], f"{label}: swaps={snap['swapped_pairs_a_to_b']}"
+
+
 def _run_gap_diag_scenario(tmp_dir: Path) -> None:
     mac_a = bytes.fromhex("02504c000001")
     mac_b = bytes.fromhex("02504c000002")
@@ -1214,13 +1278,14 @@ def run_self_test() -> int:
         _run_tcp_multisession_cli_test(tmp)
         _run_measure_trials_scenario(tmp)
         _run_gap_diag_scenario(tmp)
+        _run_loss_reorder_precedence_test(tmp)
         _run_shutdown_signal_test(tmp)
 
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
         f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
         "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true "
-        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2 gap_diag_ok=true shutdown_signal_ok=true"
+        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2 gap_diag_ok=true loss_reorder_ok=true shutdown_signal_ok=true"
     )
     return 0
 
