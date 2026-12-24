@@ -4,6 +4,12 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+### Added
+- **CI budget across workflows (`.github/workflows/{ci,linux-guest-rig,windows-driver-rig,windows-guest-rig,release}.yml`, `scripts/find_same_tree_ci_run.py`):** Draft PRs run only the `gate` + Linux GCC core checks (30 max job-minutes, 0 heavy guest/driver rigs); docs-only changes (`*.md`, `docs/`) run `gate` only; `push` to `main` skips heavy jobs when a successful full run already matches `HEAD^{tree}` (accepted by `release.yml`); added `ccache` (200M) on Linux GCC core checks and `timeout 600` + retries on `apt-get`.
+
+### Fixed
+- **Missing ledger row (`docs/VERIFICATION.md`):** Recorded failed `main` `release.yml` run `51214344573` (`ca48d17`, 0 jobs, invalid YAML from PR #55 P1 `download-artifact` merge defect fixed in `d2a61a4`).
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

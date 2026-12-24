@@ -6,6 +6,7 @@ on:
     branches: [ main, 'ci/**' ]
   pull_request:
     branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,9 +17,78 @@ permissions:
   actions: read
 
 jobs:
+  gate:
+    name: CI Budget Gate (Docs-Only & Same-Tree Check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.mode.outputs.docs_only }}
+      skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
+      same_tree_run_id: ${{ steps.mode.outputs.same_tree_run_id }}
+      same_tree_run_url: ${{ steps.mode.outputs.same_tree_run_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Self-Test Same-Tree Gate & Check CI Budget Mode
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/find_same_tree_ci_run.py --self-test
+          SKIP_HEAVY="false"
+          SAME_ID=""
+          SAME_URL=""
+          DOCS_ONLY="false"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            python3 scripts/find_same_tree_ci_run.py \
+              --repo "${{ github.repository }}" \
+              --commit "${{ github.sha }}" \
+              --workflow ci.yml \
+              --current-run-id "${{ github.run_id }}" \
+              --required-job "Windows 2025 MSVC" \
+              --required-job "Linux GCC Driver Cores" \
+              --required-job "Linux Clang" \
+              --min-jobs 3 \
+              --github-output /tmp/same-tree.out
+            cat /tmp/same-tree.out
+            if grep -qx 'found=true' /tmp/same-tree.out; then
+              SKIP_HEAVY="true"
+              SAME_ID="$(grep '^run_id=' /tmp/same-tree.out | cut -d= -f2-)"
+              SAME_URL="$(grep '^run_url=' /tmp/same-tree.out | cut -d= -f2-)"
+              echo "Skipping heavy jobs: tree matches green full run ${SAME_ID} (${SAME_URL})"
+            fi
+          fi
+          if [ "$SKIP_HEAVY" != "true" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            CHANGED=""
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              git fetch --no-tags origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+              CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)"
+            elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+              CHANGED="$(git diff --name-only HEAD~1..HEAD || true)"
+            fi
+            if [ -n "$CHANGED" ]; then
+              NON_DOCS="$(echo "$CHANGED" | grep -Ev '(^|/)[^/]+\.md$|^docs/' || true)"
+              if [ -z "$NON_DOCS" ]; then
+                DOCS_ONLY="true"
+                echo "Docs-only change detected; skipping build/test jobs:"
+                echo "$CHANGED"
+              fi
+            fi
+          fi
+          {
+            echo "docs_only=${DOCS_ONLY}"
+            echo "skip_heavy=${SKIP_HEAVY}"
+            echo "same_tree_run_id=${SAME_ID}"
+            echo "same_tree_run_url=${SAME_URL}"
+          } >> "$GITHUB_OUTPUT"
+
   windows-driver-cores-and-qmp:
     name: Windows 2025 MSVC Cores, NuGet WDK /WX Compile+Link & Mock QMP
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -224,7 +294,12 @@ jobs:
   linux-cores-scripts-and-qmp:
     name: Linux GCC Driver Cores, QMP, V3 PTY/veth & Shell Validation
     runs-on: ubuntu-24.04
+    needs: gate
+    if: needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 20
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
     steps:
       - uses: actions/checkout@v4
         with:
@@ -255,11 +330,20 @@ jobs:
           echo "Pinned PeripheralLink-Contract: $got"
           test "$got" = "${{ steps.lock.outputs.contract_sha }}"
       - name: Install Ninja & iproute2
-        run: sudo apt-get update && sudo apt-get install -y ninja-build iproute2
+        run: timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update && timeout 600 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y ninja-build ccache iproute2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-lab-linux-${{ hashFiles('PeripheralLink-Virtualization/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-lab-linux-${{ hashFiles('PeripheralLink-Virtualization/CMakeLists.txt') }}-
+            ccache-lab-linux-
       - name: Build & Test Driver Cores + QMP
         run: |
-          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S PeripheralLink-Virtualization -B PeripheralLink-Virtualization/build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build PeripheralLink-Virtualization/build/linux --parallel 4
+          ccache -s || true
           ctest --test-dir PeripheralLink-Virtualization/build/linux --output-on-failure
           python3 PeripheralLink-Virtualization/scripts/verify_packaged_lab.py --self-test --platform linux-x64 --qemu-cli PeripheralLink-Virtualization/build/linux/pl_qemu_cli --pty-bridge PeripheralLink-Virtualization/build/linux/pl_pty_bridge
       - name: Verify Live Linux V3 PTY Serial Bridge (stty + Python termios)
@@ -357,6 +441,8 @@ jobs:
   linux-clang-san-fuzz:
     name: Linux Clang (ASan + Fatal UBSan + 60s Driver-Core Fuzz)
     runs-on: ubuntu-24.04
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 25
     env:
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1

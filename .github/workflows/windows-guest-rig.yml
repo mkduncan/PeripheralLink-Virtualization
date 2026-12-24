@@ -14,6 +14,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths:
       - 'rigs/windows-guest/**'
       - 'rigs/windows/hosted_driver_load.cpp'
@@ -29,9 +30,70 @@ permissions:
   contents: read
 
 jobs:
+  gate:
+    name: CI Budget Gate (Docs-Only & Same-Tree Check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.mode.outputs.docs_only }}
+      skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check CI Budget Mode
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SKIP_HEAVY="false"
+          DOCS_ONLY="false"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            python3 scripts/find_same_tree_ci_run.py \
+              --repo "${{ github.repository }}" \
+              --commit "${{ github.sha }}" \
+              --workflow windows-guest-rig.yml \
+              --current-run-id "${{ github.run_id }}" \
+              --required-job "Build & Stage Unsigned Driver Packages" \
+              --required-job "Eval KVM (pl_vhid)" \
+              --required-job "Eval KVM (pl_vnet)" \
+              --required-job "Eval KVM (pl_vusb)" \
+              --required-job "Eval KVM (pl_vserial)" \
+              --required-job "Two Windows Guests UDP" \
+              --required-job "Forced Bugcheck In-Guest" \
+              --min-jobs 7 \
+              --github-output /tmp/same-tree.out
+            cat /tmp/same-tree.out
+            if grep -qx 'found=true' /tmp/same-tree.out; then
+              SKIP_HEAVY="true"
+            fi
+          fi
+          if [ "$SKIP_HEAVY" != "true" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            CHANGED=""
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              git fetch --no-tags origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+              CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)"
+            elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+              CHANGED="$(git diff --name-only HEAD~1..HEAD || true)"
+            fi
+            if [ -n "$CHANGED" ]; then
+              NON_DOCS="$(echo "$CHANGED" | grep -Ev '(^|/)[^/]+\.md$|^docs/' || true)"
+              if [ -z "$NON_DOCS" ]; then
+                DOCS_ONLY="true"
+              fi
+            fi
+          fi
+          {
+            echo "docs_only=${DOCS_ONLY}"
+            echo "skip_heavy=${SKIP_HEAVY}"
+          } >> "$GITHUB_OUTPUT"
+
   build-unsigned-drivers:
     name: Build & Stage Unsigned Driver Packages (pl_vhid, pl_vnet, pl_vusb, pl_vserial) + Guest Tools (No MS Binaries)
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

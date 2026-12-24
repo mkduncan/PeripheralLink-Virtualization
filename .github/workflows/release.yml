@@ -61,7 +61,7 @@ jobs:
           print(f"sdk_tag={sdk['tag']}")
           print(f"sdk_sha={sdk['sha']}")
           PY
-      - name: Verify Exact-Commit Green CI Gate
+      - name: Verify Exact-Commit or Same-Tree Green CI Gate
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,24 +70,60 @@ jobs:
           check_workflow_green() {
             local wf="$1"
             local out_key="$2"
-            local res
-            res=$(gh run list -R "${{ github.repository }}" --workflow "$wf" --commit "${{ github.sha }}" --status completed --json conclusion,url,event --jq '[.[] | select(.event != "pull_request")] | .[0] | "\(.conclusion // "")|\(.url // "")"')
-            local conc="${res%%|*}"
-            local url="${res#*|}"
-            if [ "$conc" != "success" ] || [ -z "$url" ]; then
-              echo "::error::Release gate blocked: latest push/manual ${wf} run for commit ${{ github.sha }} is '${conc:-missing}' (expected 'success')"
+            shift 2
+            local out_file="/tmp/same-tree-${out_key}.out"
+            rm -f "$out_file"
+            python3 scripts/find_same_tree_ci_run.py \
+              --repo "${{ github.repository }}" \
+              --commit "${{ github.sha }}" \
+              --workflow "$wf" \
+              "$@" \
+              --github-output "$out_file"
+            cat "$out_file"
+            local found url run_id
+            found="$(grep '^found=' "$out_file" | cut -d= -f2-)"
+            url="$(grep '^run_url=' "$out_file" | cut -d= -f2-)"
+            run_id="$(grep '^run_id=' "$out_file" | cut -d= -f2-)"
+            if [ "$found" != "true" ] || [ -z "$url" ] || [ -z "$run_id" ]; then
+              echo "::error::Release gate blocked: no successful full ${wf} run matches tree of ${{ github.sha }}"
               exit 1
             fi
             echo "${out_key}=${url}" >> "$GITHUB_OUTPUT"
-            echo "Verified green ${wf} run: ${url}"
+            if [ "$out_key" = "win_guest_rig_url" ]; then
+              echo "win_guest_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+            fi
+            echo "Verified green full ${wf} run: ${url}"
           }
-          check_workflow_green "ci.yml" "ci_url"
-          check_workflow_green "linux-guest-rig.yml" "linux_rig_url"
-          check_workflow_green "windows-driver-rig.yml" "win_hosted_rig_url"
-          check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url"
-          WIN_GUEST_RUN_ID="$(gh run list -R "${{ github.repository }}" --workflow "windows-guest-rig.yml" --commit "${{ github.sha }}" --status completed --json databaseId,conclusion,event --jq '[.[] | select(.event != "pull_request" and .conclusion == "success")] | .[0].databaseId')"
+          check_workflow_green "ci.yml" "ci_url" \
+            --required-job "Windows 2025 MSVC" \
+            --required-job "Linux GCC Driver Cores" \
+            --required-job "Linux Clang" \
+            --min-jobs 3
+          check_workflow_green "linux-guest-rig.yml" "linux_rig_url" \
+            --required-job "Runner Probe & virtme-ng" \
+            --required-job "Cloud Guest via pl_qemu_cli (KVM" \
+            --required-job "Cloud Guest via pl_qemu_cli (TCG" \
+            --required-job "Linux 6.12 LTS Debug Kernel" \
+            --required-job "Linux 6.6 LTS Debug Kernel" \
+            --min-jobs 5
+          check_workflow_green "windows-driver-rig.yml" "win_hosted_rig_url" \
+            --required-job "Windows MSBuild WDK" \
+            --required-job "pl_vserial UMDF" \
+            --required-job "pl_vhid KMDF" \
+            --required-job "pl_vnet NetAdapterCx" \
+            --required-job "pl_vusb UdeCx" \
+            --min-jobs 5
+          check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url" \
+            --required-job "Build & Stage Unsigned Driver Packages" \
+            --required-job "Eval KVM (pl_vhid)" \
+            --required-job "Eval KVM (pl_vnet)" \
+            --required-job "Eval KVM (pl_vusb)" \
+            --required-job "Eval KVM (pl_vserial)" \
+            --required-job "Two Windows Guests UDP" \
+            --required-job "Forced Bugcheck In-Guest" \
+            --min-jobs 7
+          WIN_GUEST_RUN_ID="$(grep '^run_id=' /tmp/same-tree-win_guest_rig_url.out | cut -d= -f2-)"
           test -n "$WIN_GUEST_RUN_ID" && test "$WIN_GUEST_RUN_ID" != "null"
-          echo "win_guest_run_id=${WIN_GUEST_RUN_ID}" >> "$GITHUB_OUTPUT"
           gh run view -R "${{ github.repository }}" "$WIN_GUEST_RUN_ID" --json jobs | python3 -c '
           import json, sys
           jobs = json.load(sys.stdin)["jobs"]
