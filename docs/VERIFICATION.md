@@ -333,6 +333,11 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 | `measure-vnet-queue.yml` | `2ac99a5` | 64 (1,167,360 B) & 256 (4,632,576 B) both 40/40 at 2.5 ms (SDK `a16139d`); indistinguishable | `ubuntu-24.04`, Win2025 | 2026-12-24 | 4/0/0 | KVM DV `0x001209bb` | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51555359521 |
 | PR #59 `windows-guest-rig.yml` - FAIL | `08d14c3` | 7/8 pass; `bidi_reorder` dropped 5 pre-bridge each way (`[350..354]`/`[457..461]`), 20/20 swaps OK | `ubuntu-24.04`, Win2025 | 2026-12-24 | 7/1/0 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51566963857 |
 | PR #59 `windows-guest-rig.yml` - FAIL | `0ea1f61` | `BIDI_DIAG` traced `[486]`/`[256..259]`/`[431]` to ARP re-probes; 0 `pl_vnet`/wire errs | `ubuntu-24.04`, Win2025 | 2026-12-24 | 6/1/1 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51576739904 |
+| PR #60 `windows-guest-rig.yml`, 10 two-way passes | `ec993fe` | 10 of 10 lost nothing (0 of 20,000 datagrams), 2.5 ms pacing | `ubuntu-24.04`, Win2025 | 2026-12-24 | 3/0/2 | KVM, Driver Verifier | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51658474687 |
+
+### Two Windows Guests Sending at the Same Time (2026-12-24)
+
+The two-way UDP test lost single datagrams in two runs before `v0.6.1`: [`51566963857`](https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51566963857) (5 in each direction in one pass) and [`51576739904`](https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51576739904) (6 in all). In both, the packets were missing before they reached the bridge, while Windows asked again for the neighbour's address. Since `v0.6.1` the test lets those entries settle before it sends. After that it ran alone ten times in a row, with Driver Verifier (`0x001209bb`) on in both guests, in [`51658474687`](https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51658474687): all ten passes were complete, 0 of 20,000 datagrams lost. That is one run on one hosted machine, not a guarantee for other networks.
 
 ### Hosted Runner Volatile Driver Verifier & Framework Verifier Finding
 

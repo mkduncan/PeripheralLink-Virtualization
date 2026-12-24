@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      two_way_passes:
+        description: "Run only the two-guest two-way UDP test, this many times in one job, and print how many passes lost nothing (0 = the normal rig)"
+        required: false
+        type: number
+        default: 0
   schedule:
     - cron: '0 6 * * 0'
   push:
@@ -47,8 +52,18 @@ jobs:
         id: mode
         env:
           GH_TOKEN: ${{ github.token }}
+          TWO_WAY_PASSES: ${{ inputs.two_way_passes || 0 }}
+          FORCE_BUGCHECK: ${{ inputs.force_bugcheck || false }}
         run: |
           set -euo pipefail
+          if [[ ! "$TWO_WAY_PASSES" =~ ^[0-9]+$ ]]; then
+            echo "::error::two_way_passes must be a whole number, not '${TWO_WAY_PASSES}'"
+            exit 1
+          fi
+          if [ "$TWO_WAY_PASSES" -gt 0 ] && [ "$FORCE_BUGCHECK" = "true" ]; then
+            echo "::error::Choose either two_way_passes or force_bugcheck; each of them runs alone"
+            exit 1
+          fi
           CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
           if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"
@@ -337,7 +352,7 @@ jobs:
           retention-days: 1
 
   windows-kvm-guest-verifier:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.force_bugcheck == true) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.force_bugcheck == true || inputs.two_way_passes > 0)) }}
     name: "Windows Server 2025 Eval KVM (${{ matrix.driver }})"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers
@@ -417,7 +432,7 @@ jobs:
     name: "Two Windows Guests UDP via pl_vnet + SDK pl-cli.exe"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.two_way_passes > 0 && 90 || 45 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -427,7 +442,9 @@ jobs:
           name: windows-guest-unsigned-stage
           path: ${{ runner.temp }}/win-guest-stage
       - name: Self-Test L2 Bridge (Unix & Loopback TCP, Clean + 5% Loss)
-        run: python3 PeripheralLink-Virtualization/rigs/windows-guest/vnet_l2_bridge.py --self-test
+        run: |
+          python3 PeripheralLink-Virtualization/rigs/windows-guest/vnet_l2_bridge.py --self-test
+          python3 PeripheralLink-Virtualization/rigs/windows-guest/two_way_repeat_report.py --self-test
       - name: Read Pinned SDK Tag & SHA (siblings.lock)
         id: lock
         run: |
@@ -445,6 +462,7 @@ jobs:
           PL_RUN_ID: ${{ github.run_id }}
           PL_LAB_COMMIT: ${{ github.sha }}
           PL_SDK_COMMIT: ${{ steps.lock.outputs.sdk_sha }}
+          TWO_WAY_PASSES: ${{ inputs.two_way_passes || 0 }}
         run: |
           chmod +x PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh
           bash PeripheralLink-Virtualization/rigs/windows-guest/run_windows_two_guest_udp.sh \
@@ -466,6 +484,7 @@ jobs:
           retention-days: 14
 
   forced-bugcheck-cdb-self-test:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.two_way_passes > 0) }}
     name: "Forced Bugcheck In-Guest cdb.exe Self-Test (pl_vhid, Zero .dmp Upload)"
     runs-on: ubuntu-24.04
     needs: build-unsigned-drivers

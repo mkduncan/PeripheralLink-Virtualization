@@ -4,6 +4,13 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+### Added
+- **The two-way UDP test can be repeated (`.github/workflows/windows-guest-rig.yml`, `rigs/windows-guest/`):** started by hand with `two_way_passes`, the rig installs Windows once, runs only the test in which both guests send at the same time, that many times, and prints how many passes lost nothing and where each lost datagram was last seen.
+- **The README's version is checked (`scripts/check_readme_version.py`):** CI and the release workflow fail when the README names another version as the latest release than `CMakeLists.txt` builds. Until now it still named `v0.6.0`.
+
+### Changed
+- **Documentation:** the README is short and says first what the lab is for; the details of every part and their runs moved to `docs/STATUS.md`.
+
 ## [0.6.1] - 2026-12-24
 
 ### Changed behaviour

@@ -21,6 +21,12 @@ PL_SDK_COMMIT="${PL_SDK_COMMIT:-unset}"
 MEASURE_MODE="${MEASURE_MODE:-0}"
 PACE_US="${PACE_US:-2500}"
 MAX_TRIALS="${MAX_TRIALS:-1}"
+# TWO_WAY_PASSES > 0 runs only the two-way test, that many times, and counts the datagrams that were lost.
+TWO_WAY_PASSES="${TWO_WAY_PASSES:-0}"
+if [[ "${TWO_WAY_PASSES}" -gt 0 ]]; then
+  MEASURE_MODE=2
+  MAX_TRIALS="${TWO_WAY_PASSES}"
+fi
 STOP_ON_FAILURES="${STOP_ON_FAILURES:-0}"
 RING_SLOTS_LABEL="${RING_SLOTS_LABEL:-256}"
 BIDI_PAIRS_AB="${BIDI_PAIRS_AB:-20,60,100,140,180,220,260,300,340,380,420,460,500,540,580,620,660,700,740,780}"
@@ -66,16 +72,17 @@ QEMU_B_PID=""
 BRIDGE_CLEAN_PID=""
 BRIDGE_LOSS_PID=""
 BRIDGE_BIDI_PID=""
+BRIDGE_REPEAT_PIDS=()
 
 cleanup() {
   set +e
-  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}"; do
+  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}" "${BRIDGE_REPEAT_PIDS[@]}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
       kill "${pid}" 2>/dev/null || true
     fi
   done
   sleep 2
-  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}"; do
+  for pid in "${QEMU_A_PID}" "${QEMU_B_PID}" "${QEMU_BASE_PID}" "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}" "${BRIDGE_REPEAT_PIDS[@]}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
       kill -9 "${pid}" 2>/dev/null || true
     fi
@@ -333,7 +340,7 @@ json.dump({
     "sdk_commit": ssha,
     "sdk_tag": stag,
     "role": role,
-    "mode": "measure_queue" if mmode == "1" else "standard",
+    "mode": {"1": "measure_queue", "2": "two_way_repeat"}.get(mmode, "standard"),
     "pace_us": int(pace_us),
     "max_trials": int(max_trials),
     "stop_on_failures": int(stop_on_fail),
@@ -458,6 +465,26 @@ if [[ "${MEASURE_MODE}" == "1" ]]; then
   NETDEV_A="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19501-tcp:127.0.0.1:19501"
   NETDEV_B="user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:19502-tcp:127.0.0.1:19502"
   PHASE2_TIMEOUT=3600
+elif [[ "${TWO_WAY_PASSES}" -gt 0 ]]; then
+  echo "=== The two-way test alone, ${TWO_WAY_PASSES} passes, pace_us=${PACE_US} ==="
+  NETDEV_A="user,id=net0,restrict=on"
+  NETDEV_B="user,id=net0,restrict=on"
+  for n in $(seq 1 "${TWO_WAY_PASSES}"); do
+    port_a=$((19521 + 10 * (n - 1)))
+    port_b=$((port_a + 1))
+    python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" \
+      --tcp-port-a "${port_a}" --tcp-port-b "${port_b}" \
+      --loss-pct 0 --udp-port 19101 --udp-port-ba 19201 \
+      --reorder-pairs-ab "${BIDI_PAIRS_AB}" \
+      --reorder-pairs-ba "${BIDI_PAIRS_BA}" \
+      --drop-log "${RESULTS_DIR}/bridge-two_way_${n}.json" \
+      >"${RESULTS_DIR}/bridge-two_way_${n}.log" 2>&1 &
+    BRIDGE_REPEAT_PIDS+=("$!")
+    wait_listen_ports "${port_a}" "${port_b}"
+    NETDEV_A+=",guestfwd=tcp:10.0.2.100:${port_a}-tcp:127.0.0.1:${port_a}"
+    NETDEV_B+=",guestfwd=tcp:10.0.2.100:${port_b}-tcp:127.0.0.1:${port_b}"
+  done
+  PHASE2_TIMEOUT=3600
 else
   python3 "${SCRIPT_DIR}/vnet_l2_bridge.py" --tcp-port-a 19501 --tcp-port-b 19502 --loss-pct 0 --udp-port 19101 --drop-log "${RESULTS_DIR}/bridge-clean.json" >"${RESULTS_DIR}/bridge-clean.log" 2>&1 &
   BRIDGE_CLEAN_PID=$!
@@ -515,7 +542,7 @@ QEMU_A_PID=""
 wait "${QEMU_B_PID}" || RC_B=$?
 QEMU_B_PID=""
 sleep 2
-for bpid in "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}"; do
+for bpid in "${BRIDGE_CLEAN_PID}" "${BRIDGE_LOSS_PID}" "${BRIDGE_BIDI_PID}" "${BRIDGE_REPEAT_PIDS[@]}"; do
   if [[ -n "${bpid}" ]]; then
     kill "${bpid}" 2>/dev/null || true
     wait "${bpid}" 2>/dev/null || true
@@ -535,7 +562,9 @@ if [[ "${RC_A}" -ne 0 || "${RC_B}" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ "${MEASURE_MODE}" == "1" ]]; then
+if [[ "${TWO_WAY_PASSES}" -gt 0 ]]; then
+  python3 "${SCRIPT_DIR}/two_way_repeat_report.py" "${RESULTS_DIR}" "${TWO_WAY_PASSES}"
+elif [[ "${MEASURE_MODE}" == "1" ]]; then
   python3 - "${RESULTS_DIR}" "${RING_SLOTS_LABEL}" "${PACE_US}" "${PL_RUN_ID}" "${PL_LAB_COMMIT}" "${PL_SDK_COMMIT}" <<'PY'
 import json, sys
 from pathlib import Path
