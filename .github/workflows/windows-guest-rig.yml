@@ -52,8 +52,18 @@ jobs:
         id: mode
         env:
           GH_TOKEN: ${{ github.token }}
+          TWO_WAY_PASSES: ${{ inputs.two_way_passes || 0 }}
+          FORCE_BUGCHECK: ${{ inputs.force_bugcheck || false }}
         run: |
           set -euo pipefail
+          if [[ ! "$TWO_WAY_PASSES" =~ ^[0-9]+$ ]]; then
+            echo "::error::two_way_passes must be a whole number, not '${TWO_WAY_PASSES}'"
+            exit 1
+          fi
+          if [ "$TWO_WAY_PASSES" -gt 0 ] && [ "$FORCE_BUGCHECK" = "true" ]; then
+            echo "::error::Choose either two_way_passes or force_bugcheck; each of them runs alone"
+            exit 1
+          fi
           CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
           if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"

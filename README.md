@@ -20,11 +20,11 @@ Latest release: [`v0.6.1`](https://github.com/mkduncan/PeripheralLink-Virtualiza
 | Wi-Fi network with WPA2 | Linux | `mac80211_hwsim` (`linux/wifi`) | association, wrong password, UDP |
 | Bluetooth adapters | Linux | `hci_vhci` (`linux/bluetooth`) | adapter creation, packet trace |
 | Separate network with delay and loss | Linux | namespaces and `veth` (`linux/network`) | TCP, `netem` |
-| Virtual machines and their devices | Windows, Linux | QEMU control program (`qemu`) | plugging devices in and out |
+| Virtual machines and their devices | Windows, Linux | QEMU control program (`qemu`) | plugging devices in and out (Linux); a simulated QEMU only (Windows) |
 
 Known limits:
 - **Windows serial driver:** when a program waits for a line event and cancels the wait at once with `SetCommMask(handle, 0)`, Windows can deliver the two calls in the wrong order and return error 87 (22 of 1,000 trials). Cancel with `CancelIoEx` instead.
-- **Two Windows guests exchanging UDP in both directions at the same time** sometimes lost single datagrams in CI. [`docs/VERIFICATION.md`](docs/VERIFICATION.md) has the count.
+- **Two Windows guests exchanging UDP in both directions at the same time** lost a few datagrams in two CI runs before `v0.6.1`, and none in ten passes since ([`docs/VERIFICATION.md`](docs/VERIFICATION.md)).
 - **Bluetooth and Wi-Fi on Windows** are design notes only, because Windows has no virtual radio to build on.
 - **USB devices** use the test identifiers of [pid.codes](https://pid.codes/1209/0001/) (`0x1209:0x0001` to `0x000F`), which must not be used in products.
 
