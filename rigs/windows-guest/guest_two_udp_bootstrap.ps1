@@ -576,6 +576,7 @@ function Invoke-MeasureQueueLoop(
     $bErr = Join-Path $resDir "wire-measure-stderr.txt"
     Remove-Item -Force -ErrorAction SilentlyContinue $stopFile, $bOut, $bErr
 
+    $trials = New-Object System.Collections.Generic.List[object]
     $bp = Start-Process -FilePath $testExe `
         -ArgumentList "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 3600000 --stop-file `"$stopFile`"" `
         -NoNewWindow -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
@@ -607,7 +608,6 @@ function Invoke-MeasureQueueLoop(
             New-BatchHex1000 $batchPath
         }
 
-        $trials = New-Object System.Collections.Generic.List[object]
         $failCount = 0
         for ($t = 1; $t -le $MaxTrials; $t++) {
             $tag = ("trial_{0:D3}" -f $t)
@@ -765,7 +765,6 @@ function Invoke-MeasureQueueLoop(
                 Start-Sleep -Milliseconds 3500
             }
         }
-        return @($trials)
     } finally {
         Set-Content -Path $stopFile -Value "stop" -Encoding ASCII -ErrorAction SilentlyContinue
         if (-not $bp.WaitForExit(5000)) {
@@ -773,6 +772,7 @@ function Invoke-MeasureQueueLoop(
         }
         Remove-Item -Force -ErrorAction SilentlyContinue $stopFile
     }
+    return ,$trials.ToArray()
 }
 
 function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, [string]$PeerIp, [string]$MacDash, [int]$PaceUs = 2500) {
