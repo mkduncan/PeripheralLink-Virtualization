@@ -4,8 +4,14 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ## [Unreleased]
 
+### Changed behaviour
+- **`hosted_driver_load.exe --duration-ms` validation (`rigs/windows/hosted_driver_load.cpp`):** Now strictly validates `1..3600000` ms and exits `2` with an error on invalid or out-of-range values instead of silently falling back to the `20000` ms default.
+- **Two-guest UDP rig default pacing (`rigs/windows-guest/run_windows_two_guest_udp.sh`, `guest_two_udp_bootstrap.ps1`):** Restored default `--pace-us` to `2500` (from `4000` in `0.6.0`).
+
 ### Added
 - **CI budget across workflows (`.github/workflows/{ci,linux-guest-rig,windows-driver-rig,windows-guest-rig,release}.yml`, `scripts/find_same_tree_ci_run.py`):** Draft PRs run only the `gate` + Linux GCC core checks (30 max job-minutes, 0 heavy guest/driver rigs); docs-only changes (`*.md`, `docs/`) run `gate` only; `push` to `main` skips heavy jobs when a successful full run already matches `HEAD^{tree}` (accepted by `release.yml`); added `ccache` (200M) on Linux GCC core checks and `timeout 600` + retries on `apt-get`.
+- **Two-guest `pl_vnet` queue measurement archive (`docs/evidence/two-guest-queue-measurement.json`):** Archived 64-frame vs 256-frame measurement at `--pace-us 2500` from run `51555359521` (`2ac99a5`, SDK `v0.7.0` `a16139d`, Driver Verifier `0x001209bb`, `0` minidumps): both passed `40/40` trials (`0` drops across `80,000` datagrams; Peak Pool Bytes `1,167,360` vs `4,632,576`), so no test distinguishes them at `2.5 ms`.
+- **Bidirectional concurrent UDP reordering pass (`rigs/windows-guest/vnet_l2_bridge.py`, `guest_two_udp_bootstrap.ps1`, `run_windows_two_guest_udp.sh`):** Sends `1,000` datagrams each way simultaneously while the bridge swaps a logged set of `20` adjacent pairs per direction, verifying both receivers report those exact swapped pairs along with printed digests, ARP counts, and Driver Verifier counters.
 
 ### Fixed
 - **Missing ledger row (`docs/VERIFICATION.md`):** Recorded failed `main` `release.yml` run `51214344573` (`ca48d17`, 0 jobs, invalid YAML from PR #55 P1 `download-artifact` merge defect fixed in `d2a61a4`).
