@@ -718,6 +718,32 @@ assert sorted(gb["loss5"]["missing_seqs"]) == sorted(bl["dropped_seqs"]), (gb["l
 # Bidirectional concurrent reordering checks
 ba = ga["bidi_reorder"]
 brb = gb["bidi_reorder"]
+
+def _wire_done_line(guest_dir: str) -> str:
+    p = rd / guest_dir / "wire-bidi_reorder-stdout.txt"
+    if not p.is_file():
+        return "(missing)"
+    for ln in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if ln.startswith("VNET_WIRE_BRIDGE_DONE"):
+            return ln.strip()
+    return "(no VNET_WIRE_BRIDGE_DONE)"
+
+print(
+    "BIDI_DIAG bridge "
+    f"missing_ab={bb.get('data_udp_missing_at_bridge')} "
+    f"missing_ba={bb.get('data_udp_missing_at_bridge_b_to_a')} "
+    f"gaps_ab={bb.get('gap_events_a_to_b')} "
+    f"gaps_ba={bb.get('gap_events_b_to_a')} "
+    f"max_ia_ms_ab={bb.get('max_interarrival_ms_a_to_b')} "
+    f"max_ia_ms_ba={bb.get('max_interarrival_ms_b_to_a')} "
+    f"arp=({bb.get('arp_requests')},{bb.get('arp_replies')}) "
+    f"arp_events_count={len(bb.get('arp_events') or [])}"
+)
+print(f"BIDI_DIAG guestA_net_stats={json.dumps(ba.get('net_stats_delta'), sort_keys=True)}")
+print(f"BIDI_DIAG guestB_net_stats={json.dumps(brb.get('net_stats_delta'), sort_keys=True)}")
+print(f"BIDI_DIAG guestA_wire={_wire_done_line('guestA')}")
+print(f"BIDI_DIAG guestB_wire={_wire_done_line('guestB')}")
+
 assert ba["tx"]["sent_count"] == 1000 and brb["rx"]["received_count"] == 1000
 assert brb["tx"]["sent_count"] == 1000 and ba["rx"]["received_count"] == 1000
 assert brb["rx"]["min_len"] == 1 and brb["rx"]["max_len"] == 1472

@@ -331,6 +331,7 @@ Every build, driver-core unit test, mock-QMP test, Linux V3 run, and preflight c
 | `measure-vnet-queue.yml` - FAIL | `688c491` | `hosted_driver_load.cpp` ignored `--duration-ms 2400000` (>600000) and exited at 20s | `ubuntu-24.04`, Win2025 | 2026-12-24 | 2/2/0 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51543959029 |
 | `measure-vnet-queue.yml` - FAIL | `5318797` | 64 & 256 both passed 40/40 (0 drops); PS 5.1 `return @($trials)` bug skipped verifier dump | `ubuntu-24.04`, Win2025 | 2026-12-24 | 2/2/0 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51549720131 |
 | `measure-vnet-queue.yml` | `2ac99a5` | 64 (1,167,360 B) & 256 (4,632,576 B) both 40/40 at 2.5 ms (SDK `a16139d`); indistinguishable | `ubuntu-24.04`, Win2025 | 2026-12-24 | 4/0/0 | KVM DV `0x001209bb` | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51555359521 |
+| PR #59 `windows-guest-rig.yml` - FAIL | `08d14c3` | 7/8 pass; `bidi_reorder` dropped 5 pre-bridge each way (`[350..354]`/`[457..461]`), 20/20 swaps OK | `ubuntu-24.04`, Win2025 | 2026-12-24 | 7/1/0 | Failed | https://github.com/mkduncan/PeripheralLink-Virtualization/actions/runs/51566963857 |
 
 ### Hosted Runner Volatile Driver Verifier & Framework Verifier Finding
 

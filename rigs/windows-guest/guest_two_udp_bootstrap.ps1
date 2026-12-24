@@ -783,6 +783,77 @@ function Invoke-MeasureQueueLoop(
     return ,$trials.ToArray()
 }
 
+function Get-VNetDiagSnapshot([int]$IfIndex, [string]$PeerIp) {
+    $snap = [ordered]@{
+        sent_unicast       = $null
+        sent_broadcast     = $null
+        sent_multicast     = $null
+        outbound_discarded = $null
+        outbound_errors    = $null
+        recv_unicast       = $null
+        recv_discarded     = $null
+        recv_errors        = $null
+        neighbor_state     = ""
+        neighbor_mac       = ""
+        udp_sent           = $null
+        udp_recv           = $null
+        udp_no_ports       = $null
+        udp_recv_errors    = $null
+    }
+    try {
+        $ad = Get-NetAdapter -InterfaceIndex $IfIndex -ErrorAction SilentlyContinue
+        if ($ad) {
+            $st = Get-NetAdapterStatistics -Name $ad.Name -ErrorAction SilentlyContinue
+            if ($st) {
+                $snap.sent_unicast = [int64]$st.SentUnicastPackets
+                $snap.sent_broadcast = [int64]$st.SentBroadcastPackets
+                $snap.sent_multicast = [int64]$st.SentMulticastPackets
+                $snap.outbound_discarded = [int64]$st.OutboundDiscardedPackets
+                $snap.outbound_errors = [int64]$st.OutboundPacketErrors
+                $snap.recv_unicast = [int64]$st.ReceivedUnicastPackets
+                $snap.recv_discarded = [int64]$st.ReceivedDiscardedPackets
+                $snap.recv_errors = [int64]$st.ReceivedPacketErrors
+            }
+        }
+    } catch {}
+    try {
+        $nb = Get-NetNeighbor -InterfaceIndex $IfIndex -IPAddress $PeerIp -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($nb) {
+            $snap.neighbor_state = [string]$nb.State
+            $snap.neighbor_mac = [string]$nb.LinkLayerAddress
+        }
+    } catch {}
+    try {
+        $us = (Invoke-Native "netsh.exe" @("interface", "ipv4", "show", "udpstats")).Output
+        if ($us -match '(?im)Datagrams\s+Received\s*:\s*(\d+)') { $snap.udp_recv = [int64]$Matches[1] }
+        if ($us -match '(?im)No\s+Ports\s*:\s*(\d+)') { $snap.udp_no_ports = [int64]$Matches[1] }
+        if ($us -match '(?im)Receive\s+Errors\s*:\s*(\d+)') { $snap.udp_recv_errors = [int64]$Matches[1] }
+        if ($us -match '(?im)Datagrams\s+Sent\s*:\s*(\d+)') { $snap.udp_sent = [int64]$Matches[1] }
+    } catch {}
+    return $snap
+}
+
+function Get-VNetDiagDelta($Pre, $Post) {
+    $fields = @(
+        "sent_unicast", "sent_broadcast", "sent_multicast",
+        "outbound_discarded", "outbound_errors",
+        "recv_unicast", "recv_discarded", "recv_errors",
+        "udp_sent", "udp_recv", "udp_no_ports", "udp_recv_errors"
+    )
+    $d = [ordered]@{}
+    foreach ($f in $fields) {
+        if ($null -ne $Pre[$f] -and $null -ne $Post[$f]) {
+            $d[$f] = ([int64]$Post[$f] - [int64]$Pre[$f])
+        } else {
+            $d[$f] = $null
+        }
+    }
+    $d["neighbor_state_pre"] = [string]$Pre["neighbor_state"]
+    $d["neighbor_state_post"] = [string]$Post["neighbor_state"]
+    $d["neighbor_mac_post"] = [string]$Post["neighbor_mac"]
+    return $d
+}
+
 function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, [string]$PeerIp, [string]$MacDash, [int]$PaceUs = 2500) {
     $testExe = "C:\pl_tools\hosted_driver_load.exe"
     $plCli = "C:\pl_sdk\bin\pl-cli.exe"
@@ -882,6 +953,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
             }
         }
         Write-RigLog "Guest $role bidi start synchronized ($Tag)"
+        $diagPre = Get-VNetDiagSnapshot ([int]$ifIdx) $PeerIp
 
         $sendStartUtc = [DateTime]::UtcNow.ToString("o")
         $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:${txPeerPort}?local_bind=${LocalIp}&local_port=${txLocalPort}", "--batch-hex", $batchPath, "--pace-us", "$PaceUs", "--no-reply", "--timeout", "90000")
@@ -896,6 +968,9 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
             throw "Guest $role bidi receiver timed out ($Tag)"
         }
         $rxProc.WaitForExit()
+        $diagPost = Get-VNetDiagSnapshot ([int]$ifIdx) $PeerIp
+        $netStatsDelta = Get-VNetDiagDelta $diagPre $diagPost
+        Write-RigLog "Guest $role bidi net_stats ($Tag): tx_uni=$($netStatsDelta.sent_unicast) out_disc=$($netStatsDelta.outbound_discarded) out_err=$($netStatsDelta.outbound_errors) rx_uni=$($netStatsDelta.recv_unicast) rx_disc=$($netStatsDelta.recv_discarded) rx_err=$($netStatsDelta.recv_errors) udp_tx=$($netStatsDelta.udp_sent) udp_rx=$($netStatsDelta.udp_recv) udp_err=$($netStatsDelta.udp_recv_errors) nb=$($netStatsDelta.neighbor_state_pre)->$($netStatsDelta.neighbor_state_post)"
         $rxStdout = if (Test-Path $rxOut) { Get-Content -Raw $rxOut } else { "" }
         $rxStderr = if (Test-Path $rxErr) { Get-Content -Raw $rxErr -ErrorAction SilentlyContinue } else { "" }
         if ($rxProc.ExitCode -ne 0) {
@@ -951,7 +1026,8 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         $arpDyn = ($null -ne $postNb -and $postNb.State -ne "Permanent" -and $postNb.LinkLayerAddress -eq $expectedPeerMac)
         Write-RigLog "Guest $role bidi pass ($Tag) done: sent=$($tj.sent_count) recv=$($rj.count) missing=$($missing.Count) swaps=$($swappedPairs.Count) arp_dyn=$arpDyn"
         $bidiOut = [ordered]@{
-            arp_dynamic = [bool]$arpDyn
+            arp_dynamic     = [bool]$arpDyn
+            net_stats_delta = $netStatsDelta
             tx = [ordered]@{
                 sent_count     = [int]$tj.sent_count
                 total_bytes    = [int64]$tj.total_bytes

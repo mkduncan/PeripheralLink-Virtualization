@@ -201,6 +201,12 @@ class L2Bridge:
         self.lock = threading.Lock()
         self._seen_data_seqs_ab: set[int] = set()
         self._seen_data_seqs_ba: set[int] = set()
+        self._t0: float | None = None
+        self._last_data_t: dict[str, float | None] = {"a_to_b": None, "b_to_a": None}
+        self._last_data_seq: dict[str, int | None] = {"a_to_b": None, "b_to_a": None}
+        self._max_interarrival_ms: dict[str, float] = {"a_to_b": 0.0, "b_to_a": 0.0}
+        self._gap_events: dict[str, list[dict]] = {"a_to_b": [], "b_to_a": []}
+        self._arp_events: list[dict] = []
         self._trial_arp_requests = 0
         self._trial_arp_replies = 0
         self._trial_frames_a_to_b = 0
@@ -251,17 +257,24 @@ class L2Bridge:
         self._trial_seen_data_seqs_ab = set()
 
     def _record_frame_meta(self, direction: str, frame: bytes) -> tuple[int | None, int | None]:
+        now = time.monotonic()
         arp_op = _parse_arp_op(frame)
         if arp_op == 1:
             with self.lock:
                 self.stats["arp_requests"] += 1
                 if self.measure_trials:
                     self._trial_arp_requests += 1
+                if len(self._arp_events) < 64:
+                    t_rel = round((now - self._t0) * 1000.0, 1) if self._t0 is not None else 0.0
+                    self._arp_events.append({"dir": direction, "op": 1, "t_rel_ms": t_rel})
         elif arp_op == 2:
             with self.lock:
                 self.stats["arp_replies"] += 1
                 if self.measure_trials:
                     self._trial_arp_replies += 1
+                if len(self._arp_events) < 64:
+                    t_rel = round((now - self._t0) * 1000.0, 1) if self._t0 is not None else 0.0
+                    self._arp_events.append({"dir": direction, "op": 2, "t_rel_ms": t_rel})
 
         uinfo = _parse_udp_info(frame)
         if uinfo is None:
@@ -286,7 +299,32 @@ class L2Bridge:
             return dst_port, None
         seq = decode_datagram_seq(payload)
         if seq is not None:
+            swap_starts = self.reorder_pairs_ab if direction == "a_to_b" else self.reorder_pairs_ba
             with self.lock:
+                t_rel = round((now - self._t0) * 1000.0, 1) if self._t0 is not None else 0.0
+                prev_t = self._last_data_t[direction]
+                dt_ms = round((now - prev_t) * 1000.0, 1) if prev_t is not None else 0.0
+                if prev_t is not None and dt_ms > self._max_interarrival_ms[direction]:
+                    self._max_interarrival_ms[direction] = dt_ms
+                prev_seq = self._last_data_seq[direction]
+                if (
+                    prev_seq is not None
+                    and seq > prev_seq + 1
+                    and not ((prev_seq + 1) in swap_starts and seq == prev_seq + 2)
+                    and len(self._gap_events[direction]) < 64
+                ):
+                    self._gap_events[direction].append(
+                        {
+                            "prev_seq": prev_seq,
+                            "seq": seq,
+                            "missing_count": seq - prev_seq - 1,
+                            "dt_ms": dt_ms,
+                            "t_rel_ms": t_rel,
+                        }
+                    )
+                self._last_data_t[direction] = now
+                if prev_seq is None or seq > prev_seq:
+                    self._last_data_seq[direction] = seq
                 if direction == "a_to_b":
                     self._seen_data_seqs_ab.add(seq)
                     if self.measure_trials:
@@ -360,6 +398,8 @@ class L2Bridge:
             stop_ev.set()
 
     def bridge_sockets(self, sock_a: socket.socket, sock_b: socket.socket, stop_ev: threading.Event) -> dict:
+        with self.lock:
+            self._t0 = time.monotonic()
         ta = threading.Thread(target=self._pump, args=(sock_a, sock_b, "a_to_b", stop_ev), daemon=True)
         tb = threading.Thread(target=self._pump, args=(sock_b, sock_a, "b_to_a", stop_ev), daemon=True)
         ta.start()
@@ -384,6 +424,11 @@ class L2Bridge:
                 if self._seen_data_seqs_ba
                 else []
             )
+            snap["gap_events_a_to_b"] = list(self._gap_events["a_to_b"])
+            snap["gap_events_b_to_a"] = list(self._gap_events["b_to_a"])
+            snap["max_interarrival_ms_a_to_b"] = self._max_interarrival_ms["a_to_b"]
+            snap["max_interarrival_ms_b_to_a"] = self._max_interarrival_ms["b_to_a"]
+            snap["arp_events"] = list(self._arp_events)
             if self.measure_trials:
                 snap["trials_recorded"] = len(self.trial_records)
                 snap["trials"] = list(self.trial_records)
@@ -1088,6 +1133,43 @@ def _run_shutdown_signal_test(tmp_dir: Path) -> None:
                 proc.wait(timeout=5.0)
 
 
+def _run_gap_diag_scenario(tmp_dir: Path) -> None:
+    mac_a = bytes.fromhex("02504c000001")
+    mac_b = bytes.fromhex("02504c000002")
+    ip_a = socket.inet_aton("192.0.2.2")
+    ip_b = socket.inet_aton("192.0.2.3")
+    bcast = b"\xff\xff\xff\xff\xff\xff"
+    omitted = {50, 51, 52}
+    sa, ba = socket.socketpair()
+    sb, bb = socket.socketpair()
+    stop_ev = threading.Event()
+    bridge = L2Bridge(loss_pct=0, udp_port=19101, drop_log_path=tmp_dir / "gap_diag.json")
+    bt = threading.Thread(target=bridge.bridge_sockets, args=(ba, bb, stop_ev), daemon=True)
+    bt.start()
+    try:
+        send_frame(sa, _build_arp_frame(mac_a, bcast, 1, mac_a, ip_a, b"\x00" * 6, ip_b))
+        assert recv_frame(sb) is not None
+        send_frame(sb, _build_arp_frame(mac_b, mac_a, 2, mac_b, ip_b, mac_a, ip_a))
+        assert recv_frame(sa) is not None
+        for seq in range(TOTAL_DATAGRAMS):
+            if seq in omitted:
+                continue
+            send_frame(sa, _build_eth_ipv4_udp(mac_a, mac_b, ip_a, ip_b, 19102, 19101, encode_datagram_payload(seq)))
+            assert recv_frame(sb) is not None
+    finally:
+        sa.close()
+        sb.close()
+        bt.join(timeout=5.0)
+        ba.close()
+        bb.close()
+    snap = json.loads((tmp_dir / "gap_diag.json").read_text(encoding="utf-8"))
+    assert snap["data_udp_missing_at_bridge"] == [50, 51, 52], snap["data_udp_missing_at_bridge"]
+    gaps = snap["gap_events_a_to_b"]
+    assert any(g["prev_seq"] == 49 and g["seq"] == 53 and g["missing_count"] == 3 for g in gaps), gaps
+    assert snap["max_interarrival_ms_a_to_b"] >= 0.0, snap
+    assert len(snap["arp_events"]) >= 2, snap["arp_events"]
+
+
 def run_self_test() -> int:
     # Verify payload lengths strictly span 1..1472 bytes and every seq round-trips
     lengths = [len(encode_datagram_payload(s)) for s in range(TOTAL_DATAGRAMS)]
@@ -1131,13 +1213,14 @@ def run_self_test() -> int:
         _run_bidi_reorder_scenario(tmp / "bidi_reorder.json")
         _run_tcp_multisession_cli_test(tmp)
         _run_measure_trials_scenario(tmp)
+        _run_gap_diag_scenario(tmp)
         _run_shutdown_signal_test(tmp)
 
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
         f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
         "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true "
-        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2 shutdown_signal_ok=true"
+        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3 measure_trials=2 gap_diag_ok=true shutdown_signal_ok=true"
     )
     return 0
 
@@ -1222,6 +1305,9 @@ def main() -> int:
             ca, cb = _accept_pair_concurrent(sa, sb, shutdown_ev)
             if ca is None or cb is None:
                 return 0
+            if use_tcp:
+                for s in (ca, cb):
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             stop_ev = threading.Event()
             bridge = L2Bridge(
                 loss_pct=args.loss_pct,
@@ -1250,6 +1336,9 @@ def main() -> int:
                 ca, cb = _accept_pair_concurrent(sa, sb, shutdown_ev)
                 if ca is None or cb is None:
                     break
+                if use_tcp:
+                    for s in (ca, cb):
+                        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 try:
                     tlog = (sess_dir / f"trial-{sess_idx:03d}.json") if sess_dir else None
                     stop_ev = threading.Event()

@@ -387,6 +387,8 @@ static bool send_ioctl_sync_ov(HANDLE h,
             delete st;
             return false;
         }
+    } else if (localBytes == 0u) {
+        (void)GetOverlappedResult(h, &st->ov, &localBytes, FALSE);
     }
     if (localBytes > 0u && outBuf && localBytes <= outSize) {
         std::memcpy(outBuf, st->outCopy.data(), localBytes);
@@ -3582,6 +3584,13 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     std::atomic<uint64_t> rxInjected{0u};
     std::atomic<uint64_t> rxBusyRetries{0u};
     std::atomic<uint64_t> rxDropped{0u};
+    std::atomic<DWORD> rxLastErr{0u};
+    uint64_t txIoctlErrors = 0u;
+    DWORD txLastErr = 0u;
+    uint64_t txSizeDropped = 0u;
+    uint64_t txMaxBatch = 0u;
+    uint64_t txMaxLoopGapMs = 0u;
+    uint64_t tcpSendMaxMs = 0u;
 
     std::thread rxThread([&]() {
         std::vector<uint8_t> frameBuf(1518u, 0u);
@@ -3622,13 +3631,22 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             if (injected) {
                 rxInjected.fetch_add(1u);
             } else {
+                rxLastErr.store(rerr);
                 rxDropped.fetch_add(1u);
             }
         }
     });
 
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationMs);
+    ULONGLONG lastLoopTick = GetTickCount64();
+    std::vector<uint8_t> wirePkt;
+    wirePkt.reserve(4u + 1518u);
     while (!stopFlag.load() && GetTickCount64() < deadline) {
+        const ULONGLONG nowTick = GetTickCount64();
+        const uint64_t loopGapMs = static_cast<uint64_t>(nowTick - lastLoopTick);
+        if (loopGapMs > txMaxLoopGapMs) txMaxLoopGapMs = loopGapMs;
+        lastLoopTick = nowTick;
+
         if (stopFile && *stopFile && GetFileAttributesW(stopFile) != INVALID_FILE_ATTRIBUTES) {
             break;
         }
@@ -3641,12 +3659,20 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
                 std::vector<uint8_t> frame;
                 DWORD terr = 0;
                 if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX,
-                                             nextReq.fetch_add(1u), nullptr, 0u, &tr, &frame, &terr) ||
-                    frame.empty()) {
+                                             nextReq.fetch_add(1u), nullptr, 0u, &tr, &frame, &terr)) {
+                    if (terr != 0u) {
+                        ++txIoctlErrors;
+                        txLastErr = terr;
+                    }
+                    break;
+                }
+                if (frame.empty()) {
                     break;
                 }
                 if (frame.size() >= 14u && frame.size() <= 1518u) {
                     batch.push_back(std::move(frame));
+                } else {
+                    ++txSizeDropped;
                 }
             }
         }
@@ -3654,15 +3680,22 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             Sleep(1);
             continue;
         }
+        if (static_cast<uint64_t>(batch.size()) > txMaxBatch) {
+            txMaxBatch = static_cast<uint64_t>(batch.size());
+        }
         for (const auto& f : batch) {
             uint32_t flen = static_cast<uint32_t>(f.size());
-            uint8_t hdr[4] = {
-                static_cast<uint8_t>((flen >> 24) & 0xFFu),
-                static_cast<uint8_t>((flen >> 16) & 0xFFu),
-                static_cast<uint8_t>((flen >> 8) & 0xFFu),
-                static_cast<uint8_t>(flen & 0xFFu)
-            };
-            if (!tcp_send_all(wireSock, hdr, 4u) || !tcp_send_all(wireSock, f.data(), f.size())) {
+            wirePkt.resize(4u + f.size());
+            wirePkt[0] = static_cast<uint8_t>((flen >> 24) & 0xFFu);
+            wirePkt[1] = static_cast<uint8_t>((flen >> 16) & 0xFFu);
+            wirePkt[2] = static_cast<uint8_t>((flen >> 8) & 0xFFu);
+            wirePkt[3] = static_cast<uint8_t>(flen & 0xFFu);
+            std::memcpy(wirePkt.data() + 4u, f.data(), f.size());
+            const ULONGLONG sendStart = GetTickCount64();
+            const bool sentOk = tcp_send_all(wireSock, wirePkt.data(), wirePkt.size());
+            const uint64_t sendMs = static_cast<uint64_t>(GetTickCount64() - sendStart);
+            if (sendMs > tcpSendMaxMs) tcpSendMaxMs = sendMs;
+            if (!sentOk) {
                 stopFlag.store(true);
                 break;
             }
@@ -3681,12 +3714,20 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     const uint64_t finalRx = rxInjected.load();
     const uint64_t finalRxBusyRetries = rxBusyRetries.load();
     const uint64_t finalRxDropped = rxDropped.load();
+    const DWORD finalRxLastErr = rxLastErr.load();
     cleanup();
-    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu rx_busy_retries=%llu rx_dropped=%llu\n",
+    std::printf("VNET_WIRE_BRIDGE_DONE tx_frames=%llu rx_frames=%llu rx_busy_retries=%llu rx_dropped=%llu tx_ioctl_errors=%llu tx_last_err=%lu tx_size_dropped=%llu tx_max_batch=%llu tx_max_loop_gap_ms=%llu tcp_send_max_ms=%llu rx_last_err=%lu\n",
                 static_cast<unsigned long long>(finalTx),
                 static_cast<unsigned long long>(finalRx),
                 static_cast<unsigned long long>(finalRxBusyRetries),
-                static_cast<unsigned long long>(finalRxDropped));
+                static_cast<unsigned long long>(finalRxDropped),
+                static_cast<unsigned long long>(txIoctlErrors),
+                static_cast<unsigned long>(txLastErr),
+                static_cast<unsigned long long>(txSizeDropped),
+                static_cast<unsigned long long>(txMaxBatch),
+                static_cast<unsigned long long>(txMaxLoopGapMs),
+                static_cast<unsigned long long>(tcpSendMaxMs),
+                static_cast<unsigned long>(finalRxLastErr));
     std::fflush(stdout);
     return 0;
 }

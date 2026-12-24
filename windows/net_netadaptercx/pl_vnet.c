@@ -903,7 +903,8 @@ static VOID EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
     }
     pr->BeginIndex = pr->EndIndex;
     pr->NextIndex = pr->EndIndex;
-    fr->NextIndex = fr->BeginIndex;
+    fr->BeginIndex = fr->EndIndex;
+    fr->NextIndex = fr->EndIndex;
 
     if (enqueuedAny) {
         PlVNetDrainPollQueue(ctx);
