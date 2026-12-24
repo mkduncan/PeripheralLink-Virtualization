@@ -9,6 +9,7 @@ All notable changes to `PeripheralLink-Virtualization` are documented in this fi
 
 ### Fixed
 - **Missing ledger row (`docs/VERIFICATION.md`):** Recorded failed `main` `release.yml` run `51214344573` (`ca48d17`, 0 jobs, invalid YAML from PR #55 P1 `download-artifact` merge defect fixed in `d2a61a4`).
+- **Virtual Wi-Fi teardown ordering (`linux/wifi/pl_wifi_virt.sh`):** Gracefully disconnect and terminate `wpa_supplicant`, wait up to 3 s for `wpa_supplicant` and `hostapd` to exit before `SIGKILL`, and bring virtual 802.11 interfaces down before deleting namespaces and unloading `mac80211_hwsim`, fixing the Linux 6.12 `ieee80211_free_ack_frame` pending-ack warning observed in run `51529585004` (`159252505564`).
 
 ## [0.6.0] - 2026-12-23
 

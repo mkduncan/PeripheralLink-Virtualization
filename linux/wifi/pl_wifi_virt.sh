@@ -529,21 +529,40 @@ stop_pid_file() {
         pid="$(cat "$pid_file" 2>/dev/null || echo '')"
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
-            sleep 0.2
+            wait_tries=0
+            while kill -0 "$pid" 2>/dev/null && [ "$wait_tries" -lt 30 ]; do
+                sleep 0.1
+                wait_tries=$((wait_tries + 1))
+            done
             if kill -0 "$pid" 2>/dev/null; then
                 kill -9 "$pid" 2>/dev/null || true
+                sleep 0.1
             fi
         fi
     fi
 }
 
 cmd_remove() {
+    sta_if=""
+    ap_if=""
     if [ -d "$STATE_DIR" ]; then
+        sta_if="$(cat "$STATE_DIR/sta_if" 2>/dev/null || echo '')"
+        ap_if="$(cat "$STATE_DIR/ap_if" 2>/dev/null || echo '')"
+        if command -v wpa_cli >/dev/null 2>&1 && [ -d "$STATE_DIR/wpa_ctrl" ] && [ -n "$sta_if" ]; then
+            ip netns exec "$NS_STA" wpa_cli -p "$STATE_DIR/wpa_ctrl" -i "$sta_if" disconnect >/dev/null 2>&1 || true
+            ip netns exec "$NS_STA" wpa_cli -p "$STATE_DIR/wpa_ctrl" -i "$sta_if" terminate >/dev/null 2>&1 || true
+        fi
         stop_pid_file "$STATE_DIR/wpa_supplicant.pid"
         stop_pid_file "$STATE_DIR/hostapd.pid"
     fi
 
     if command -v ip >/dev/null 2>&1; then
+        if [ -n "$sta_if" ]; then
+            ip netns exec "$NS_STA" ip link set "$sta_if" down 2>/dev/null || true
+        fi
+        if [ -n "$ap_if" ]; then
+            ip netns exec "$NS_AP" ip link set "$ap_if" down 2>/dev/null || true
+        fi
         ip netns del "$NS_STA" 2>/dev/null || true
         ip netns del "$NS_AP" 2>/dev/null || true
     fi
