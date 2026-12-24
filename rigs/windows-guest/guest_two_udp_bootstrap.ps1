@@ -303,18 +303,26 @@ function Compute-SortedFramedSha256($BySeqMap) {
 }
 
 function Find-InversionPairs([int[]]$Seqs) {
-    $pairs = New-Object System.Collections.Generic.List[object]
+    $keys = New-Object System.Collections.Generic.List[int64]
     $n = $Seqs.Length
     for ($i = 0; $i -lt $n; $i++) {
         $si = $Seqs[$i]
         for ($j = $i + 1; $j -lt $n; $j++) {
             $sj = $Seqs[$j]
             if ($si -gt $sj) {
-                $pairs.Add(@([int]$sj, [int]$si))
+                $keys.Add(([int64]$sj * 1000000L) + [int64]$si)
             }
         }
     }
-    return @($pairs | Sort-Object { $_[0] }, { $_[1] })
+    $keys.Sort()
+    $out = New-Object 'System.Collections.Generic.List[int[]]'
+    for ($k = 0; $k -lt $keys.Count; $k++) {
+        $v = $keys[$k]
+        $a = [int][math]::Floor($v / 1000000L)
+        $b = [int]($v % 1000000L)
+        $out.Add([int[]]@($a, $b))
+    }
+    return ,$out
 }
 
 function Set-GuestBMacOverride {
@@ -783,6 +791,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
     $bErr = Join-Path $resDir "wire-$Tag-stderr.txt"
     Remove-Item -Force -ErrorAction SilentlyContinue $stopFile, $bOut, $bErr
 
+    $bidiOut = $null
     $bp = Start-Process -FilePath $testExe `
         -ArgumentList "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 240000 --stop-file `"$stopFile`"" `
         -NoNewWindow -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
@@ -828,8 +837,9 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         $bound = $false
         for ($w = 0; $w -lt 100; $w++) {
             if ($rxProc.HasExited) {
+                $o = if (Test-Path $rxOut) { Get-Content -Raw $rxOut -ErrorAction SilentlyContinue } else { "" }
                 $e = if (Test-Path $rxErr) { Get-Content -Raw $rxErr -ErrorAction SilentlyContinue } else { "" }
-                throw "Guest $role bidi receiver exited early ($Tag, rc=$($rxProc.ExitCode)): $e"
+                throw "Guest $role bidi receiver exited early ($Tag, rc=$($rxProc.ExitCode)): stdout=$o stderr=$e"
             }
             $ep = Get-NetUDPEndpoint -LocalAddress $LocalIp -LocalPort $rxLocalPort -ErrorAction SilentlyContinue
             if ($ep) { $bound = $true; break }
@@ -840,6 +850,9 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
             throw "Guest $role UDP $rxLocalPort not bound within 10s ($Tag)"
         }
         Write-RigLog "Guest $role bidi receiver bound on ${LocalIp}:${rxLocalPort} ($Tag)"
+
+        $batchPath = Join-Path $env:TEMP "batch_1000_$Tag.hex"
+        New-BatchHex1000 $batchPath
 
         if ($role -eq "A") {
             $go = $false
@@ -870,10 +883,8 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         }
         Write-RigLog "Guest $role bidi start synchronized ($Tag)"
 
-        $batchPath = Join-Path $env:TEMP "batch_1000_$Tag.hex"
-        New-BatchHex1000 $batchPath
         $sendStartUtc = [DateTime]::UtcNow.ToString("o")
-        $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:${txPeerPort}?local_bind=${LocalIp}&local_port=${txLocalPort}", "--batch-hex", $batchPath, "--pace-us", "$PaceUs", "--no-reply", "--timeout", "60000")
+        $tx = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:${txPeerPort}?local_bind=${LocalIp}&local_port=${txLocalPort}", "--batch-hex", $batchPath, "--pace-us", "$PaceUs", "--no-reply", "--timeout", "90000")
         $sendEndUtc = [DateTime]::UtcNow.ToString("o")
         if ($tx.ExitCode -ne 0) {
             Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
@@ -939,7 +950,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         $postNb = Get-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -ErrorAction SilentlyContinue
         $arpDyn = ($null -ne $postNb -and $postNb.State -ne "Permanent" -and $postNb.LinkLayerAddress -eq $expectedPeerMac)
         Write-RigLog "Guest $role bidi pass ($Tag) done: sent=$($tj.sent_count) recv=$($rj.count) missing=$($missing.Count) swaps=$($swappedPairs.Count) arp_dyn=$arpDyn"
-        return [ordered]@{
+        $bidiOut = [ordered]@{
             arp_dynamic = [bool]$arpDyn
             tx = [ordered]@{
                 sent_count     = [int]$tj.sent_count
@@ -956,8 +967,8 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
                 arrival_sha256         = [string]$rj.sha256
                 arrival_framed_sha256  = [string]$rj.framed_sha256
                 sorted_framed_sha256   = $sortedFramedSha
-                missing_seqs           = @($missing)
-                observed_swapped_pairs = @($swappedPairs)
+                missing_seqs           = $missing.ToArray()
+                observed_swapped_pairs = $swappedPairs.ToArray()
             }
         }
     } finally {
@@ -967,6 +978,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         }
         Remove-Item -Force -ErrorAction SilentlyContinue $stopFile
     }
+    return $bidiOut
 }
 
 try {
