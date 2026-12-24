@@ -14,7 +14,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 STAGE_DIR="${1:-}"
 RESULTS_DIR="${2:-${REPO_ROOT}/build/windows-two-guest-results}"
-SDK_TAG="${SDK_TAG:-v0.7.0}"
+SDK_TAG="${SDK_TAG:-v0.8.0}"
 PL_RUN_ID="${PL_RUN_ID:-unset}"
 PL_LAB_COMMIT="${PL_LAB_COMMIT:-unset}"
 PL_SDK_COMMIT="${PL_SDK_COMMIT:-unset}"

@@ -3361,7 +3361,8 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
                                 const wchar_t* wireHostW,
                                 uint16_t wirePort,
                                 DWORD durationMs,
-                                const wchar_t* stopFile) {
+                                const wchar_t* stopFile,
+                                bool keepIp) {
     uint8_t guestIp[4]{};
     uint8_t mac[6]{};
     if (!parse_ipv4_w(guestIpW, guestIp) || guestIp[0] != 192u || guestIp[1] != 0u || guestIp[2] != 2u ||
@@ -3482,7 +3483,7 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
             WSACleanup();
             wsaStarted = false;
         }
-        if (ipAdded) {
+        if (ipAdded && !keepIp) {
             (void)DeleteUnicastIpAddressEntry(&ipRow);
             ipAdded = false;
         }
@@ -3495,28 +3496,61 @@ static int cmd_vnet_wire_bridge(const DriverSpec& spec,
     ipRow.Address.Ipv4.sin_family = AF_INET;
     std::memcpy(&ipRow.Address.Ipv4.sin_addr, guestIp, 4u);
     ipRow.OnLinkPrefixLength = 24u;
-    ipRow.DadState = IpDadStatePreferred;
     ipRow.SkipAsSource = TRUE;
-    (void)DeleteUnicastIpAddressEntry(&ipRow);
-    DWORD ipRc = ERROR_NOT_FOUND;
-    for (int attempt = 0; attempt < 50; ++attempt) {
-        ipRc = CreateUnicastIpAddressEntry(&ipRow);
-        if (ipRc != ERROR_NOT_FOUND) break;
-        Sleep(200);
-    }
-    if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
-        cleanup();
-        std::fwprintf(stderr, L"vnet-wire-bridge: CreateUnicastIpAddressEntry failed err=%lu\n", ipRc);
-        return 1;
-    }
-    ipAdded = true;
 
-    for (int i = 0; i < 30; ++i) {
-        MIB_UNICASTIPADDRESS_ROW q = ipRow;
-        if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
-            break;
+    MIB_UNICASTIPADDRESS_ROW existing = ipRow;
+    const bool alreadyPreferred =
+        (GetUnicastIpAddressEntry(&existing) == NO_ERROR && existing.DadState == IpDadStatePreferred);
+    if (alreadyPreferred) {
+        ipAdded = true;
+    } else {
+        (void)DeleteUnicastIpAddressEntry(&ipRow);
+        DWORD ipRc = ERROR_NOT_FOUND;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            ipRc = CreateUnicastIpAddressEntry(&ipRow);
+            if (ipRc != ERROR_NOT_FOUND) break;
+            Sleep(200);
         }
-        Sleep(100);
+        if (ipRc != NO_ERROR && ipRc != ERROR_OBJECT_ALREADY_EXISTS) {
+            cleanup();
+            std::fwprintf(stderr, L"vnet-wire-bridge: CreateUnicastIpAddressEntry failed err=%lu\n", ipRc);
+            return 1;
+        }
+        ipAdded = true;
+
+        for (int i = 0; i < 80; ++i) {
+            MIB_UNICASTIPADDRESS_ROW q = ipRow;
+            if (GetUnicastIpAddressEntry(&q) == NO_ERROR && q.DadState == IpDadStatePreferred) {
+                break;
+            }
+            Sleep(100);
+        }
+
+        /* Let RFC 5227 ACD probes / gratuitous ARP announcements settle before attaching the wire. */
+        const ULONGLONG acdStart = GetTickCount64();
+        ULONGLONG lastArpTick = acdStart;
+        while ((GetTickCount64() - lastArpTick) < 2500u && (GetTickCount64() - acdStart) < 8000u) {
+            if (stopFile && *stopFile && GetFileAttributesW(stopFile) != INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+            bool gotAny = false;
+            for (int d = 0; d < 64; ++d) {
+                PlContractHeader dr{};
+                std::vector<uint8_t> dp;
+                DWORD derr = 0;
+                if (!send_contract_frame_16k(hCtl, 10u, PL_FAMILY_NETWORK, PL_NET_OP_FRAME_TX, nextReq.fetch_add(1u),
+                                             nullptr, 0u, &dr, &dp, &derr) || dp.empty()) {
+                    break;
+                }
+                gotAny = true;
+                if (dp.size() >= 14u && dp[12] == 0x08u && dp[13] == 0x06u) {
+                    lastArpTick = GetTickCount64();
+                }
+            }
+            if (!gotAny) {
+                Sleep(50);
+            }
+        }
     }
 
     if (!vnet_check_no_default_route_or_forwarding(luid, &isoErr)) {
@@ -5345,6 +5379,7 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t* wireHostW = nullptr;
     uint16_t wirePort = 0u;
     DWORD durationMs = 20000u;
+    bool keepIp = false;
     for (int i = 1; i < argc; ++i) {
         if (iequals_w(argv[i], L"--self-test-comp-fail")) {
             return cmd_self_test_comp_fail();
@@ -5387,6 +5422,8 @@ int wmain(int argc, wchar_t** argv) {
             riTriggerFile = argv[++i];
         } else if (iequals_w(argv[i], L"--stop-file") && i + 1 < argc) {
             stopFile = argv[++i];
+        } else if (iequals_w(argv[i], L"--keep-ip")) {
+            keepIp = true;
         } else if (iequals_w(argv[i], L"--guest-ip") && i + 1 < argc) {
             guestIpW = argv[++i];
         } else if (iequals_w(argv[i], L"--mac") && i + 1 < argc) {
@@ -5443,7 +5480,7 @@ int wmain(int argc, wchar_t** argv) {
         return cmd_vnet_bridge(*spec, durationMs, stopFile);
     }
     if (iequals_w(mode, L"--vnet-wire-bridge")) {
-        return cmd_vnet_wire_bridge(*spec, guestIpW, macW, wireHostW, wirePort, durationMs, stopFile);
+        return cmd_vnet_wire_bridge(*spec, guestIpW, macW, wireHostW, wirePort, durationMs, stopFile, keepIp);
     }
     return 2;
 }

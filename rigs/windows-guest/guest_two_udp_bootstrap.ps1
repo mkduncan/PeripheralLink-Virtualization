@@ -376,7 +376,8 @@ function Invoke-BridgePass(
     [bool]$IsMeasureTrial = $false,
     [int]$PriorFailCount = 0,
     [int]$StopOnFailures = 0,
-    [bool]$DeleteJsonlOnPass = $false
+    [bool]$DeleteJsonlOnPass = $false,
+    [bool]$KeepIp = $false
 ) {
     $testExe = "C:\pl_tools\hosted_driver_load.exe"
     $plCli = "C:\pl_sdk\bin\pl-cli.exe"
@@ -385,8 +386,12 @@ function Invoke-BridgePass(
     $bErr = Join-Path $resDir "wire-$Tag-stderr.txt"
     Remove-Item -Force -ErrorAction SilentlyContinue $stopFile, $bOut, $bErr
 
+    $bridgeArgs = "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 240000 --stop-file `"$stopFile`""
+    if ($KeepIp) {
+        $bridgeArgs += " --keep-ip"
+    }
     $bp = Start-Process -FilePath $testExe `
-        -ArgumentList "--vnet-wire-bridge --driver pl_vnet --guest-ip $LocalIp --mac $MacDash --wire-host 10.0.2.100 --wire-port $WirePort --duration-ms 240000 --stop-file `"$stopFile`"" `
+        -ArgumentList $bridgeArgs `
         -NoNewWindow -PassThru -RedirectStandardOutput $bOut -RedirectStandardError $bErr
     [void]$bp.Handle
     try {
@@ -942,6 +947,8 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
                 Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
                 throw "Guest B timed out waiting for BIDI_READY? ($Tag): $($hs.Output)"
             }
+            # Discard passively learned Stale neighbor entry from BIDI_READY? so BIDI_GO! resolves A into Reachable.
+            Remove-NetNeighbor -InterfaceIndex ([int]$ifIdx) -IPAddress $PeerIp -Confirm:$false -ErrorAction SilentlyContinue
             $ack = Invoke-Native $plCli @("--json", "send", "udp:${PeerIp}:19104?local_bind=${LocalIp}&local_port=19103", "BIDI_GO!", "--no-reply", "--timeout", "5000")
             if ($ack.ExitCode -ne 0) {
                 Stop-Process -Id $rxProc.Id -Force -ErrorAction SilentlyContinue
@@ -1193,8 +1200,8 @@ try {
         Set-Content -Path (Join-Path $resDir "summary.json") -Value ($summary | ConvertTo-Json -Depth 8) -Encoding UTF8
         Write-RigLog "PL_TWO_GUEST_${role}_MEASURE_DONE trials=$($trials.Count) dv=$($postParsed.flags_hex) summary_nz=$($postParsed.summary_nonzero)"
     } else {
-        $cleanRes = Invoke-BridgePass "clean" ([int]$meta.clean_port) $localIp $peerIp $macDash -PaceUs $paceUs
-        $lossRes  = Invoke-BridgePass "loss5" ([int]$meta.loss_port)  $localIp $peerIp $macDash -PaceUs $paceUs
+        $cleanRes = Invoke-BridgePass "clean" ([int]$meta.clean_port) $localIp $peerIp $macDash -PaceUs $paceUs -KeepIp $true
+        $lossRes  = Invoke-BridgePass "loss5" ([int]$meta.loss_port)  $localIp $peerIp $macDash -PaceUs $paceUs -KeepIp $true
         $bidiRes  = Invoke-BidiReorderPass "bidi_reorder" ([int]$meta.bidi_port) $localIp $peerIp $macDash -PaceUs $paceUs
 
         $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
