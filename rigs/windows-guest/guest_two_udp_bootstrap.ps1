@@ -859,7 +859,8 @@ function Get-VNetDiagDelta($Pre, $Post) {
     return $d
 }
 
-function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, [string]$PeerIp, [string]$MacDash, [int]$PaceUs = 2500) {
+function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, [string]$PeerIp, [string]$MacDash, [int]$PaceUs = 2500, [bool]$RecordLoss = $false) {
+    # With $RecordLoss, lost datagrams are part of the result instead of an error, so that both guests stay in step.
     $testExe = "C:\pl_tools\hosted_driver_load.exe"
     $plCli = "C:\pl_sdk\bin\pl-cli.exe"
     $stopFile = Join-Path $env:TEMP "pl_vnet_wire_stop_$Tag.flag"
@@ -980,7 +981,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         Write-RigLog "Guest $role bidi net_stats ($Tag): tx_uni=$($netStatsDelta.sent_unicast) out_disc=$($netStatsDelta.outbound_discarded) out_err=$($netStatsDelta.outbound_errors) rx_uni=$($netStatsDelta.recv_unicast) rx_disc=$($netStatsDelta.recv_discarded) rx_err=$($netStatsDelta.recv_errors) udp_tx=$($netStatsDelta.udp_sent) udp_rx=$($netStatsDelta.udp_recv) udp_err=$($netStatsDelta.udp_recv_errors) nb=$($netStatsDelta.neighbor_state_pre)->$($netStatsDelta.neighbor_state_post)"
         $rxStdout = if (Test-Path $rxOut) { Get-Content -Raw $rxOut } else { "" }
         $rxStderr = if (Test-Path $rxErr) { Get-Content -Raw $rxErr -ErrorAction SilentlyContinue } else { "" }
-        if ($rxProc.ExitCode -ne 0) {
+        if ($rxProc.ExitCode -ne 0 -and -not $RecordLoss) {
             throw "Guest $role bidi receive failed ($Tag, rc=$($rxProc.ExitCode)): $rxStdout $rxStderr"
         }
 
@@ -1003,7 +1004,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
         }
 
         $tj = $tx.Output | ConvertFrom-Json
-        $rj = $rxStdout | ConvertFrom-Json
+        $rj = if ($RecordLoss) { try { $rxStdout | ConvertFrom-Json } catch { $null } } else { $rxStdout | ConvertFrom-Json }
         $seenSeqs = New-Object System.Collections.Generic.List[int]
         $seenSet = New-Object 'System.Collections.Generic.HashSet[int]'
         $bySeq = @{}
@@ -1044,7 +1045,7 @@ function Invoke-BidiReorderPass([string]$Tag, [int]$WirePort, [string]$LocalIp, 
                 send_end_utc   = $sendEndUtc
             }
             rx = [ordered]@{
-                received_count         = [int]$rj.count
+                received_count         = $(if ($RecordLoss) { $seenSeqs.Count } else { [int]$rj.count })
                 min_len                = $minLen
                 max_len                = $maxLen
                 arrival_sha256         = [string]$rj.sha256
@@ -1169,7 +1170,35 @@ try {
     $maxTrials = if ($null -ne $meta.max_trials) { [int]$meta.max_trials } else { 1 }
     $stopOnFailures = if ($null -ne $meta.stop_on_failures) { [int]$meta.stop_on_failures } else { 0 }
 
-    if ($mode -eq "measure_queue") {
+    if ($mode -eq "two_way_repeat") {
+        $passes = @()
+        for ($n = 1; $n -le $maxTrials; $n++) {
+            try {
+                $res = Invoke-BidiReorderPass "two_way_$n" ([int]$meta.bidi_port + 10 * ($n - 1)) $localIp $peerIp $macDash -PaceUs $paceUs -RecordLoss $true
+                $passes += [ordered]@{ pass = $n; error = $null; result = $res }
+            } catch {
+                Write-RigLog "two-way pass $n was not completed: $($_.Exception.Message)"
+                $passes += [ordered]@{ pass = $n; error = $_.Exception.Message; result = $null }
+            }
+        }
+
+        $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output
+        Set-Content -Path (Join-Path $resDir "verifier-query-post.txt") -Value $vqPost -Encoding UTF8
+        $postParsed = Parse-VerifierQuery $vqPost "pl_vnet.sys"
+        $null = Invoke-Native "C:\pl_tools\hosted_driver_load.exe" @("--remove", "--driver", "pl_vnet")
+        $summary = [ordered]@{
+            role               = $role
+            mode               = "two_way_repeat"
+            pace_us            = $paceUs
+            status             = "pass"
+            verifier_active    = [bool]($postParsed.flags_nonzero -and $postParsed.driver_listed)
+            verifier_flags_hex = $postParsed.flags_hex
+            minidump_count     = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "Minidump") -Filter "*.dmp" -ErrorAction SilentlyContinue).Count
+            passes             = @($passes)
+        }
+        Set-Content -Path (Join-Path $resDir "summary.json") -Value ($summary | ConvertTo-Json -Depth 8) -Encoding UTF8
+        Write-RigLog "PL_TWO_GUEST_${role}_TWO_WAY_REPEAT_DONE passes=$($passes.Count)"
+    } elseif ($mode -eq "measure_queue") {
         $trials = Invoke-MeasureQueueLoop ([int]$meta.clean_port) $localIp $peerIp $macDash -PaceUs $paceUs -MaxTrials $maxTrials -StopOnFailures $stopOnFailures
 
         $vqPost = (Invoke-Native "verifier.exe" @("/query")).Output

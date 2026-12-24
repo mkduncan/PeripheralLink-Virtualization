@@ -656,6 +656,7 @@ jobs:
           if [ "$ENFORCE_PUBLISH_DATE" = "true" ]; then
             EXTRA_DATE_ARGS=(--expected-version "${TARGET_VER}" --expected-publish-date "${TODAY_UTC}")
           fi
+          python3 scripts/check_readme_version.py
           python3 scripts/check_release_notes.py /tmp/release-notes.md --online \
             --primary-repo "${{ github.repository }}" \
             --changelog CHANGELOG.md \
