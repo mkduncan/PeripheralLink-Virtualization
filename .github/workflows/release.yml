@@ -38,9 +38,17 @@ jobs:
       sdk_tag: ${{ steps.lock.outputs.sdk_tag }}
       sdk_sha: ${{ steps.lock.outputs.sdk_sha }}
       ci_url: ${{ steps.gate.outputs.ci_url }}
+      ci_commit: ${{ steps.gate.outputs.ci_commit }}
+      ci_event: ${{ steps.gate.outputs.ci_event }}
       linux_rig_url: ${{ steps.gate.outputs.linux_rig_url }}
+      linux_rig_commit: ${{ steps.gate.outputs.linux_rig_commit }}
+      linux_rig_event: ${{ steps.gate.outputs.linux_rig_event }}
       win_hosted_rig_url: ${{ steps.gate.outputs.win_hosted_rig_url }}
+      win_hosted_rig_commit: ${{ steps.gate.outputs.win_hosted_rig_commit }}
+      win_hosted_rig_event: ${{ steps.gate.outputs.win_hosted_rig_event }}
       win_guest_rig_url: ${{ steps.gate.outputs.win_guest_rig_url }}
+      win_guest_rig_commit: ${{ steps.gate.outputs.win_guest_rig_commit }}
+      win_guest_rig_event: ${{ steps.gate.outputs.win_guest_rig_event }}
       win_guest_run_id: ${{ steps.gate.outputs.win_guest_run_id }}
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +69,7 @@ jobs:
           print(f"sdk_tag={sdk['tag']}")
           print(f"sdk_sha={sdk['sha']}")
           PY
-      - name: Verify Exact-Commit Green CI Gate
+      - name: Verify Exact-Commit or Same-Tree Green CI Gate
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,24 +78,64 @@ jobs:
           check_workflow_green() {
             local wf="$1"
             local out_key="$2"
-            local res
-            res=$(gh run list -R "${{ github.repository }}" --workflow "$wf" --commit "${{ github.sha }}" --status completed --json conclusion,url,event --jq '[.[] | select(.event != "pull_request")] | .[0] | "\(.conclusion // "")|\(.url // "")"')
-            local conc="${res%%|*}"
-            local url="${res#*|}"
-            if [ "$conc" != "success" ] || [ -z "$url" ]; then
-              echo "::error::Release gate blocked: latest push/manual ${wf} run for commit ${{ github.sha }} is '${conc:-missing}' (expected 'success')"
+            shift 2
+            local out_file="/tmp/same-tree-${out_key}.out"
+            rm -f "$out_file"
+            python3 scripts/find_same_tree_ci_run.py \
+              --repo "${{ github.repository }}" \
+              --commit "${{ github.sha }}" \
+              --workflow "$wf" \
+              "$@" \
+              --github-output "$out_file"
+            cat "$out_file"
+            local found url run_id head_sha event
+            found="$(grep '^found=' "$out_file" | cut -d= -f2-)"
+            url="$(grep '^run_url=' "$out_file" | cut -d= -f2-)"
+            run_id="$(grep '^run_id=' "$out_file" | cut -d= -f2-)"
+            head_sha="$(grep '^head_sha=' "$out_file" | cut -d= -f2-)"
+            event="$(grep '^event=' "$out_file" | cut -d= -f2-)"
+            if [ "$found" != "true" ] || [ -z "$url" ] || [ -z "$run_id" ] || [ -z "$head_sha" ]; then
+              echo "::error::Release gate blocked: no successful full ${wf} run matches tree of ${{ github.sha }}"
               exit 1
             fi
             echo "${out_key}=${url}" >> "$GITHUB_OUTPUT"
-            echo "Verified green ${wf} run: ${url}"
+            echo "${out_key%_url}_commit=${head_sha}" >> "$GITHUB_OUTPUT"
+            echo "${out_key%_url}_event=${event}" >> "$GITHUB_OUTPUT"
+            if [ "$out_key" = "win_guest_rig_url" ]; then
+              echo "win_guest_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+            fi
+            echo "Verified green full ${wf} run: ${url} (commit ${head_sha}, event ${event})"
           }
-          check_workflow_green "ci.yml" "ci_url"
-          check_workflow_green "linux-guest-rig.yml" "linux_rig_url"
-          check_workflow_green "windows-driver-rig.yml" "win_hosted_rig_url"
-          check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url"
-          WIN_GUEST_RUN_ID="$(gh run list -R "${{ github.repository }}" --workflow "windows-guest-rig.yml" --commit "${{ github.sha }}" --status completed --json databaseId,conclusion,event --jq '[.[] | select(.event != "pull_request" and .conclusion == "success")] | .[0].databaseId')"
+          check_workflow_green "ci.yml" "ci_url" \
+            --required-job "Windows 2025 MSVC" \
+            --required-job "Linux GCC Driver Cores" \
+            --required-job "Linux Clang" \
+            --min-jobs 3
+          check_workflow_green "linux-guest-rig.yml" "linux_rig_url" \
+            --required-job "Runner Probe & virtme-ng" \
+            --required-job "Cloud Guest via pl_qemu_cli (KVM" \
+            --required-job "Cloud Guest via pl_qemu_cli (TCG" \
+            --required-job "Linux 6.12 LTS Debug Kernel" \
+            --required-job "Linux 6.6 LTS Debug Kernel" \
+            --min-jobs 5
+          check_workflow_green "windows-driver-rig.yml" "win_hosted_rig_url" \
+            --required-job "Windows MSBuild WDK" \
+            --required-job "pl_vserial UMDF" \
+            --required-job "pl_vhid KMDF" \
+            --required-job "pl_vnet NetAdapterCx" \
+            --required-job "pl_vusb UdeCx" \
+            --min-jobs 5
+          check_workflow_green "windows-guest-rig.yml" "win_guest_rig_url" \
+            --required-job "Build & Stage Unsigned Driver Packages" \
+            --required-job "Eval KVM (pl_vhid)" \
+            --required-job "Eval KVM (pl_vnet)" \
+            --required-job "Eval KVM (pl_vusb)" \
+            --required-job "Eval KVM (pl_vserial)" \
+            --required-job "Two Windows Guests UDP" \
+            --required-job "Forced Bugcheck In-Guest" \
+            --min-jobs 7
+          WIN_GUEST_RUN_ID="$(grep '^run_id=' /tmp/same-tree-win_guest_rig_url.out | cut -d= -f2-)"
           test -n "$WIN_GUEST_RUN_ID" && test "$WIN_GUEST_RUN_ID" != "null"
-          echo "win_guest_run_id=${WIN_GUEST_RUN_ID}" >> "$GITHUB_OUTPUT"
           gh run view -R "${{ github.repository }}" "$WIN_GUEST_RUN_ID" --json jobs | python3 -c '
           import json, sys
           jobs = json.load(sys.stdin)["jobs"]
@@ -420,9 +468,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_URL: ${{ needs.resolve-siblings.outputs.ci_url }}
+          CI_COMMIT: ${{ needs.resolve-siblings.outputs.ci_commit }}
+          CI_EVENT: ${{ needs.resolve-siblings.outputs.ci_event }}
           LINUX_RIG_URL: ${{ needs.resolve-siblings.outputs.linux_rig_url }}
+          LINUX_RIG_COMMIT: ${{ needs.resolve-siblings.outputs.linux_rig_commit }}
+          LINUX_RIG_EVENT: ${{ needs.resolve-siblings.outputs.linux_rig_event }}
           WIN_HOSTED_RIG_URL: ${{ needs.resolve-siblings.outputs.win_hosted_rig_url }}
+          WIN_HOSTED_RIG_COMMIT: ${{ needs.resolve-siblings.outputs.win_hosted_rig_commit }}
+          WIN_HOSTED_RIG_EVENT: ${{ needs.resolve-siblings.outputs.win_hosted_rig_event }}
           WIN_GUEST_RIG_URL: ${{ needs.resolve-siblings.outputs.win_guest_rig_url }}
+          WIN_GUEST_RIG_COMMIT: ${{ needs.resolve-siblings.outputs.win_guest_rig_commit }}
+          WIN_GUEST_RIG_EVENT: ${{ needs.resolve-siblings.outputs.win_guest_rig_event }}
           WIN_GUEST_RUN_ID: ${{ needs.resolve-siblings.outputs.win_guest_run_id }}
           TEST_VERIFIER_SUMMARY_FALSE: ${{ github.event_name == 'workflow_dispatch' && inputs.test_verifier_summary_false && 'true' || 'false' }}
           CT_TAG: ${{ needs.resolve-siblings.outputs.contract_tag }}
@@ -490,16 +546,30 @@ jobs:
           ver = tag.lstrip("v")
           sha = os.environ["GITHUB_SHA"]
           ci_url = os.environ["CI_URL"]
+          ci_commit = os.environ["CI_COMMIT"]
+          ci_event = os.environ.get("CI_EVENT", "")
           linux_rig_url = os.environ["LINUX_RIG_URL"]
+          linux_rig_commit = os.environ["LINUX_RIG_COMMIT"]
+          linux_rig_event = os.environ.get("LINUX_RIG_EVENT", "")
           win_hosted_rig_url = os.environ["WIN_HOSTED_RIG_URL"]
+          win_hosted_rig_commit = os.environ["WIN_HOSTED_RIG_COMMIT"]
+          win_hosted_rig_event = os.environ.get("WIN_HOSTED_RIG_EVENT", "")
           win_guest_rig_url = os.environ["WIN_GUEST_RIG_URL"]
+          win_guest_rig_commit = os.environ["WIN_GUEST_RIG_COMMIT"]
+          win_guest_rig_event = os.environ.get("WIN_GUEST_RIG_EVENT", "")
           ct_tag = os.environ["CT_TAG"]
           ct_sha = os.environ["CT_SHA"]
           sdk_tag = os.environ["SDK_TAG"]
           sdk_sha = os.environ["SDK_SHA"]
           force_false = os.environ["TEST_VERIFIER_SUMMARY_FALSE"] == "true"
-          for k, v in [("ci_url", ci_url), ("linux_rig_url", linux_rig_url), ("win_hosted_rig_url", win_hosted_rig_url), ("win_guest_rig_url", win_guest_rig_url), ("ct_sha", ct_sha), ("sdk_sha", sdk_sha)]:
+          for k, v in [("ci_url", ci_url), ("ci_commit", ci_commit), ("linux_rig_url", linux_rig_url), ("linux_rig_commit", linux_rig_commit), ("win_hosted_rig_url", win_hosted_rig_url), ("win_hosted_rig_commit", win_hosted_rig_commit), ("win_guest_rig_url", win_guest_rig_url), ("win_guest_rig_commit", win_guest_rig_commit), ("ct_sha", ct_sha), ("sdk_sha", sdk_sha)]:
               assert v and v.strip(), f"Release gate failed: missing {k}"
+          def fmt_gate_line(label, wf, wf_commit, wf_event, url):
+              if wf_event in ("pull_request", "pull_request_target"):
+                  return f"- **{label} (`{wf}`, PR run testing commit `{sha}` tree):** {url}\n"
+              if wf_commit.lower() != sha.lower():
+                  return f"- **{label} (`{wf}`, same-tree commit `{wf_commit}`):** {url}\n"
+              return f"- **{label} (`{wf}`):** {url}\n"
           dv_lines = json.load(open("/tmp/dv-lines.json", encoding="utf-8"))
           vnet_sum = json.load(open("/tmp/dv-summaries/pl_vnet-guest-summary.json", encoding="utf-8-sig"))
           assert vnet_sum.get("pl_vnet_sdk_udp_ok") is True, f"Expected pl_vnet_sdk_udp_ok=true in pl_vnet-guest-summary.json: {vnet_sum}"
@@ -545,11 +615,11 @@ jobs:
               f"## PeripheralLink-Virtualization `{tag}` (Pre-1.0 Engineering Preview)\n\n"
               "Virtual peripheral C11 driver-core state machines, unsigned Windows WDF driver packages and sources, Linux virtual device tooling, out-of-tree `pl_vtty` Linux kernel module (`GPL-2.0-only`), and QEMU QMP/QGA client (`pl_qemu_cli`).\n\n"
               f"### Verified Release Gate (`main` commit `{sha}`)\n"
-              f"- **CI (`ci.yml`):** {ci_url}\n"
-              f"- **Linux Guest Rig (`linux-guest-rig.yml`):** {linux_rig_url}\n"
-              f"- **Windows Hosted Rig (`windows-driver-rig.yml`):** {win_hosted_rig_url}\n"
-              f"- **Windows KVM Guest Rig (`windows-guest-rig.yml`):** {win_guest_rig_url}\n"
-              f"- **Pinned Siblings (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`), `mkduncan/PeripheralLink` `{sdk_tag}` (`{sdk_sha}`)\n\n"
+              + fmt_gate_line("CI", "ci.yml", ci_commit, ci_event, ci_url)
+              + fmt_gate_line("Linux Guest Rig", "linux-guest-rig.yml", linux_rig_commit, linux_rig_event, linux_rig_url)
+              + fmt_gate_line("Windows Hosted Rig", "windows-driver-rig.yml", win_hosted_rig_commit, win_hosted_rig_event, win_hosted_rig_url)
+              + fmt_gate_line("Windows KVM Guest Rig", "windows-guest-rig.yml", win_guest_rig_commit, win_guest_rig_event, win_guest_rig_url)
+              + f"- **Pinned Siblings (`siblings.lock`):** `mkduncan/PeripheralLink-Contract` `{ct_tag}` (`{ct_sha}`), `mkduncan/PeripheralLink` `{sdk_tag}` (`{sdk_sha}`)\n\n"
               "### Per-Driver & Device Fidelity Labels\n"
               f"{dv_lines['pl_vhid']}\n"
               f"{dv_lines['pl_vnet']} SDK UDP **V3** verified across `pl_vnet` (`pl_vnet_sdk_udp_ok=true`, `SDK_PL_VNET_UDP_V3_OK`, `VNET_ADAPTER_STATS_OK`) on both hosted ({win_hosted_rig_url}) and KVM guest ({win_guest_rig_url}) rigs.\n"

@@ -6,6 +6,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -13,11 +14,85 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  gate:
+    name: CI Budget Gate (Docs-Only & Same-Tree Check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.mode.outputs.docs_only }}
+      skip_heavy: ${{ steps.mode.outputs.skip_heavy }}
+      checked_out_tree: ${{ steps.mode.outputs.checked_out_tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check CI Budget Mode
+        id: mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CHECKED_OUT_TREE="$(git rev-parse 'HEAD^{tree}')"
+          if [[ ! "$CHECKED_OUT_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve 40-hex HEAD^{tree}: ${CHECKED_OUT_TREE}"
+            exit 1
+          fi
+          SKIP_HEAVY="false"
+          DOCS_ONLY="false"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            python3 scripts/find_same_tree_ci_run.py \
+              --repo "${{ github.repository }}" \
+              --commit "${{ github.sha }}" \
+              --workflow windows-driver-rig.yml \
+              --current-run-id "${{ github.run_id }}" \
+              --required-job "Windows MSBuild WDK" \
+              --required-job "pl_vserial UMDF" \
+              --required-job "pl_vhid KMDF" \
+              --required-job "pl_vnet NetAdapterCx" \
+              --required-job "pl_vusb UdeCx" \
+              --min-jobs 5 \
+              --github-output /tmp/same-tree.out
+            cat /tmp/same-tree.out
+            if grep -qx 'found=true' /tmp/same-tree.out; then
+              SKIP_HEAVY="true"
+            fi
+          fi
+          if [ "$SKIP_HEAVY" != "true" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            CHANGED=""
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              git fetch --no-tags origin "${{ github.base_ref }}" >/dev/null 2>&1 || true
+              CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || true)"
+            elif [ "${{ github.event_name }}" = "push" ]; then
+              BEFORE="${{ github.event.before }}"
+              AFTER="${{ github.event.after }}"
+              if [ -n "$BEFORE" ] && [ -n "$AFTER" ] && \
+                 [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && \
+                 git cat-file -e "${BEFORE}^{commit}" 2>/dev/null && \
+                 git cat-file -e "${AFTER}^{commit}" 2>/dev/null; then
+                CHANGED="$(git diff --name-only "${BEFORE}..${AFTER}" || true)"
+              fi
+            fi
+            if [ -n "$CHANGED" ]; then
+              NON_DOCS="$(echo "$CHANGED" | grep -Ev '(^|/)[^/]+\.md$|^docs/' || true)"
+              if [ -z "$NON_DOCS" ]; then
+                DOCS_ONLY="true"
+              fi
+            fi
+          fi
+          {
+            echo "docs_only=${DOCS_ONLY}"
+            echo "skip_heavy=${SKIP_HEAVY}"
+            echo "checked_out_tree=${CHECKED_OUT_TREE}"
+          } >> "$GITHUB_OUTPUT"
+
   msbuild-package-and-static-analysis:
-    name: Windows MSBuild WDK + /analyze + InfVerif/Inf2Cat/signtool + CodeQL
+    name: "Windows MSBuild WDK + Analysis + CodeQL [tree=${{ needs.gate.outputs.checked_out_tree }}]"
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -126,6 +201,8 @@ jobs:
   hosted-load-pl_vserial:
     name: "Hosted Windows 2025: pl_vserial UMDF COM Port, Serial IOCTLs, pl-cli Parity, Null-Modem & Cancel/Removal (WDF Verifier)"
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -265,6 +342,8 @@ jobs:
   hosted-load-pl_vhid:
     name: "Hosted Windows 2025: pl_vhid KMDF/VHF Load & HID Round-Trip (WDF Verifier; No Kernel DV)"
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -360,6 +439,8 @@ jobs:
   hosted-load-pl_vnet:
     name: "Hosted Windows 2025: pl_vnet NetAdapterCx UDP TX/RX & Isolation (WDF Verifier; No Kernel DV)"
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -487,6 +568,8 @@ jobs:
   hosted-load-pl_vusb:
     name: "Hosted Windows 2025: pl_vusb UdeCx 5-Personality Bind & SDK WinUSB V4 (WDF Verifier; No Kernel DV)"
     runs-on: windows-2025
+    needs: gate
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.gate.outputs.skip_heavy != 'true' && needs.gate.outputs.docs_only != 'true'
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

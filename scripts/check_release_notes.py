@@ -328,26 +328,86 @@ def fetch_published_release_dates(release_repo: str) -> tuple[dict[str, str], st
     return out, None
 
 
-def fetch_run_info(repo: str, run_id: str) -> tuple[bool, str, str]:
+RECORDED_TREE_RE = re.compile(r"\[tree=([0-9a-f]{40})\]")
+PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+
+
+def extract_recorded_trees(jobs: list[dict]) -> set[str]:
+    trees: set[str] = set()
+    for j in jobs:
+        if j.get("conclusion") != "success":
+            continue
+        for m in RECORDED_TREE_RE.finditer(str(j.get("name") or "")):
+            trees.add(m.group(1))
+    return trees
+
+
+def fetch_run_meta(repo: str, run_id: str) -> tuple[bool, str, str, str]:
     p = subprocess.run(
         ["gh", "api", f"repos/{repo}/actions/runs/{run_id}"],
         capture_output=True,
         text=True,
     )
     if p.returncode != 0:
-        return False, "not_found", ""
+        return False, "not_found", "", ""
     data = json.loads(p.stdout)
     conc = str(data.get("conclusion") or data.get("status") or "unknown")
     head_sha = str(data.get("head_sha") or "")
-    return conc == "success", conc, head_sha
+    event = str(data.get("event") or "")
+    return conc == "success", conc, head_sha, event
+
+
+def fetch_run_info(repo: str, run_id: str) -> tuple[bool, str, str]:
+    ok, conc, head_sha, _ = fetch_run_meta(repo, run_id)
+    return ok, conc, head_sha
+
+
+def fetch_run_recorded_tree(repo: str, run_id: str) -> str:
+    p = subprocess.run(
+        ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        return ""
+    try:
+        jobs = list(json.loads(p.stdout).get("jobs", []))
+    except json.JSONDecodeError:
+        return ""
+    recorded = extract_recorded_trees(jobs)
+    return next(iter(recorded)) if len(recorded) == 1 else ""
+
+
+def fetch_commit_tree_sha(repo: str, sha: str) -> str:
+    p = subprocess.run(
+        ["gh", "api", f"repos/{repo}/commits/{sha}", "--jq", ".commit.tree.sha"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        return ""
+    return p.stdout.strip()
 
 
 def verify_run_commits(
     checks: list[tuple[str, str, str, str]],
     fetcher: Callable[[str, str], tuple[bool, str, str]],
     repos: list[str] | None = None,
+    tree_fetcher: Callable[[str, str], str] | None = None,
+    event_fetcher: Callable[[str, str], str] | None = None,
+    run_tree_fetcher: Callable[[str, str], str] | None = None,
 ) -> list[str]:
     errs: list[str] = []
+    tree_cache: dict[tuple[str, str], str] = {}
+
+    def _get_tree(repo_name: str, commit_sha: str) -> str:
+        if tree_fetcher is None or not repo_name or not commit_sha:
+            return ""
+        k = (repo_name, commit_sha)
+        if k not in tree_cache:
+            tree_cache[k] = tree_fetcher(repo_name, commit_sha)
+        return tree_cache[k]
+
     for repo, rid, expected_hex, source in checks:
         resolved_repo = repo
         conc = "not_found"
@@ -366,7 +426,23 @@ def verify_run_commits(
         if not head_sha:
             errs.append(f"cited run {label} ({source}) has no head_sha (status={conc})")
             continue
+        run_event = event_fetcher(resolved_repo, rid) if (event_fetcher is not None and resolved_repo) else ""
+        if run_event in PR_EVENTS:
+            t_run = run_tree_fetcher(resolved_repo, rid) if run_tree_fetcher is not None else ""
+            t_exp = _get_tree(resolved_repo, expected_hex)
+            if t_run and t_exp and t_run == t_exp:
+                continue
+            errs.append(
+                f"cited PR run {label} checked-out tree {t_run or '<unrecorded>'} "
+                f"does not match {expected_hex} tree {t_exp or '<unknown>'} ({source})"
+            )
+            continue
         if not head_sha.lower().startswith(expected_hex.lower()):
+            if tree_fetcher is not None and resolved_repo:
+                t_run = _get_tree(resolved_repo, head_sha)
+                t_exp = _get_tree(resolved_repo, expected_hex)
+                if t_run and t_exp and t_run == t_exp:
+                    continue
             errs.append(
                 f"cited run {label} ran on commit {head_sha}, "
                 f"not {expected_hex} ({source})"
@@ -396,13 +472,20 @@ def verify_file(
         errs.append("file is empty")
 
     if online:
-        cache: dict[tuple[str, str], tuple[bool, str, str]] = {}
+        cache: dict[tuple[str, str], tuple[bool, str, str, str]] = {}
 
-        def cached_fetch(repo: str, rid: str) -> tuple[bool, str, str]:
+        def cached_fetch_meta(repo: str, rid: str) -> tuple[bool, str, str, str]:
             key = (repo, rid)
             if key not in cache:
-                cache[key] = fetch_run_info(repo, rid)
+                cache[key] = fetch_run_meta(repo, rid)
             return cache[key]
+
+        def cached_fetch(repo: str, rid: str) -> tuple[bool, str, str]:
+            ok, conc, head_sha, _ = cached_fetch_meta(repo, rid)
+            return ok, conc, head_sha
+
+        def cached_event(repo: str, rid: str) -> str:
+            return cached_fetch_meta(repo, rid)[3]
 
         urls, bare = extract_run_refs(text)
         for repo, rid in sorted(urls):
@@ -429,7 +512,16 @@ def verify_file(
             primary_repo=primary_repo or (repos[0] if repos else None),
             expected_commit=expected_commit,
         )
-        errs.extend(verify_run_commits(commit_checks, cached_fetch, repos=repos or ([primary_repo] if primary_repo else [])))
+        errs.extend(
+            verify_run_commits(
+                commit_checks,
+                cached_fetch,
+                repos=repos or ([primary_repo] if primary_repo else []),
+                tree_fetcher=fetch_commit_tree_sha,
+                event_fetcher=cached_event,
+                run_tree_fetcher=fetch_run_recorded_tree,
+            )
+        )
 
     if changelog_path is not None:
         cl_text = changelog_path.read_text(encoding="utf-8")
@@ -611,6 +703,93 @@ def run_self_test() -> int:
     assert len(nd_errs) == 1 and "2026-12-22" in nd_errs[0], nd_errs
     # Non-UTC tagger offset converts accurately to UTC day.
     assert parse_iso_to_utc_date("2026-12-22T20:30:00-05:00") == "2026-12-23"
+
+    # 11. Same-tree fallback in verify_run_commits: matching tree passes, different tree fails.
+    fake_trees = {
+        ("org/sdk", "1234567890abcdef1234567890abcdef12345678"): "tree_same_111",
+        ("org/sdk", "aaaaaaa"): "tree_same_111",
+        ("org/sdk", "bbbbbbb"): "tree_diff_222",
+    }
+    tf = lambda repo, sha: fake_trees.get((repo, sha), "")
+    same_tree_line = "- **CI (commit `aaaaaaa`):** https://github.com/org/sdk/actions/runs/50500000001\n"
+    assert not verify_run_commits(
+        extract_run_commit_checks(same_tree_line, primary_repo="org/sdk"),
+        fake_fetch,
+        tree_fetcher=tf,
+    ), "same-tree inline commit should pass"
+    diff_tree_line = "- **CI (commit `bbbbbbb`):** https://github.com/org/sdk/actions/runs/50500000001\n"
+    diff_tree_errs = verify_run_commits(
+        extract_run_commit_checks(diff_tree_line, primary_repo="org/sdk"),
+        fake_fetch,
+        tree_fetcher=tf,
+    )
+    assert len(diff_tree_errs) == 1 and "bbbbbbb" in diff_tree_errs[0], diff_tree_errs
+
+    same_tree_heading = (
+        "### Verified Release Gate (`main` commit `aaaaaaa`)\n"
+        "- **CI:** https://github.com/org/sdk/actions/runs/50500000001\n"
+    )
+    assert not verify_run_commits(
+        extract_run_commit_checks(same_tree_heading, primary_repo="org/sdk"),
+        fake_fetch,
+        tree_fetcher=tf,
+    ), "same-tree heading commit should pass"
+    diff_tree_heading = (
+        "### Verified Release Gate (`main` commit `bbbbbbb`)\n"
+        "- **CI:** https://github.com/org/sdk/actions/runs/50500000001\n"
+    )
+    diff_heading_errs = verify_run_commits(
+        extract_run_commit_checks(diff_tree_heading, primary_repo="org/sdk"),
+        fake_fetch,
+        tree_fetcher=tf,
+    )
+    assert len(diff_heading_errs) == 1 and "bbbbbbb" in diff_heading_errs[0], diff_heading_errs
+
+    # 12. Behind-base PR run: checked-out tree governs, NOT head_sha.
+    pr_head_sha = "abcdef1234567890abcdef1234567890abcdef12"
+    main_merge_sha = "fedcba9876543210fedcba9876543210fedcba98"
+    t_head = "1" * 40
+    t_merge = "2" * 40
+    pr_runs = {
+        ("org/sdk", "50500000099"): (True, "success", pr_head_sha),
+    }
+    pr_trees_12 = {
+        ("org/sdk", pr_head_sha): t_head,
+        ("org/sdk", pr_head_sha[:7]): t_head,
+        ("org/sdk", main_merge_sha): t_merge,
+        ("org/sdk", main_merge_sha[:7]): t_merge,
+    }
+    pr_fetch_12 = lambda r, rid: pr_runs.get((r, rid), (False, "not_found", ""))
+    pr_tf_12 = lambda r, sha: pr_trees_12.get((r, sha), "")
+    pr_ev_12 = lambda _r, _rid: "pull_request"
+
+    pr_ok_line = f"- **CI (commit `{main_merge_sha[:7]}`):** https://github.com/org/sdk/actions/runs/50500000099\n"
+    assert not verify_run_commits(
+        extract_run_commit_checks(pr_ok_line, primary_repo="org/sdk"),
+        pr_fetch_12,
+        tree_fetcher=pr_tf_12,
+        event_fetcher=pr_ev_12,
+        run_tree_fetcher=lambda _r, _rid: t_merge,
+    ), "behind-base PR run matching merge tree must pass"
+
+    pr_bad_head_line = f"- **CI (commit `{pr_head_sha[:7]}`):** https://github.com/org/sdk/actions/runs/50500000099\n"
+    pr_bad_head_errs = verify_run_commits(
+        extract_run_commit_checks(pr_bad_head_line, primary_repo="org/sdk"),
+        pr_fetch_12,
+        tree_fetcher=pr_tf_12,
+        event_fetcher=pr_ev_12,
+        run_tree_fetcher=lambda _r, _rid: t_merge,
+    )
+    assert len(pr_bad_head_errs) == 1 and "checked-out tree" in pr_bad_head_errs[0], pr_bad_head_errs
+
+    pr_unrec_errs = verify_run_commits(
+        extract_run_commit_checks(pr_bad_head_line, primary_repo="org/sdk"),
+        pr_fetch_12,
+        tree_fetcher=pr_tf_12,
+        event_fetcher=pr_ev_12,
+        run_tree_fetcher=lambda _r, _rid: "",
+    )
+    assert len(pr_unrec_errs) == 1 and "<unrecorded>" in pr_unrec_errs[0], pr_unrec_errs
 
     print("CHECK_RELEASE_NOTES_SELF_TEST_OK")
     return 0
