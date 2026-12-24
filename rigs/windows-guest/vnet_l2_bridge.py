@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -134,16 +135,70 @@ def recv_frame(sock: socket.socket, stop_ev: threading.Event | None = None) -> b
     return recv_exact(sock, flen, stop_ev)
 
 
+def parse_swap_starts(raw: str) -> frozenset[int]:
+    if not raw or not raw.strip():
+        return frozenset()
+    vals: set[int] = set()
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        s = int(tok, 10)
+        if s < 0 or s >= TOTAL_DATAGRAMS - 1:
+            raise ValueError(f"swap start seq out of range 0..{TOTAL_DATAGRAMS - 2}: {s}")
+        if s in vals:
+            raise ValueError(f"duplicate swap start seq: {s}")
+        vals.add(s)
+    for s in vals:
+        if (s + 1) in vals:
+            raise ValueError(f"overlapping adjacent swap starts: {s} and {s + 1}")
+    return frozenset(vals)
+
+
+def find_inversions(seqs: list[int]) -> list[list[int]]:
+    invs: list[list[int]] = []
+    n = len(seqs)
+    for i in range(n):
+        si = seqs[i]
+        for j in range(i + 1, n):
+            sj = seqs[j]
+            if si > sj:
+                invs.append([sj, si])
+    invs.sort()
+    return invs
+
+
+def _framed_sha256_bytes(items: list[bytes]) -> str:
+    h = hashlib.sha256()
+    for p in items:
+        h.update(struct.pack(">I", len(p)))
+        h.update(p)
+    return h.hexdigest()
+
+
 class L2Bridge:
-    def __init__(self, loss_pct: int = 0, udp_port: int = 19101, drop_log_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        loss_pct: int = 0,
+        udp_port: int = 19101,
+        udp_port_ba: int = 19201,
+        reorder_pairs_ab: frozenset[int] = frozenset(),
+        reorder_pairs_ba: frozenset[int] = frozenset(),
+        drop_log_path: Path | None = None,
+    ) -> None:
         self.loss_pct = loss_pct
         self.udp_port = udp_port
+        self.udp_port_ba = udp_port_ba
+        self.reorder_pairs_ab = reorder_pairs_ab
+        self.reorder_pairs_ba = reorder_pairs_ba
         self.drop_log_path = drop_log_path
         self.lock = threading.Lock()
-        self._seen_data_seqs: set[int] = set()
+        self._seen_data_seqs_ab: set[int] = set()
+        self._seen_data_seqs_ba: set[int] = set()
         self.stats: dict = {
             "loss_pct": loss_pct,
             "udp_port": udp_port,
+            "udp_port_ba": udp_port_ba,
             "frames_a_to_b": 0,
             "frames_b_to_a": 0,
             "arp_requests": 0,
@@ -151,9 +206,11 @@ class L2Bridge:
             "udp_frames_a_to_b": 0,
             "udp_frames_b_to_a": 0,
             "dropped_seqs": [],
+            "swapped_pairs_a_to_b": [],
+            "swapped_pairs_b_to_a": [],
         }
 
-    def _should_drop(self, direction: str, frame: bytes) -> tuple[bool, int | None]:
+    def _record_frame_meta(self, direction: str, frame: bytes) -> tuple[int | None, int | None]:
         arp_op = _parse_arp_op(frame)
         if arp_op == 1:
             with self.lock:
@@ -163,25 +220,38 @@ class L2Bridge:
                 self.stats["arp_replies"] += 1
 
         uinfo = _parse_udp_info(frame)
-        if uinfo is not None:
-            dst_port, payload = uinfo
-            if direction == "a_to_b":
-                with self.lock:
-                    self.stats["udp_frames_a_to_b"] += 1
-                if dst_port == self.udp_port:
-                    seq = decode_datagram_seq(payload)
-                    if seq is not None:
-                        with self.lock:
-                            self._seen_data_seqs.add(seq)
-                        if self.loss_pct == 5 and (seq % 20 == 7):
-                            return True, seq
-            else:
-                with self.lock:
-                    self.stats["udp_frames_b_to_a"] += 1
-        return False, None
+        if uinfo is None:
+            return None, None
+        dst_port, payload = uinfo
+        udp_stat = "udp_frames_a_to_b" if direction == "a_to_b" else "udp_frames_b_to_a"
+        with self.lock:
+            self.stats[udp_stat] += 1
+        target_port = self.udp_port if direction == "a_to_b" else self.udp_port_ba
+        if dst_port != target_port:
+            return dst_port, None
+        seq = decode_datagram_seq(payload)
+        if seq is not None:
+            with self.lock:
+                if direction == "a_to_b":
+                    self._seen_data_seqs_ab.add(seq)
+                else:
+                    self._seen_data_seqs_ba.add(seq)
+        return dst_port, seq
+
+    def _send_counted(self, dst: socket.socket, frame: bytes, stat_key: str) -> bool:
+        try:
+            send_frame(dst, frame)
+        except OSError:
+            return False
+        with self.lock:
+            self.stats[stat_key] += 1
+        return True
 
     def _pump(self, src: socket.socket, dst: socket.socket, direction: str, stop_ev: threading.Event) -> None:
         stat_key = "frames_a_to_b" if direction == "a_to_b" else "frames_b_to_a"
+        swap_starts = self.reorder_pairs_ab if direction == "a_to_b" else self.reorder_pairs_ba
+        swap_log_key = "swapped_pairs_a_to_b" if direction == "a_to_b" else "swapped_pairs_b_to_a"
+        held: tuple[int, bytes] | None = None
         src.settimeout(0.2)
         try:
             while not stop_ev.is_set():
@@ -191,18 +261,40 @@ class L2Bridge:
                     break
                 if frame is None:
                     break
-                drop, seq = self._should_drop(direction, frame)
-                if drop:
-                    with self.lock:
-                        self.stats["dropped_seqs"].append(seq)
+                _, data_seq = self._record_frame_meta(direction, frame)
+                # Non-data frames (ARP, control UDP, other ports) bypass held slot immediately
+                if data_seq is None:
+                    if not self._send_counted(dst, frame, stat_key):
+                        break
                     continue
-                try:
-                    send_frame(dst, frame)
-                except OSError:
+
+                if held is not None:
+                    h_seq, h_frame = held
+                    held = None
+                    if data_seq == h_seq + 1:
+                        if not self._send_counted(dst, frame, stat_key):
+                            break
+                        if not self._send_counted(dst, h_frame, stat_key):
+                            break
+                        with self.lock:
+                            self.stats[swap_log_key].append([h_seq, data_seq])
+                        continue
+                    if not self._send_counted(dst, h_frame, stat_key):
+                        break
+                    # Fall through to handle current data_seq normally
+
+                if data_seq in swap_starts:
+                    held = (data_seq, frame)
+                    continue
+                if direction == "a_to_b" and self.loss_pct == 5 and (data_seq % 20 == 7):
+                    with self.lock:
+                        self.stats["dropped_seqs"].append(data_seq)
+                    continue
+                if not self._send_counted(dst, frame, stat_key):
                     break
-                with self.lock:
-                    self.stats[stat_key] += 1
         finally:
+            if held is not None:
+                self._send_counted(dst, held[1], stat_key)
             stop_ev.set()
 
     def bridge_sockets(self, sock_a: socket.socket, sock_b: socket.socket, stop_ev: threading.Event) -> dict:
@@ -216,13 +308,22 @@ class L2Bridge:
             snap = dict(self.stats)
             snap["dropped_seqs"] = sorted(self.stats["dropped_seqs"])
             snap["dropped_count"] = len(snap["dropped_seqs"])
-            snap["data_udp_seen_a_to_b"] = len(self._seen_data_seqs)
+            snap["swapped_pairs_a_to_b"] = sorted(self.stats["swapped_pairs_a_to_b"])
+            snap["swapped_pairs_b_to_a"] = sorted(self.stats["swapped_pairs_b_to_a"])
+            snap["data_udp_seen_a_to_b"] = len(self._seen_data_seqs_ab)
+            snap["data_udp_seen_b_to_a"] = len(self._seen_data_seqs_ba)
             snap["data_udp_missing_at_bridge"] = (
-                sorted(set(range(TOTAL_DATAGRAMS)) - self._seen_data_seqs)
-                if self._seen_data_seqs
+                sorted(set(range(TOTAL_DATAGRAMS)) - self._seen_data_seqs_ab)
+                if self._seen_data_seqs_ab
+                else []
+            )
+            snap["data_udp_missing_at_bridge_b_to_a"] = (
+                sorted(set(range(TOTAL_DATAGRAMS)) - self._seen_data_seqs_ba)
+                if self._seen_data_seqs_ba
                 else []
             )
         if self.drop_log_path is not None:
+            self.drop_log_path.parent.mkdir(parents=True, exist_ok=True)
             self.drop_log_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
         return snap
 
@@ -410,8 +511,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tcp-port-a", type=int, help="Loopback TCP listen port on 127.0.0.1 for guest A")
     ap.add_argument("--tcp-port-b", type=int, help="Loopback TCP listen port on 127.0.0.1 for guest B")
     ap.add_argument("--loss-pct", type=int, default=0, choices=(0, 5), help="Deterministic planted A->B UDP loss percent")
-    ap.add_argument("--udp-port", type=int, default=19101, help="Target UDP destination port for loss accounting")
-    ap.add_argument("--drop-log", help="Write JSON drop log and bridge stats to this path")
+    ap.add_argument("--udp-port", type=int, default=19101, help="Target A->B UDP destination port for loss/reorder accounting")
+    ap.add_argument("--udp-port-ba", type=int, default=19201, help="Target B->A UDP destination port for reorder accounting")
+    ap.add_argument("--reorder-pairs-ab", default="", help="Comma-separated adjacent swap start seqs for A->B (swaps s and s+1)")
+    ap.add_argument("--reorder-pairs-ba", default="", help="Comma-separated adjacent swap start seqs for B->A (swaps s and s+1)")
+    ap.add_argument("--sessions", type=int, default=1, help="Number of sequential accept/bridge/close sessions (TCP mode)")
+    ap.add_argument("--session-log-dir", help="Optional directory to write trial-001.json.. logs in multi-session mode")
+    ap.add_argument("--drop-log", help="Write JSON drop/reorder log and bridge stats (or aggregate summary) to this path")
     ap.add_argument("--self-test", action="store_true", help="Run loopback L2 bridge self-test")
     return ap
 
@@ -524,15 +630,26 @@ def _run_tcp_cli_scenario(loss_pct: int, drop_log: Path) -> tuple[dict, str, str
             proc.wait(timeout=5.0)
 
 
-def _accept_pair_concurrent(sa: socket.socket, sb: socket.socket) -> tuple[socket.socket, socket.socket]:
+def _accept_pair_concurrent(
+    sa: socket.socket,
+    sb: socket.socket,
+    shutdown_ev: threading.Event | None = None,
+) -> tuple[socket.socket, socket.socket] | tuple[None, None]:
     res: dict[str, socket.socket] = {}
     errs: list[Exception] = []
 
     def _acc(key: str, srv: socket.socket) -> None:
+        srv.settimeout(0.5)
         try:
-            conn, _ = srv.accept()
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) if srv.family == socket.AF_INET else None
-            res[key] = conn
+            while shutdown_ev is None or not shutdown_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                if srv.family == socket.AF_INET:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                res[key] = conn
+                return
         except Exception as exc:  # pragma: no cover - surfaced below
             errs.append(exc)
 
@@ -549,7 +666,211 @@ def _accept_pair_concurrent(sa: socket.socket, sb: socket.socket) -> tuple[socke
             except OSError:
                 pass
         raise errs[0]
+    if "a" not in res or "b" not in res:
+        for c in res.values():
+            try:
+                c.close()
+            except OSError:
+                pass
+        return None, None
     return res["a"], res["b"]
+
+
+def _run_bidi_reorder_scenario(drop_log: Path) -> None:
+    mac_a = bytes.fromhex("02504c000001")
+    mac_b = bytes.fromhex("02504c000002")
+    ip_a = socket.inet_aton("192.0.2.2")
+    ip_b = socket.inet_aton("192.0.2.3")
+    port_ab = 19101
+    port_ba = 19201
+    swaps_ab = parse_swap_starts(",".join(str(x) for x in range(20, 800, 40)))
+    swaps_ba = parse_swap_starts(",".join(str(x) for x in range(30, 800, 40)))
+    assert len(swaps_ab) == 20 and len(swaps_ba) == 20
+
+    # Verify overlapping adjacent pairs are rejected
+    try:
+        parse_swap_starts("10,11")
+        raise AssertionError("Expected overlapping swap starts to fail")
+    except ValueError:
+        pass
+
+    sa = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sa.bind(("127.0.0.1", 0))
+    sb.bind(("127.0.0.1", 0))
+    sa.listen(1)
+    sb.listen(1)
+    pa, pb = sa.getsockname()[1], sb.getsockname()[1]
+
+    stop_ev = threading.Event()
+    bridge = L2Bridge(
+        loss_pct=0,
+        udp_port=port_ab,
+        udp_port_ba=port_ba,
+        reorder_pairs_ab=swaps_ab,
+        reorder_pairs_ba=swaps_ba,
+        drop_log_path=drop_log,
+    )
+    res_box: list[dict] = []
+
+    def _sw() -> None:
+        ca, cb = _accept_pair_concurrent(sa, sb)
+        assert ca is not None and cb is not None
+        try:
+            res_box.append(bridge.bridge_sockets(ca, cb, stop_ev))
+        finally:
+            ca.close()
+            cb.close()
+            sa.close()
+            sb.close()
+
+    sw_thr = threading.Thread(target=_sw, daemon=True)
+    sw_thr.start()
+
+    ca = socket.create_connection(("127.0.0.1", pa), timeout=5.0)
+    cb = socket.create_connection(("127.0.0.1", pb), timeout=5.0)
+    ca.settimeout(3.0)
+    cb.settimeout(3.0)
+
+    payloads = [encode_datagram_payload(s) for s in range(TOTAL_DATAGRAMS)]
+    tx_framed_sha = _framed_sha256_bytes(payloads)
+
+    rx_a_seqs: list[int] = []
+    rx_a_pays: list[bytes] = []
+    rx_b_seqs: list[int] = []
+    rx_b_pays: list[bytes] = []
+    done_a = threading.Event()
+    done_b = threading.Event()
+
+    def _rx(sock: socket.socket, out_seqs: list[int], out_pays: list[bytes], done_ev: threading.Event) -> None:
+        while not done_ev.is_set():
+            try:
+                f = recv_frame(sock)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if f is None:
+                break
+            u = _parse_udp_info(f)
+            assert u is not None
+            _, p = u
+            seq = decode_datagram_seq(p)
+            assert seq is not None
+            out_seqs.append(seq)
+            out_pays.append(p)
+
+    def _tx(sock: socket.socket, smac: bytes, dmac: bytes, sip: bytes, dip: bytes, sport: int, dport: int) -> None:
+        for seq in range(TOTAL_DATAGRAMS):
+            send_frame(sock, _build_eth_ipv4_udp(smac, dmac, sip, dip, sport, dport, payloads[seq]))
+
+    ra = threading.Thread(target=_rx, args=(ca, rx_a_seqs, rx_a_pays, done_a), daemon=True)
+    rb = threading.Thread(target=_rx, args=(cb, rx_b_seqs, rx_b_pays, done_b), daemon=True)
+    ta = threading.Thread(target=_tx, args=(ca, mac_a, mac_b, ip_a, ip_b, 19102, port_ab), daemon=True)
+    tb = threading.Thread(target=_tx, args=(cb, mac_b, mac_a, ip_b, ip_a, 19202, port_ba), daemon=True)
+    ra.start()
+    rb.start()
+    ta.start()
+    tb.start()
+    ta.join(timeout=10.0)
+    tb.join(timeout=10.0)
+    dl = time.monotonic() + 8.0
+    while (len(rx_a_seqs) < TOTAL_DATAGRAMS or len(rx_b_seqs) < TOTAL_DATAGRAMS) and time.monotonic() < dl:
+        time.sleep(0.01)
+    done_a.set()
+    done_b.set()
+    stop_ev.set()
+    ca.close()
+    cb.close()
+    ra.join(timeout=3.0)
+    rb.join(timeout=3.0)
+    sw_thr.join(timeout=3.0)
+
+    stats = res_box[0]
+    assert len(rx_a_seqs) == TOTAL_DATAGRAMS and len(rx_b_seqs) == TOTAL_DATAGRAMS, (len(rx_a_seqs), len(rx_b_seqs))
+    assert stats["data_udp_seen_a_to_b"] == TOTAL_DATAGRAMS
+    assert stats["data_udp_seen_b_to_a"] == TOTAL_DATAGRAMS
+    assert _framed_sha256_bytes(rx_b_pays) != tx_framed_sha
+    assert _framed_sha256_bytes(rx_a_pays) != tx_framed_sha
+    b_sorted = [p for _, p in sorted(zip(rx_b_seqs, rx_b_pays))]
+    a_sorted = [p for _, p in sorted(zip(rx_a_seqs, rx_a_pays))]
+    assert _framed_sha256_bytes(b_sorted) == tx_framed_sha
+    assert _framed_sha256_bytes(a_sorted) == tx_framed_sha
+    invs_b = find_inversions(rx_b_seqs)
+    invs_a = find_inversions(rx_a_seqs)
+    assert invs_b == stats["swapped_pairs_a_to_b"] and len(invs_b) == 20, (invs_b, stats["swapped_pairs_a_to_b"])
+    assert invs_a == stats["swapped_pairs_b_to_a"] and len(invs_a) == 20, (invs_a, stats["swapped_pairs_b_to_a"])
+    # Planted mismatch check: removing one logged pair must fail equality
+    assert invs_b != stats["swapped_pairs_a_to_b"][:-1]
+
+
+def _run_tcp_multisession_cli_test(tmp: Path) -> None:
+    import subprocess
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    pa = _free_port()
+    pb = _free_port()
+    while pb == pa:
+        pb = _free_port()
+    sess_dir = tmp / "multi_sessions"
+    agg_log = tmp / "multi_agg.json"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            __file__,
+            "--tcp-port-a", str(pa),
+            "--tcp-port-b", str(pb),
+            "--sessions", "3",
+            "--session-log-dir", str(sess_dir),
+            "--drop-log", str(agg_log),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        mac_a = bytes.fromhex("02504c000001")
+        mac_b = bytes.fromhex("02504c000002")
+        ip_a = socket.inet_aton("192.0.2.2")
+        ip_b = socket.inet_aton("192.0.2.3")
+        for idx in range(1, 4):
+            deadline = time.monotonic() + 5.0
+            ca = cb = None
+            while time.monotonic() < deadline:
+                try:
+                    ca = socket.create_connection(("127.0.0.1", pa), timeout=1.0)
+                    cb = socket.create_connection(("127.0.0.1", pb), timeout=1.0)
+                    break
+                except OSError:
+                    if ca is not None:
+                        ca.close()
+                        ca = None
+                    time.sleep(0.05)
+            assert ca is not None and cb is not None, f"session {idx} connect failed"
+            cb.settimeout(3.0)
+            frame = _build_eth_ipv4_udp(mac_a, mac_b, ip_a, ip_b, 40000, 19101, encode_datagram_payload(idx))
+            send_frame(ca, frame)
+            got = recv_frame(cb)
+            assert got == frame, f"session {idx} frame mismatch"
+            ca.close()
+            cb.close()
+        stdout, stderr = proc.communicate(timeout=5.0)
+        assert proc.returncode == 0, f"multisession exit={proc.returncode} stderr={stderr}"
+        agg = json.loads(stdout)
+        assert agg["sessions_requested"] == 3 and agg["sessions_completed"] == 3, agg
+        for idx in range(1, 4):
+            tf = sess_dir / f"trial-{idx:03d}.json"
+            assert tf.is_file(), f"missing {tf}"
+            td = json.loads(tf.read_text(encoding="utf-8"))
+            assert td["frames_a_to_b"] == 1 and td["data_udp_seen_a_to_b"] == 1, td
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
 
 
 def run_self_test() -> int:
@@ -592,10 +913,14 @@ def run_self_test() -> int:
         assert tcp_loss_stats["dropped_count"] == 50, tcp_loss_stats
         assert tcp_loss_gaps == tcp_disk_log["dropped_seqs"]
 
+        _run_bidi_reorder_scenario(tmp / "bidi_reorder.json")
+        _run_tcp_multisession_cli_test(tmp)
+
     print(
         f"VNET_L2_BRIDGE_SELF_TEST_OK clean_datagrams={TOTAL_DATAGRAMS} "
         f"len_range=1..1472 sha256_match=true loss5_dropped={len(loss_gaps)} "
-        "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true"
+        "gaps_equal_drop_log=true split_frame_ok=true single_disconnect_ok=true tcp_cli_ok=true "
+        "bidi_reorder_ab=20 bidi_reorder_ba=20 multisession=3"
     )
     return 0
 
@@ -607,10 +932,20 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
+    if args.sessions < 1:
+        ap.error("--sessions must be >= 1")
+    try:
+        swaps_ab = parse_swap_starts(args.reorder_pairs_ab)
+        swaps_ba = parse_swap_starts(args.reorder_pairs_ba)
+    except ValueError as exc:
+        ap.error(str(exc))
+
     use_unix = bool(args.sock_a or args.sock_b)
     use_tcp = (args.tcp_port_a is not None) or (args.tcp_port_b is not None)
     if use_unix and use_tcp:
         ap.error("--sock-a/--sock-b and --tcp-port-a/--tcp-port-b are mutually exclusive")
+    if args.sessions > 1 and not use_tcp:
+        ap.error("--sessions > 1 requires TCP mode (--tcp-port-a/--tcp-port-b)")
     if use_tcp:
         if args.tcp_port_a is None or args.tcp_port_b is None:
             ap.error("Both --tcp-port-a and --tcp-port-b are required in TCP mode")
@@ -621,6 +956,19 @@ def main() -> int:
     elif not hasattr(socket, "AF_UNIX"):
         print("ERROR: Unix domain socket mode requires POSIX/Linux", file=sys.stderr)
         return 2
+
+    shutdown_ev = threading.Event()
+
+    def _on_sig(_signum, _frame) -> None:
+        shutdown_ev.set()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_sig)
+            except (OSError, ValueError):
+                pass
 
     sa = sb = ca = cb = None
     try:
@@ -643,15 +991,62 @@ def main() -> int:
             sb.bind(args.sock_b)
             sa.listen(1)
             sb.listen(1)
-        ca, cb = _accept_pair_concurrent(sa, sb)
-        stop_ev = threading.Event()
-        bridge = L2Bridge(
-            loss_pct=args.loss_pct,
-            udp_port=args.udp_port,
-            drop_log_path=Path(args.drop_log) if args.drop_log else None,
-        )
-        stats = bridge.bridge_sockets(ca, cb, stop_ev)
-        print(json.dumps(stats, indent=2))
+
+        if args.sessions == 1:
+            ca, cb = _accept_pair_concurrent(sa, sb, shutdown_ev)
+            if ca is None or cb is None:
+                return 0
+            stop_ev = threading.Event()
+            bridge = L2Bridge(
+                loss_pct=args.loss_pct,
+                udp_port=args.udp_port,
+                udp_port_ba=args.udp_port_ba,
+                reorder_pairs_ab=swaps_ab,
+                reorder_pairs_ba=swaps_ba,
+                drop_log_path=Path(args.drop_log) if args.drop_log else None,
+            )
+            stats = bridge.bridge_sockets(ca, cb, stop_ev)
+            print(json.dumps(stats, indent=2))
+        else:
+            sess_dir = Path(args.session_log_dir) if args.session_log_dir else None
+            trials: list[dict] = []
+            for sess_idx in range(1, args.sessions + 1):
+                if shutdown_ev.is_set():
+                    break
+                ca, cb = _accept_pair_concurrent(sa, sb, shutdown_ev)
+                if ca is None or cb is None:
+                    break
+                try:
+                    tlog = (sess_dir / f"trial-{sess_idx:03d}.json") if sess_dir else None
+                    stop_ev = threading.Event()
+                    bridge = L2Bridge(
+                        loss_pct=args.loss_pct,
+                        udp_port=args.udp_port,
+                        udp_port_ba=args.udp_port_ba,
+                        reorder_pairs_ab=swaps_ab,
+                        reorder_pairs_ba=swaps_ba,
+                        drop_log_path=tlog,
+                    )
+                    snap = bridge.bridge_sockets(ca, cb, stop_ev)
+                    snap["trial"] = sess_idx
+                    trials.append(snap)
+                finally:
+                    for s in (ca, cb):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                    ca = cb = None
+            agg = {
+                "sessions_requested": args.sessions,
+                "sessions_completed": len(trials),
+                "trials": trials,
+            }
+            if args.drop_log:
+                dlp = Path(args.drop_log)
+                dlp.parent.mkdir(parents=True, exist_ok=True)
+                dlp.write_text(json.dumps(agg, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(agg, indent=2))
     finally:
         for s in (ca, cb, sa, sb):
             if s is not None:
